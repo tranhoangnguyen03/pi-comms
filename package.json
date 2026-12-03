@@ -61,9 +61,9 @@
     "undici": "8.12.2"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.4.0",
-    "@earendil-works/pi-coding-agent": "1.4.0",
-    "@earendil-works/pi-tui": "1.4.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@earendil-works/pi-tui": "1.8.0",
     "esbuild": "0.25.12",
     "tsx": "4.20.6",
     "typebox": "1.0.62",

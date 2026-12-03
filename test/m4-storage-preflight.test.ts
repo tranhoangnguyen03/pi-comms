@@ -85,7 +85,7 @@ test('M4 preflight: native fork copies custom data but changes session identity'
   // This does not claim that pi-comms can remove transcript text copied by Pi itself.
 });
 
-test('M4 preflight: failed append can remain visible in memory without a disk commit', t => {
+test('M4 preflight: failed append throws and is rolled back from memory', t => {
   const { manager } = fixture(t);
   user(manager);
   const file = manager.getSessionFile()!;
@@ -95,7 +95,8 @@ test('M4 preflight: failed append can remain visible in memory without a disk co
   rmSync(file);
   mkdirSync(file);
   assert.throws(() => manager.appendCustomEntry(kind, { decision: 'revoke' }));
-  assert.equal(custom(manager).length, 1, 'getEntries alone cannot certify a successful write');
+  // Pi >= 1.8.0 rolls back failed appends; older hosts kept them in memory, so pi-comms still verifies on disk.
+  assert.equal(custom(manager).length, 0, 'failed append must not stay in memory');
 });
 
 test('M4 preflight: host loader can skip a malformed tail without reporting it', t => {

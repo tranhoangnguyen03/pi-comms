@@ -174,7 +174,7 @@ The new host characterization tests establish only host behavior. F10 must separ
 | Pause/revoke before restart; broker has mail | Controls load before registration/flush; no unauthorized wake |
 | Known pending, posted or uncertain admission | Normal intake only for definitely unoffered eligible items; no automatic repeat of posted/uncertain ones |
 | Send crash before/after dispatch | Saved original ID; known outcome or unknown; no new-ID replay |
-| Native append fails but entry remains in memory | No false saved/receipt claim; affected operation stops |
+| Native append fails (Pi < 1.8.0 keeps the entry in memory) | No false saved/receipt claim; affected operation stops |
 | Fresh unused or ephemeral session | Existing live use remains; no false persistent receipt or dummy user action |
 | Branch navigation and fork | Branch cannot undo external effects; new identity cannot inherit operational control/handles |
 | Broker dies after queued acknowledgment | Saved item or honest retained outcome; no alias substitution or silent success |
