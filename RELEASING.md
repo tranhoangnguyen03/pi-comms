@@ -6,7 +6,7 @@ Matches pi-bro's version-in-PR, main-triggered release lifecycle. pi-comms addit
 
 1. Change source and tests. Run `npm ci --ignore-scripts && npm run verify`.
 2. For a subsequent runtime release, run `npm version patch|minor|major --no-git-tag-version` and add a matching `## [X.Y.Z]` section in `CHANGELOG.md`.
-3. Open a PR. CI verifies Linux Node 24, the Node 22.19.0 floor, macOS Node 24, native Pi 1.4.0 behavior and the installed package. Release metadata checks versions, lockfile, changelog and shipped source/build changes against npm. `release:none` explicitly permits a no-release change; it cannot accompany a version bump.
+3. Open a PR. CI verifies Linux Node 24, the Node 22.19.0 floor, macOS Node 24, native Pi 1.8.0 behavior and the installed package. Release metadata checks versions, lockfile, changelog and shipped source/build changes against npm. `release:none` explicitly permits a no-release change; it cannot accompany a version bump.
 4. Merge after checks pass. Main triggers `publish.yml`: verify, tag the version, check out that tag, build/pack, publish with npm OIDC provenance, then create a GitHub release with the tarball.
 
 Re-running the release workflow skips already-published versions and existing releases. Existing tags are reused, never moved; a new version must use a new tag. No paid-model calls are part of verification. PiG support is not claimed or copied from pi-bro's separate product-specific checks.

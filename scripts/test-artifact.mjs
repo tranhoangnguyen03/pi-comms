@@ -30,7 +30,7 @@ import { readFileSync } from 'node:fs';
 import { DefaultResourceLoader } from ${JSON.stringify(sdk)};
 const loader = new DefaultResourceLoader({ cwd: ${JSON.stringify(prefix)}, agentDir: ${JSON.stringify(join(root, 'agent'))}, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, additionalExtensionPaths: [${JSON.stringify(join(installed, 'dist/extension.js'))}] });
 await loader.reload();
-const result = loader.getExtensions(); assert.deepEqual(result.errors, []); assert.equal(result.extensions.length, 1); console.log('Installed artifact loaded by Pi 1.4.0');
+const result = loader.getExtensions(); assert.deepEqual(result.errors, []); assert.equal(result.extensions.length, 1); console.log('Installed artifact loaded by Pi 1.8.0');
 
 // Load the *package root*, not only the compiled extension. The package manifest
 // must advertise its skill to Pi's normal resource loader.
