@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import net from 'node:net';
 import { Id, validate } from '../schema.ts';
 import {
@@ -30,7 +30,68 @@ interface HookStateSnapshot {
   explicitConnect?: boolean;
   optInAuthorizedConvId?: string | null;
   fencedConversationIds?: string[];
+  seq?: number;
   updatedAt?: string;
+}
+
+async function acquireHookStateLock(lockPath: string, timeoutMs = 1500): Promise<number | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const fd = openSync(lockPath, 'wx', PRIVATE_FILE_MODE);
+      try {
+        writeSync(fd, `${process.pid}\n`);
+      } catch {}
+      return fd;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+        return null;
+      }
+      let removedStale = false;
+      try {
+        const st = lstatSync(lockPath);
+        const ageMs = Date.now() - st.mtimeMs;
+        let pidDead = false;
+        try {
+          const raw = readFileSync(lockPath, 'utf8').trim();
+          if (/^\d+$/.test(raw)) {
+            const holderPid = Number(raw);
+            if (holderPid > 0 && holderPid !== process.pid) {
+              try {
+                process.kill(holderPid, 0);
+              } catch (killErr) {
+                if ((killErr as NodeJS.ErrnoException)?.code === 'ESRCH') {
+                  pidDead = true;
+                }
+              }
+            }
+          }
+        } catch {}
+        if (pidDead || ageMs > 5000) {
+          try {
+            unlinkSync(lockPath);
+            removedStale = true;
+          } catch {}
+        }
+      } catch {
+        // Lock may have just been released; retry shortly.
+      }
+      if (!removedStale) {
+        await new Promise((r) => setTimeout(r, 8));
+      }
+    }
+  }
+  return null;
+}
+
+function releaseHookStateLock(lockPath: string, fd: number | null) {
+  if (fd === null) return;
+  try {
+    closeSync(fd);
+  } catch {}
+  try {
+    unlinkSync(lockPath);
+  } catch {}
 }
 
 function validUuid(value: unknown): string | null {
@@ -154,47 +215,76 @@ async function main() {
     hookEventName === 'PreInvocation' &&
     Boolean(conversationId) &&
     isExplicitConnectInput(lastUserInput);
-  const priorHookState = readHookState(files.hookStatePath);
-  const priorFenced = Array.isArray(priorHookState?.fencedConversationIds)
-    ? priorHookState.fencedConversationIds
-        .map((id) => validUuid(id))
-        .filter((id): id is string => id !== null)
-    : [];
-  const priorConvId = validUuid(priorHookState?.conversationId);
-  if (
-    (conversationId && priorFenced.includes(conversationId)) ||
-    (hookEventName === 'Stop' && priorConvId && conversationId && priorConvId !== conversationId)
-  ) {
+
+  const lockFd = await acquireHookStateLock(files.hookLockPath);
+  if (lockFd === null) {
     process.stdout.write('{}\n');
     return;
   }
 
-  const fencedSet = new Set(priorFenced);
-  if (hookEventName === 'SessionStart' && priorConvId && conversationId && priorConvId !== conversationId) {
-    fencedSet.add(priorConvId);
-  }
-  const fencedConversationIds = [...fencedSet].slice(-32);
-
-  const optInAuthorizedConvId = explicitConnect
-    ? conversationId
-    : conversationId && priorHookState?.optInAuthorizedConvId === conversationId
-      ? conversationId
-      : null;
-
-  const hookState = {
-    hookEventName,
-    conversationId,
-    cwd,
-    terminationReason,
-    explicitConnect,
-    optInAuthorizedConvId,
-    fencedConversationIds,
-    updatedAt: new Date().toISOString(),
+  let hookState: HookStateSnapshot & {
+    hookEventName: string;
+    conversationId: string | null;
+    cwd: string;
+    terminationReason: string | null;
+    explicitConnect: boolean;
+    optInAuthorizedConvId: string | null;
+    fencedConversationIds: string[];
+    seq: number;
+    updatedAt: string;
   };
-
   try {
-    writeAtomicPrivateJson(files.hookStatePath, hookState);
-  } catch {}
+    const priorHookState = readHookState(files.hookStatePath);
+    const priorFenced = Array.isArray(priorHookState?.fencedConversationIds)
+      ? priorHookState.fencedConversationIds
+          .map((id) => validUuid(id))
+          .filter((id): id is string => id !== null)
+      : [];
+    const priorConvId = validUuid(priorHookState?.conversationId);
+    if (!conversationId && (priorConvId !== null || priorHookState !== null)) {
+      process.stdout.write('{}\n');
+      return;
+    }
+    if (
+      (conversationId && priorFenced.includes(conversationId)) ||
+      (hookEventName === 'Stop' && priorConvId && conversationId && priorConvId !== conversationId)
+    ) {
+      process.stdout.write('{}\n');
+      return;
+    }
+
+    const fencedSet = new Set(priorFenced);
+    if (hookEventName === 'SessionStart' && priorConvId && conversationId && priorConvId !== conversationId) {
+      fencedSet.add(priorConvId);
+    }
+    const fencedConversationIds = [...fencedSet].slice(-32);
+    const nextSeq =
+      (typeof priorHookState?.seq === 'number' && Number.isFinite(priorHookState.seq) ? priorHookState.seq : 0) + 1;
+
+    const optInAuthorizedConvId = explicitConnect
+      ? conversationId
+      : conversationId && priorHookState?.optInAuthorizedConvId === conversationId
+        ? conversationId
+        : null;
+
+    hookState = {
+      hookEventName,
+      conversationId,
+      cwd,
+      terminationReason,
+      explicitConnect,
+      optInAuthorizedConvId,
+      fencedConversationIds,
+      seq: nextSeq,
+      updatedAt: new Date().toISOString(),
+    };
+
+    try {
+      writeAtomicPrivateJson(files.hookStatePath, hookState);
+    } catch {}
+  } finally {
+    releaseHookStateLock(files.hookLockPath, lockFd);
+  }
 
   await sendIpcNotification(files.ipcSockPath, hookState);
 

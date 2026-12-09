@@ -261,14 +261,10 @@ export class AgyCommsAdapter {
         convId = null;
       }
     }
-    if (Array.isArray(ev.fencedConversationIds)) {
-      for (const id of ev.fencedConversationIds) {
-        if (typeof id === 'string' && isValidUuid(id)) {
-          this.fencedConvIds.add(id);
-        }
-      }
-    }
-    if (convId && this.fencedConvIds.has(convId)) {
+    const incomingFenced = Array.isArray(ev.fencedConversationIds)
+      ? ev.fencedConversationIds.filter((id): id is string => typeof id === 'string' && isValidUuid(id))
+      : [];
+    if (convId && (this.fencedConvIds.has(convId) || incomingFenced.includes(convId))) {
       return;
     }
     if (this.boundConvId !== null) {
@@ -276,7 +272,10 @@ export class AgyCommsAdapter {
         return;
       }
       if (convId !== this.boundConvId) {
-        if (name === 'SessionStart' || ev.fromHostSnapshot) {
+        if (name === 'SessionStart' || ev.fromHostSnapshot || incomingFenced.includes(this.boundConvId)) {
+          for (const id of incomingFenced) {
+            this.fencedConvIds.add(id);
+          }
           if (ev.cwd?.trim()) {
             this.defaultCwd = ev.cwd.trim();
           }
@@ -285,6 +284,9 @@ export class AgyCommsAdapter {
           return;
         }
       }
+    }
+    for (const id of incomingFenced) {
+      this.fencedConvIds.add(id);
     }
 
     if (ev.cwd?.trim()) {

@@ -52,10 +52,14 @@ let credHoldFd: number | null = null;
 let credCatProc: ChildProcess | null = null;
 let ipcServer: net.Server | null = null;
 let startupReady = false;
-const queuedIpcEvents: Array<HookNotification & { updatedAt?: string }> = [];
+type HookEventWithStamp = HookNotification & { updatedAt?: string; seq?: number };
+type AppliedHookStamp = { updatedAt: string; seq: number | null; eventName: string };
+
+const queuedIpcEvents: HookEventWithStamp[] = [];
 let lastAppliedHookStateRaw: string | null = null;
-let lastAppliedUpdatedAt = '';
+const lastAppliedByConv = new Map<string, AppliedHookStamp>();
 let lastAppliedSessionStartAt = '';
+let lastAppliedSessionStartSeq: number | null = null;
 let hookQueue: Promise<void> = Promise.resolve();
 
 function enqueueHookTask(fn: () => Promise<void>): Promise<void> {
@@ -64,6 +68,84 @@ function enqueueHookTask(fn: () => Promise<void>): Promise<void> {
     process.stderr.write(`pi-comms hookQueue error: ${err instanceof Error ? err.message : String(err)}\n`);
   });
   return next;
+}
+
+function shouldApplyHookEvent(ev: HookEventWithStamp, fromDisk: boolean): boolean {
+  const convId = ev.conversationId?.trim() || '';
+  const updatedAt = typeof ev.updatedAt === 'string' ? ev.updatedAt : '';
+  const seq = typeof ev.seq === 'number' && Number.isFinite(ev.seq) ? ev.seq : null;
+
+  if (ev.hookEventName === 'SessionStart' && convId) {
+    if (seq !== null && lastAppliedSessionStartSeq !== null) {
+      if (seq < lastAppliedSessionStartSeq) return false;
+      if (
+        !fromDisk &&
+        seq === lastAppliedSessionStartSeq &&
+        lastAppliedHookStateRaw !== null &&
+        convId === adapter.getStatus().conversationId
+      ) {
+        return false;
+      }
+      return true;
+    }
+    if (updatedAt && lastAppliedSessionStartAt && updatedAt < lastAppliedSessionStartAt) {
+      return false;
+    }
+    if (
+      !fromDisk &&
+      updatedAt &&
+      updatedAt === lastAppliedSessionStartAt &&
+      lastAppliedHookStateRaw !== null &&
+      convId === adapter.getStatus().conversationId
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  const prev = convId ? lastAppliedByConv.get(convId) : undefined;
+  if (!prev) return true;
+  if (seq !== null && prev.seq !== null) {
+    if (seq < prev.seq) return false;
+    if (!fromDisk && seq === prev.seq && lastAppliedHookStateRaw !== null) {
+      return false;
+    }
+    return true;
+  }
+  if (updatedAt && prev.updatedAt) {
+    if (updatedAt < prev.updatedAt) return false;
+    if (
+      !fromDisk &&
+      updatedAt === prev.updatedAt &&
+      ev.hookEventName === prev.eventName &&
+      lastAppliedHookStateRaw !== null
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function recordAppliedHookEvent(ev: HookEventWithStamp): void {
+  const convId = ev.conversationId?.trim() || '';
+  const updatedAt = typeof ev.updatedAt === 'string' ? ev.updatedAt : '';
+  const seq = typeof ev.seq === 'number' && Number.isFinite(ev.seq) ? ev.seq : null;
+  if (ev.hookEventName === 'SessionStart' && convId) {
+    if (updatedAt && updatedAt > lastAppliedSessionStartAt) {
+      lastAppliedSessionStartAt = updatedAt;
+    }
+    if (seq !== null && (lastAppliedSessionStartSeq === null || seq > lastAppliedSessionStartSeq)) {
+      lastAppliedSessionStartSeq = seq;
+    }
+  }
+  if (convId) {
+    const prev = lastAppliedByConv.get(convId);
+    lastAppliedByConv.set(convId, {
+      updatedAt: updatedAt && (!prev?.updatedAt || updatedAt > prev.updatedAt) ? updatedAt : (prev?.updatedAt ?? ''),
+      seq: seq !== null && (prev?.seq === null || prev?.seq === undefined || seq > prev.seq) ? seq : (prev?.seq ?? null),
+      eventName: ev.hookEventName,
+    });
+  }
 }
 
 async function reconcileHookStateFromDisk(): Promise<void> {
@@ -75,58 +157,27 @@ async function reconcileHookStateFromDisk(): Promise<void> {
     return;
   }
   if (raw === lastAppliedHookStateRaw) return;
-  let parsed: HookNotification & { updatedAt?: string };
+  let parsed: HookEventWithStamp;
   try {
-    parsed = JSON.parse(raw) as HookNotification & { updatedAt?: string };
+    parsed = JSON.parse(raw) as HookEventWithStamp;
   } catch {
     return;
   }
-  const updatedAt = typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '';
-  if (updatedAt && lastAppliedUpdatedAt && updatedAt < lastAppliedUpdatedAt) {
+  if (!shouldApplyHookEvent(parsed, true)) {
+    lastAppliedHookStateRaw = raw;
     return;
   }
   lastAppliedHookStateRaw = raw;
-  if (updatedAt && updatedAt > lastAppliedUpdatedAt) {
-    lastAppliedUpdatedAt = updatedAt;
-  }
-  if (parsed.hookEventName === 'SessionStart' && updatedAt && updatedAt > lastAppliedSessionStartAt) {
-    lastAppliedSessionStartAt = updatedAt;
-  }
+  recordAppliedHookEvent(parsed);
   await adapter.handleHookEvent({ ...parsed, fromHostSnapshot: true });
 }
 
-async function processIpcEvent(ev: HookNotification & { updatedAt?: string }): Promise<void> {
+async function processIpcEvent(ev: HookEventWithStamp): Promise<void> {
   await reconcileHookStateFromDisk();
-  const updatedAt = typeof ev.updatedAt === 'string' ? ev.updatedAt : '';
-  if (ev.hookEventName === 'SessionStart' && ev.conversationId) {
-    if (
-      (updatedAt && lastAppliedSessionStartAt && updatedAt < lastAppliedSessionStartAt) ||
-      (updatedAt &&
-        updatedAt === lastAppliedSessionStartAt &&
-        lastAppliedHookStateRaw !== null &&
-        ev.conversationId === adapter.getStatus().conversationId)
-    ) {
-      return;
-    }
-    if (updatedAt && updatedAt > lastAppliedSessionStartAt) {
-      lastAppliedSessionStartAt = updatedAt;
-    }
-    if (updatedAt && updatedAt > lastAppliedUpdatedAt) {
-      lastAppliedUpdatedAt = updatedAt;
-    }
-    await adapter.handleHookEvent(ev);
+  if (!shouldApplyHookEvent(ev, false)) {
     return;
   }
-  if (updatedAt && lastAppliedUpdatedAt && updatedAt < lastAppliedUpdatedAt) {
-    return;
-  }
-  if (updatedAt && updatedAt === lastAppliedUpdatedAt && lastAppliedHookStateRaw !== null) {
-    // Disk snapshot from the same hook invocation already applied above.
-    return;
-  }
-  if (updatedAt && updatedAt > lastAppliedUpdatedAt) {
-    lastAppliedUpdatedAt = updatedAt;
-  }
+  recordAppliedHookEvent(ev);
   await adapter.handleHookEvent(ev);
 }
 

@@ -84,6 +84,7 @@ export function getTempRunFiles(runDir: string) {
     fifoPath: join(runDir, 'cred.fifo'),
     ipcSockPath: join(runDir, 'ipc.sock'),
     hookStatePath: join(runDir, 'hook-state.json'),
+    hookLockPath: join(runDir, 'hook-state.lock'),
     mcpStatePath: join(runDir, 'mcp-state.json'),
   };
 }

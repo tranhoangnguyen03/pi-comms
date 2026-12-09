@@ -1616,10 +1616,15 @@ test('Round 4 fixes: late Stop vs /clear race, busy reconcile, non-starving flus
       );
     });
   });
-  await new Promise((r) => setTimeout(r, 80));
-  mcpRace.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
-  await waitFor(() => raceResps.has(3), 4000, 'r4 race status D');
-  const raceStatusD = JSON.parse(raceResps.get(3).result.content[0].text);
+  let racePollId = 3;
+  let raceStatusD: any = null;
+  await waitFor(async () => {
+    const id = racePollId++;
+    mcpRace.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+    await waitFor(() => raceResps.has(id), 2000, `r4 race status ${id}`);
+    raceStatusD = JSON.parse(raceResps.get(id).result.content[0].text);
+    return raceStatusD.conversationId === convD && raceStatusD.fencedConversations.includes(convC);
+  }, 4000, 'r4 race status D');
   assert.equal(raceStatusD.conversationId, convD, 'queued SessionStart(B) must still win despite newer Stop(A) on disk');
   assert.ok(raceStatusD.fencedConversations.includes(convC));
   mcpRace.stdin.end();
@@ -1870,4 +1875,187 @@ test('Round 4 fixes: late Stop vs /clear race, busy reconcile, non-starving flus
   const lastEmitted = emittedStates.at(-1);
   assert.equal(lastEmitted?.connected, false, 'quarantineHeldConnection must publish connected: false after clearing client');
   assert.ok(lastEmitted?.holdReason, 'quarantineHeldConnection must publish holdReason');
+});
+
+test('Round 5 fixes: hook lock serialization, unscoped hook preserves Stop, per-conv MCP watermarks, dropped-IPC SessionStart reconcile, and non-wedging fencedConversationIds', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const net = await import('node:net');
+
+  // 1. hook.ts serializes overlapping Stop(old) and SessionStart(new) via hook-state.lock, keeping SessionStart(new).
+  const r5LockParent = join(shortRunRoot, 'r5-lock');
+  mkdirSync(r5LockParent, { recursive: true });
+  const r5LockEnv = {
+    ...process.env,
+    PI_COMMS_AGY_RUN_DIR: r5LockParent,
+    PI_COMMS_BROKER_DIR: join(shortRunRoot, `r5-lb-${randomUUID()}`),
+  };
+  const r5LockFiles = getTempRunFiles(resolveTempRunDir(process.pid, r5LockEnv));
+  const convSeq = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+  await runHook({ hookEventName: 'SessionStart', conversationId: convSeq[0], cwd: repoRoot }, r5LockEnv);
+
+  for (let idx = 0; idx < 3; idx++) {
+    const oldConv = convSeq[idx];
+    const nextConv = convSeq[idx + 1];
+    writeFileSync(r5LockFiles.hookLockPath, `${process.pid}\n`, { mode: 0o600 });
+    const pSwitch = runHook({ hookEventName: 'SessionStart', conversationId: nextConv, cwd: repoRoot }, r5LockEnv);
+    const pStop = runHook({ hookEventName: 'Stop', conversationId: oldConv, cwd: repoRoot }, r5LockEnv);
+    setTimeout(() => {
+      rmSync(r5LockFiles.hookLockPath, { force: true });
+    }, 60);
+    await Promise.all([pSwitch, pStop]);
+    const snap = JSON.parse(readFileSync(r5LockFiles.hookStatePath, 'utf8'));
+    assert.equal(snap.conversationId, nextConv, `iteration ${idx}: SessionStart(${nextConv}) must win over concurrent Stop(${oldConv})`);
+    assert.ok(snap.fencedConversationIds.includes(oldConv));
+    assert.equal(existsSync(r5LockFiles.hookLockPath), false);
+  }
+
+  // 2. Unscoped PreInvocation without conversationId preserves dropped Stop(conv) snapshot on disk.
+  await runHook({ hookEventName: 'Stop', conversationId: convSeq[3], cwd: repoRoot }, r5LockEnv);
+  await runHook({ hookEventName: 'PreInvocation', cwd: repoRoot, lastUserInput: 'unscoped ping' }, r5LockEnv);
+  const afterUnscoped = JSON.parse(readFileSync(r5LockFiles.hookStatePath, 'utf8'));
+  assert.equal(afterUnscoped.hookEventName, 'Stop');
+  assert.equal(afterUnscoped.conversationId, convSeq[3], 'unscoped hook must preserve prior scoped Stop snapshot');
+
+  // 3. Per-conversation MCP watermarks & dropped-IPC SessionStart disk reconciliation.
+  const r5McpParent = join(shortRunRoot, 'r5-mcp');
+  mkdirSync(r5McpParent, { recursive: true });
+  const r5McpEnv = {
+    ...process.env,
+    PI_COMMS_AGY_RUN_DIR: r5McpParent,
+    PI_COMMS_BROKER_DIR: join(shortRunRoot, `r5-mb-${randomUUID()}`),
+  };
+  const mcpR5 = spawn(process.execPath, [builtMcpPath], {
+    cwd: join(repoRoot, 'plugins/antigravity'),
+    env: r5McpEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  t.after(() => {
+    try {
+      mcpR5.kill('SIGKILL');
+    } catch {}
+  });
+  const r5Resps = new Map<number, any>();
+  let r5Buf = '';
+  mcpR5.stdout.on('data', (chunk) => {
+    r5Buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = r5Buf.indexOf('\n')) !== -1) {
+      const line = r5Buf.slice(0, nl).trim();
+      r5Buf = r5Buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (typeof msg.id === 'number') r5Resps.set(msg.id, msg);
+    }
+  });
+  mcpR5.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }) + '\n');
+  await waitFor(() => r5Resps.has(1), 4000, 'r5 mcp init');
+  mcpR5.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+
+  let r5NextId = 2;
+  const callR5Status = async () => {
+    const id = r5NextId++;
+    mcpR5.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+    await waitFor(() => r5Resps.has(id), 4000, `r5 status ${id}`);
+    return JSON.parse(r5Resps.get(id).result.content[0].text);
+  };
+  const sendIpc = (sockPath: string, payload: unknown) =>
+    new Promise<void>((resolveIpc, rejectIpc) => {
+      const sock = net.createConnection(sockPath);
+      sock.on('error', rejectIpc);
+      sock.on('connect', () => sock.end(JSON.stringify(payload) + '\n', () => resolveIpc()));
+    });
+
+  const convA = randomUUID();
+  const convB = randomUUID();
+  const convC = randomUUID();
+  const r5McpFiles = getTempRunFiles(resolveTempRunDir(process.pid, r5McpEnv));
+  await runHook({ hookEventName: 'SessionStart', conversationId: convA, cwd: repoRoot }, r5McpEnv);
+  assert.equal((await callR5Status()).conversationId, convA);
+
+  // Stop(A) wrote newer updatedAt (now+5000) to disk before IPC SessionStart(B) + PreInvocation(B, /comms-connect) (now+1000..1005).
+  const baseMs = Date.now();
+  writeAtomicPrivateJson(r5McpFiles.hookStatePath, {
+    hookEventName: 'Stop',
+    conversationId: convA,
+    cwd: repoRoot,
+    explicitConnect: false,
+    optInAuthorizedConvId: null,
+    updatedAt: new Date(baseMs + 5000).toISOString(),
+  });
+  await sendIpc(r5McpFiles.ipcSockPath, {
+    hookEventName: 'SessionStart',
+    conversationId: convB,
+    cwd: repoRoot,
+    fencedConversationIds: [convA],
+    updatedAt: new Date(baseMs + 1000).toISOString(),
+  });
+  await sendIpc(r5McpFiles.ipcSockPath, {
+    hookEventName: 'PreInvocation',
+    conversationId: convB,
+    cwd: repoRoot,
+    explicitConnect: true,
+    optInAuthorizedConvId: convB,
+    fencedConversationIds: [convA],
+    updatedAt: new Date(baseMs + 1005).toISOString(),
+  });
+
+  let statusB: any = null;
+  await waitFor(async () => {
+    statusB = await callR5Status();
+    return statusB.conversationId === convB && statusB.bootstrapCommand !== null;
+  }, 4000, 'r5 B SessionStart + /comms-connect applied past Stop(A) watermark');
+  assert.ok(statusB.fencedConversations.includes(convA));
+
+  // Dropped-IPC SessionStart(C, now+6000) written ONLY on disk after Stop(B, now+9000) already reconciled.
+  writeAtomicPrivateJson(r5McpFiles.hookStatePath, {
+    hookEventName: 'Stop',
+    conversationId: convB,
+    cwd: repoRoot,
+    explicitConnect: false,
+    optInAuthorizedConvId: convB,
+    fencedConversationIds: [convA],
+    updatedAt: new Date(baseMs + 9000).toISOString(),
+  });
+  assert.equal((await callR5Status()).busy, false);
+
+  writeAtomicPrivateJson(r5McpFiles.hookStatePath, {
+    hookEventName: 'SessionStart',
+    conversationId: convC,
+    cwd: repoRoot,
+    explicitConnect: false,
+    optInAuthorizedConvId: null,
+    fencedConversationIds: [convA, convB],
+    updatedAt: new Date(baseMs + 6000).toISOString(),
+  });
+  const statusC = await callR5Status();
+  assert.equal(statusC.conversationId, convC, 'reconcileHookStateFromDisk must apply SessionStart(C) despite newer Stop(B) watermark');
+  assert.ok(statusC.fencedConversations.includes(convB));
+  mcpR5.stdin.end();
+  await new Promise((r) => mcpR5.on('exit', r));
+
+  // 4. adapter.ts handleHookEvent ignores unscoped events before ingesting fencedConversationIds and switches cleanly on PreInvocation carrying fenced boundConvId.
+  const fenceOrderDir = join(root, `r5-fence-order-${randomUUID()}`);
+  const fAdapter = new AgyCommsAdapter({
+    stateDir: fenceOrderDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+  });
+  t.after(async () => {
+    await fAdapter.stop().catch(() => undefined);
+  });
+  const fConv1 = randomUUID();
+  const fConv2 = randomUUID();
+  await fAdapter.handleHookEvent({ hookEventName: 'SessionStart', conversationId: fConv1, cwd: repoRoot });
+  await fAdapter.handleHookEvent({ hookEventName: 'PreInvocation', fencedConversationIds: [fConv1], cwd: repoRoot });
+  assert.equal(fAdapter.getStatus().conversationId, fConv1);
+  assert.equal(fAdapter.getStatus().fencedConversations.includes(fConv1), false, 'ignored unscoped event must not fence active conversation');
+
+  await fAdapter.handleHookEvent({
+    hookEventName: 'PreInvocation',
+    conversationId: fConv2,
+    fencedConversationIds: [fConv1],
+    cwd: repoRoot,
+  });
+  assert.equal(fAdapter.getStatus().conversationId, fConv2, 'PreInvocation carrying fenced boundConvId must switch to new conversation');
+  assert.ok(fAdapter.getStatus().fencedConversations.includes(fConv1));
 });
