@@ -1259,7 +1259,7 @@ test('Round 2 fixes: claim reload prevents duplicate resume, non-UUID pair_updat
   assert.ok(a1.getStatus().holdReason, 'failed append must latch holdReason');
   assert.equal(a1.getStatus().connected, false, 'failed outbound journal write must quarantine connection immediately');
 
-  // 4. Dropped /clear SessionStart IPC is recovered via hook-state.json reconciliation in mcp.js.
+  // 4. Dropped /clear SessionStart IPC is recovered via hook-events.jsonl reconciliation in mcp.js.
   const recRunParent = join(shortRunRoot, 'rec-r');
   mkdirSync(recRunParent, { recursive: true });
   const recEnv = {
@@ -1545,6 +1545,7 @@ test('Round 4 fixes: late Stop vs /clear race, busy reconcile, non-starving flus
   const eventsAfterLateStop = readFileSync(r4Files.hookEventsPath, 'utf8')
     .trim()
     .split('\n')
+    .filter(Boolean)
     .map((line) => JSON.parse(line));
   assert.equal(eventsAfterLateStop.length, 3, 'append-only log must preserve all events without overwriting');
   assert.equal(eventsAfterLateStop[1].conversationId, convH2);
@@ -1960,6 +1961,7 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   const recordedLines = readFileSync(concFiles.hookEventsPath, 'utf8')
     .trim()
     .split('\n')
+    .filter(Boolean)
     .map((line) => JSON.parse(line));
   assert.equal(recordedLines.length, 1 + 10, 'every concurrent O_APPEND event must survive intact');
 
@@ -2121,6 +2123,7 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   const failFiles = getTempRunFiles(resolveTempRunDir(process.pid, failEnv));
   await runHook({ hookEventName: 'SessionStart', conversationId: wfConv, cwd: repoRoot }, failEnv);
   assert.equal((await mcpFail.getStatus()).conversationId, wfConv);
+  const origFailLogBytes = Buffer.byteLength(readFileSync(failFiles.hookEventsPath, 'utf8'), 'utf8');
 
   rmSync(failFiles.hookEventsPath, { force: true });
   mkdirSync(failFiles.hookEventsPath);
@@ -2133,6 +2136,24 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   await waitFor(async () => (await mcpFail.getStatus()).busy === true, 4000, 'PreInvocation busy despite EISDIR');
   await runHook({ hookEventName: 'Stop', conversationId: wfConv, cwd: repoRoot }, failEnv);
   await waitFor(async () => (await mcpFail.getStatus()).busy === false, 4000, 'Stop clears busy despite second EISDIR');
+
+  // Restoring a replacement hook-events.jsonl (new inode, >= prior byte offset) must still replay disk-only SessionStart.
+  rmSync(failFiles.hookEventsPath, { recursive: true, force: true });
+  const replacedConv = randomUUID();
+  const replacementLine =
+    JSON.stringify({
+      eventId: randomUUID(),
+      hookEventName: 'SessionStart',
+      conversationId: replacedConv,
+      cwd: `${repoRoot}/${'r'.repeat(64)}`,
+      explicitConnect: false,
+      updatedAt: new Date().toISOString(),
+    }) + '\n';
+  assert.ok(Buffer.byteLength(replacementLine, 'utf8') >= origFailLogBytes);
+  writeFileSync(failFiles.hookEventsPath, replacementLine, 'utf8');
+  const replacedStatus = await mcpFail.getStatus();
+  assert.equal(replacedStatus.conversationId, replacedConv, 'new log inode must reset byte offset even when size >= prior offset');
+  assert.ok(replacedStatus.fencedConversations.includes(wfConv));
   await mcpFail.close();
 
   // 5. Fresh mcp.js seeing [SessionStart(B), Stop(A)] without ever seeing SessionStart(A) stays bound to B.
@@ -2159,4 +2180,87 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   const hijStatus = await mcpHij.getStatus();
   assert.equal(hijStatus.conversationId, onlyB, 'Stop for unseen conversation A must never hijack bound conversation B');
   await mcpHij.close();
+
+  // 6. Leading-newline framing lets hook.js recover disk-only SessionStart after a truncated unterminated fragment.
+  const fragRunParent = join(shortRunRoot, 'aol-frag');
+  mkdirSync(fragRunParent, { recursive: true });
+  const fragEnv = {
+    ...process.env,
+    PI_COMMS_AGY_RUN_DIR: fragRunParent,
+    PI_COMMS_BROKER_DIR: join(shortRunRoot, `aol-frb-${randomUUID()}`),
+  };
+  const fragFiles = getTempRunFiles(resolveTempRunDir(process.pid, fragEnv));
+  ensurePrivateDir(fragFiles.runDir);
+  const fragConv1 = randomUUID();
+  const fragConv2 = randomUUID();
+  writeFileSync(
+    fragFiles.hookEventsPath,
+    JSON.stringify({ eventId: randomUUID(), hookEventName: 'SessionStart', conversationId: fragConv1, cwd: repoRoot, updatedAt: new Date().toISOString() }) +
+      '\n{"eventId":"short-write","hookEventName":"PreInvo',
+    'utf8',
+  );
+  await runHook({ hookEventName: 'SessionStart', conversationId: fragConv2, cwd: repoRoot }, fragEnv);
+  const mcpFrag = await spawnMcpHelper(fragEnv, 'aol-frag');
+  const fragStatus = await mcpFrag.getStatus();
+  assert.equal(fragStatus.conversationId, fragConv2, 'next append after truncated fragment must remain valid JSON line');
+  assert.ok(fragStatus.fencedConversations.includes(fragConv1));
+  await mcpFrag.close();
+
+  // 7. Cross-conv PreInvocation(B, /comms-connect) read from disk before IPC-only SessionStart(B) replays upon switch.
+  const defRunParent = join(shortRunRoot, 'aol-def');
+  mkdirSync(defRunParent, { recursive: true });
+  const defEnv = {
+    ...process.env,
+    PI_COMMS_AGY_RUN_DIR: defRunParent,
+    PI_COMMS_BROKER_DIR: join(shortRunRoot, `aol-dfb-${randomUUID()}`),
+  };
+  const mcpDef = await spawnMcpHelper(defEnv, 'aol-def');
+  const defFiles = getTempRunFiles(resolveTempRunDir(process.pid, defEnv));
+  const defConvX = randomUUID();
+  const defConvY = randomUUID();
+  await runHook({ hookEventName: 'SessionStart', conversationId: defConvX, cwd: repoRoot }, defEnv);
+  assert.equal((await mcpDef.getStatus()).conversationId, defConvX);
+
+  const defPreId = randomUUID();
+  appendFileSync(
+    defFiles.hookEventsPath,
+    JSON.stringify({
+      eventId: defPreId,
+      hookEventName: 'PreInvocation',
+      conversationId: defConvY,
+      cwd: repoRoot,
+      explicitConnect: true,
+      updatedAt: new Date().toISOString(),
+    }) + '\n',
+    'utf8',
+  );
+  // Trigger disk reconciliation while still bound to defConvX -> buffers defPreId without marking it seen.
+  assert.equal((await mcpDef.getStatus()).conversationId, defConvX);
+
+  // Now send SessionStart(defConvY) ONLY over IPC -> must bind defConvY AND replay deferred defPreId (/comms-connect).
+  await sendIpc(defFiles.ipcSockPath, {
+    eventId: randomUUID(),
+    hookEventName: 'SessionStart',
+    conversationId: defConvY,
+    cwd: repoRoot,
+    updatedAt: new Date().toISOString(),
+  });
+  let defStatusY: any = null;
+  await waitFor(async () => {
+    defStatusY = await mcpDef.getStatus();
+    return defStatusY.conversationId === defConvY && defStatusY.bootstrapCommand !== null && defStatusY.busy === true;
+  }, 4000, 'deferred PreInvocation(/comms-connect) replayed on SessionStart(Y)');
+  assert.ok(defStatusY.fencedConversations.includes(defConvX));
+
+  // Sending duplicate IPC copy of defPreId stays safely deduplicated.
+  await sendIpc(defFiles.ipcSockPath, {
+    eventId: defPreId,
+    hookEventName: 'PreInvocation',
+    conversationId: defConvY,
+    cwd: repoRoot,
+    explicitConnect: true,
+    updatedAt: new Date().toISOString(),
+  });
+  assert.equal((await mcpDef.getStatus()).conversationId, defConvY);
+  await mcpDef.close();
 });

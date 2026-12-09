@@ -147,7 +147,7 @@ async function main() {
   };
 
   try {
-    const lineBuf = Buffer.from(JSON.stringify(hookEvent) + '\n', 'utf8');
+    const lineBuf = Buffer.from('\n' + JSON.stringify(hookEvent) + '\n', 'utf8');
     const fd = openSync(
       files.hookEventsPath,
       constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0),
@@ -155,7 +155,12 @@ async function main() {
     );
     try {
       fchmodSync(fd, PRIVATE_FILE_MODE);
-      writeSync(fd, lineBuf);
+      let written = 0;
+      while (written < lineBuf.length) {
+        const n = writeSync(fd, lineBuf, written, lineBuf.length - written);
+        if (n <= 0) break;
+        written += n;
+      }
     } finally {
       closeSync(fd);
     }

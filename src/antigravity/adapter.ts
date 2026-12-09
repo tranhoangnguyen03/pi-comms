@@ -246,8 +246,8 @@ export class AgyCommsAdapter {
     return this.peerNames.get(id) ?? this.runtime?.approval(id)?.name ?? id;
   }
 
-  async handleHookEvent(ev: HookNotification): Promise<void> {
-    if (this.stopped) return;
+  async handleHookEvent(ev: HookNotification): Promise<boolean> {
+    if (this.stopped) return true;
     const name = ev.hookEventName || 'unknown';
     const rawConvId = ev.conversationId?.trim() || '';
     let convId: string | null = null;
@@ -259,10 +259,10 @@ export class AgyCommsAdapter {
       }
     }
     if (!convId) {
-      return;
+      return true;
     }
     if (this.fencedConvIds.has(convId)) {
-      return;
+      return true;
     }
     if (this.boundConvId !== null) {
       if (convId !== this.boundConvId) {
@@ -272,7 +272,7 @@ export class AgyCommsAdapter {
           }
           await this.fenceAndSwitch(this.boundConvId, convId);
         } else {
-          return;
+          return false;
         }
       }
     }
@@ -308,6 +308,7 @@ export class AgyCommsAdapter {
       this.scheduleFlush(180, 'immediate');
     }
     this.emitState();
+    return true;
   }
 
   async receiveLiveCredentials(creds: LiveCreds): Promise<{ ok: boolean; conversationId: string }> {

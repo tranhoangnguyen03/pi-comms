@@ -56,10 +56,15 @@ let startupReady = false;
 type HookEventRecord = HookNotification & { eventId?: string; updatedAt?: string };
 
 const queuedIpcEvents: HookEventRecord[] = [];
+let hookLogDev: number | null = null;
+let hookLogIno: number | null = null;
 let hookLogOffset = 0;
 let hookLogRemainder: Buffer = Buffer.alloc(0);
 const seenEventIds = new Set<string>();
+const deferredByConv = new Map<string, HookEventRecord[]>();
 const MAX_SEEN_EVENT_IDS = 4096;
+const MAX_DEFERRED_CONVS = 16;
+const MAX_DEFERRED_EVENTS_PER_CONV = 16;
 let hookQueue: Promise<void> = Promise.resolve();
 
 function enqueueHookTask(fn: () => Promise<void>): Promise<void> {
@@ -72,15 +77,46 @@ function enqueueHookTask(fn: () => Promise<void>): Promise<void> {
 
 async function applyHookEventOnce(ev: HookEventRecord): Promise<void> {
   const eventId = typeof ev.eventId === 'string' && ev.eventId.length > 0 ? ev.eventId : null;
+  if (eventId && seenEventIds.has(eventId)) return;
+
+  const applied = await adapter.handleHookEvent(ev);
+  const convId = ev.conversationId?.trim() || '';
+  if (!applied) {
+    if (ev.hookEventName !== 'Stop' && convId) {
+      let list = deferredByConv.get(convId);
+      if (!list) {
+        if (deferredByConv.size >= MAX_DEFERRED_CONVS) {
+          const oldestConv = deferredByConv.keys().next().value;
+          if (oldestConv !== undefined) deferredByConv.delete(oldestConv);
+        }
+        list = [];
+        deferredByConv.set(convId, list);
+      }
+      if (!eventId || !list.some((item) => item.eventId === eventId)) {
+        if (list.length >= MAX_DEFERRED_EVENTS_PER_CONV) list.shift();
+        list.push(ev);
+      }
+    }
+    return;
+  }
+
   if (eventId) {
-    if (seenEventIds.has(eventId)) return;
     seenEventIds.add(eventId);
     if (seenEventIds.size > MAX_SEEN_EVENT_IDS) {
       const oldest = seenEventIds.values().next().value;
       if (oldest !== undefined) seenEventIds.delete(oldest);
     }
   }
-  await adapter.handleHookEvent(ev);
+
+  if (ev.hookEventName === 'SessionStart' && convId) {
+    const queued = deferredByConv.get(convId);
+    if (queued) {
+      deferredByConv.delete(convId);
+      for (const item of queued) {
+        await applyHookEventOnce(item);
+      }
+    }
+  }
 }
 
 async function reconcileHookStateFromDisk(): Promise<void> {
@@ -91,7 +127,9 @@ async function reconcileHookStateFromDisk(): Promise<void> {
     fd = openSync(files.hookEventsPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     const st = fstatSync(fd);
     if (!st.isFile()) return;
-    if (st.size < hookLogOffset) {
+    if (hookLogDev !== st.dev || hookLogIno !== st.ino || st.size < hookLogOffset) {
+      hookLogDev = st.dev;
+      hookLogIno = st.ino;
       hookLogOffset = 0;
       hookLogRemainder = Buffer.alloc(0);
     }
