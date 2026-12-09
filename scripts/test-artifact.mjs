@@ -1,28 +1,151 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+
 const root = mkdtempSync(join(tmpdir(), 'pc-package-'));
 try {
   execFileSync('npm', ['run', 'build'], { stdio: 'inherit' });
   const [pack] = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', root], { encoding: 'utf8' }));
-  assert.ok(pack.files.some(f => f.path === 'dist/extension.js'));
-  assert.ok(pack.files.some(f => f.path === 'dist/transport/broker/broker.js'));
-  assert.ok(pack.files.some(f => f.path === 'THIRD-PARTY-NOTICES.md'));
-  assert.ok(pack.files.some(f => f.path === 'skills/pi-comms/SKILL.md'), 'on-demand collaboration skill must be included');
-  assert.ok(pack.files.some(f => f.path === 'docs/INTEGRATION.md'), 'supported organizer integration contract must be packed');
-  assert.ok(pack.files.some(f => f.path === 'docs/PIG-CROSS-HOME-QUALIFICATION.md'), 'manual cross-home runbook must be packed');
+  const paths = new Set(pack.files.map(f => f.path));
+  for (const required of [
+    'dist/extension.js',
+    'dist/transport/broker/broker.js',
+    'dist/antigravity/cli.js',
+    'plugins/antigravity/plugin.json',
+    'plugins/antigravity/mcp_config.json',
+    'plugins/antigravity/hooks.json',
+    'plugins/antigravity/package.json',
+    'plugins/antigravity/LICENSE',
+    'plugins/antigravity/THIRD-PARTY-NOTICES.md',
+    'plugins/antigravity/dist/mcp.js',
+    'plugins/antigravity/dist/hook.js',
+    'plugins/antigravity/dist/VERSION',
+    'plugins/antigravity/dist/transport/broker/broker.js',
+    'plugins/antigravity/skills/comms-connect/SKILL.md',
+    'plugins/antigravity/skills/pi-comms/SKILL.md',
+    'THIRD-PARTY-NOTICES.md',
+    'skills/pi-comms/SKILL.md',
+    'docs/INTEGRATION.md',
+    'docs/PIG-CROSS-HOME-QUALIFICATION.md',
+  ]) {
+    assert.ok(paths.has(required), `packed tarball missing ${required}`);
+  }
+  assert.ok(!pack.files.some(f => /^plugins\/antigravity\/dist\/.*\.map$/.test(f.path)), 'antigravity bundles must not include source maps');
   assert.ok(!pack.files.some(f => /^(prototype|test|src|\.scratch|node_modules)\//.test(f.path)));
+
   const prefix = join(root, 'install'); mkdirSync(prefix);
   writeFileSync(join(prefix, 'package.json'), '{"private":true,"type":"module"}');
   execFileSync('npm', ['install', '--ignore-scripts', '--omit=dev', '--legacy-peer-deps', '--no-audit', '--no-fund', join(root, pack.filename)], { cwd: prefix, stdio: 'inherit' });
   const installed = join(prefix, 'node_modules/pi-comms');
   const manifest = JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8'));
   const sourceManifest = JSON.parse(readFileSync('package.json', 'utf8'));
-  assert.equal(manifest.version, sourceManifest.version); assert.deepEqual(manifest.pi.extensions, ['./dist/extension.js']); assert.deepEqual(manifest.pi.skills, ['./skills']);
+  const pluginManifest = JSON.parse(readFileSync(join(installed, 'plugins/antigravity/plugin.json'), 'utf8'));
+  assert.equal(manifest.version, sourceManifest.version);
+  assert.equal(pluginManifest.version, manifest.version);
+  assert.equal(manifest.bin?.['pi-comms-agy'], './dist/antigravity/cli.js');
+  assert.equal(readFileSync(join(installed, 'dist/antigravity/cli.js'), 'utf8').startsWith('#!/usr/bin/env node\n'), true);
+  assert.deepEqual(manifest.pi.extensions, ['./dist/extension.js']); assert.deepEqual(manifest.pi.skills, ['./skills']);
   assert.equal(manifest.dependencies, undefined, 'no runtime dependencies bundled; host supplies Pi/typebox/TUI');
+
+  // Verify installed .bin/pi-comms-agy link/uninstall and copied standalone plugin without source tree.
+  const binExe = join(prefix, 'node_modules/.bin/pi-comms-agy');
+  const home1 = join(root, 'h1'); mkdirSync(home1, { recursive: true });
+  const env1 = {
+    ...process.env,
+    HOME: home1,
+    PI_CODING_AGENT_DIR: join(root, 'a1'),
+    PI_COMMS_BROKER_DIR: join(root, 'b1'),
+    PI_COMMS_AGY_BIN: '/nonexistent/agy',
+  };
+  execFileSync(binExe, ['install', '--link-bin'], { env: env1, stdio: 'inherit' });
+  assert.ok(lstatSync(join(home1, '.gemini/config/plugins/pi-comms')).isSymbolicLink());
+  assert.ok(lstatSync(join(home1, '.local/bin/pi-comms-agy')).isSymbolicLink());
+  execFileSync(binExe, ['list'], { env: env1, stdio: 'inherit' });
+  execFileSync(binExe, ['uninstall'], { env: env1, stdio: 'inherit' });
+  assert.equal(existsSync(join(home1, '.gemini/config/plugins/pi-comms')), false);
+
+  const copyPrefix = join(root, 'copy-install'); mkdirSync(copyPrefix);
+  writeFileSync(join(copyPrefix, 'package.json'), '{"private":true,"type":"module"}');
+  execFileSync('npm', ['install', '--ignore-scripts', '--omit=dev', '--legacy-peer-deps', '--no-audit', '--no-fund', join(root, pack.filename)], { cwd: copyPrefix, stdio: 'inherit' });
+  const copyHome = join(root, 'h2'); mkdirSync(copyHome, { recursive: true });
+  const copyEnv = {
+    ...process.env,
+    HOME: copyHome,
+    PI_CODING_AGENT_DIR: join(root, 'a2'),
+    PI_COMMS_BROKER_DIR: join(root, 'b2'),
+    PI_COMMS_AGY_BIN: '/nonexistent/agy',
+  };
+  execFileSync(join(copyPrefix, 'node_modules/.bin/pi-comms-agy'), ['install', '--copy'], { env: copyEnv, stdio: 'inherit' });
+  rmSync(join(copyPrefix, 'node_modules'), { recursive: true, force: true });
+
+  const copiedPluginDir = join(copyHome, '.gemini/config/plugins/pi-comms');
+  const copyRunParent = join(root, 'r');
+  mkdirSync(copyRunParent, { recursive: true });
+  const standaloneEnv = { ...copyEnv, PI_COMMS_AGY_RUN_DIR: copyRunParent };
+
+  const hookPlain = execFileSync(process.execPath, ['./dist/hook.js'], {
+    cwd: copiedPluginDir,
+    env: standaloneEnv,
+    input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: '11111111-1111-4111-8111-111111111111', lastUserInput: 'hello' }),
+    encoding: 'utf8',
+  });
+  assert.deepEqual(JSON.parse(hookPlain), {});
+
+  const hookConnect = execFileSync(process.execPath, ['./dist/hook.js'], {
+    cwd: copiedPluginDir,
+    env: standaloneEnv,
+    input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: '11111111-1111-4111-8111-111111111111', lastUserInput: '/comms-connect' }),
+    encoding: 'utf8',
+  });
+  assert.equal(JSON.parse(hookConnect).injectSteps.length, 1);
+
+  await new Promise((resolveMcp, rejectMcp) => {
+    const mcpProc = spawn(process.execPath, ['./dist/mcp.js'], { cwd: copiedPluginDir, env: standaloneEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+    const responses = new Map();
+    let buf = '';
+    const timer = setTimeout(() => {
+      mcpProc.kill('SIGKILL');
+      rejectMcp(new Error('Copied standalone MCP probe timed out'));
+    }, 8000);
+    mcpProc.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (typeof msg.id === 'number') responses.set(msg.id, msg);
+        if (msg.id === 1) {
+          mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+          mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n');
+        } else if (msg.id === 2) {
+          assert.equal(msg.result.tools.length, 5);
+          mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+        } else if (msg.id === 3) {
+          assert.equal(msg.result.isError, false);
+          mcpProc.stdin.end();
+        }
+      }
+    });
+    mcpProc.on('error', (err) => { clearTimeout(timer); rejectMcp(err); });
+    mcpProc.on('exit', (code) => {
+      clearTimeout(timer);
+      try {
+        assert.equal(code, 0);
+        assert.equal(responses.has(3), true);
+        assert.equal(existsSync(join(copyRunParent, 'pc-agy')), false);
+        resolveMcp();
+      } catch (e) {
+        rejectMcp(e);
+      }
+    });
+    mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }) + '\n');
+  });
+
   // Load through the real Pi resource loader, which supplies host module mappings.
   const sdk = pathToFileURL(resolve('node_modules/@earendil-works/pi-coding-agent/dist/index.js')).href;
   const probe = `import assert from 'node:assert/strict';
@@ -33,7 +156,7 @@ await loader.reload();
 const result = loader.getExtensions(); assert.deepEqual(result.errors, []); assert.equal(result.extensions.length, 1); console.log('Installed artifact loaded by Pi 1.8.0');
 
 // Load the *package root*, not only the compiled extension. The package manifest
-// must advertise its skill to Pi's normal resource loader.
+// must advertise only Pi's own skill to Pi's normal resource loader.
 const packageLoader = new DefaultResourceLoader({
   cwd: ${JSON.stringify(prefix)},
   agentDir: ${JSON.stringify(join(root, 'agent'))},
@@ -46,10 +169,8 @@ assert.deepEqual(packageResult.errors, []);
 assert.equal(packageResult.extensions.length, 1, 'package root must expose the extension');
 const discovered = packageLoader.getSkills();
 assert.deepEqual(discovered.diagnostics.filter(d => d.type === 'error'), [], 'skill discovery must have no errors');
-const matches = discovered.skills.filter(s => s.name === 'pi-comms');
-assert.equal(matches.length, 1, 'installed package must advertise exactly one pi-comms skill');
-assert.ok(matches[0].filePath.startsWith(${JSON.stringify(installed)}), 'skill must load from installed artifact');
-assert.match(readFileSync(matches[0].filePath, 'utf8'), /# Communicate with Pi colleagues/);
+assert.deepEqual(discovered.skills.map(s => s.filePath), [${JSON.stringify(join(installed, 'skills/pi-comms/SKILL.md'))}], 'installed package must expose only skills/pi-comms/SKILL.md to Pi');
+assert.match(readFileSync(discovered.skills[0].filePath, 'utf8'), /# Communicate with Pi colleagues/);
 console.log('Installed package advertises pi-comms skill through Pi resource loader');`;
   const file = join(root, 'probe.mjs'); writeFileSync(file, probe);
   execFileSync(process.execPath, [file], { env: { ...process.env, PI_CODING_AGENT_DIR: join(root, 'agent') }, stdio: 'inherit' });
