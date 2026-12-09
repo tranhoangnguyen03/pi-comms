@@ -11,6 +11,7 @@ import {
   mkdtempSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -2123,12 +2124,14 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   const failFiles = getTempRunFiles(resolveTempRunDir(process.pid, failEnv));
   await runHook({ hookEventName: 'SessionStart', conversationId: wfConv, cwd: repoRoot }, failEnv);
   assert.equal((await mcpFail.getStatus()).conversationId, wfConv);
+  const origFailStat = lstatSync(failFiles.hookEventsPath);
   const origFailLogBytes = Buffer.byteLength(readFileSync(failFiles.hookEventsPath, 'utf8'), 'utf8');
-
-  rmSync(failFiles.hookEventsPath, { force: true });
+  const oldLogBackup = join(shortRunRoot, `aol-orig-${randomUUID()}`);
+  renameSync(failFiles.hookEventsPath, oldLogBackup);
   mkdirSync(failFiles.hookEventsPath);
   t.after(() => {
     try {
+      rmSync(oldLogBackup, { force: true });
       rmSync(failFiles.hookEventsPath, { recursive: true, force: true });
     } catch {}
   });
@@ -2137,7 +2140,7 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   await runHook({ hookEventName: 'Stop', conversationId: wfConv, cwd: repoRoot }, failEnv);
   await waitFor(async () => (await mcpFail.getStatus()).busy === false, 4000, 'Stop clears busy despite second EISDIR');
 
-  // Restoring a replacement hook-events.jsonl (new inode, >= prior byte offset) must still replay disk-only SessionStart.
+  // Restoring a replacement hook-events.jsonl (guaranteed distinct inode, >= prior byte offset) must still replay disk-only SessionStart.
   rmSync(failFiles.hookEventsPath, { recursive: true, force: true });
   const replacedConv = randomUUID();
   const replacementLine =
@@ -2151,9 +2154,30 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
     }) + '\n';
   assert.ok(Buffer.byteLength(replacementLine, 'utf8') >= origFailLogBytes);
   writeFileSync(failFiles.hookEventsPath, replacementLine, 'utf8');
+  assert.notEqual(lstatSync(failFiles.hookEventsPath).ino, origFailStat.ino, 'backup must keep original inode held');
   const replacedStatus = await mcpFail.getStatus();
   assert.equal(replacedStatus.conversationId, replacedConv, 'new log inode must reset byte offset even when size >= prior offset');
   assert.ok(replacedStatus.fencedConversations.includes(wfConv));
+
+  // Direct atomic rename replacement (never missing/non-file between reads) also resets offset via dev/ino check.
+  const swappedConv = randomUUID();
+  const swapTmp = join(shortRunRoot, `aol-swap-${randomUUID()}`);
+  t.after(() => rmSync(swapTmp, { force: true }));
+  const swapLine =
+    JSON.stringify({
+      eventId: randomUUID(),
+      hookEventName: 'SessionStart',
+      conversationId: swappedConv,
+      cwd: `${repoRoot}/${'s'.repeat(96)}`,
+      explicitConnect: false,
+      updatedAt: new Date().toISOString(),
+    }) + '\n';
+  assert.ok(Buffer.byteLength(swapLine, 'utf8') >= Buffer.byteLength(replacementLine, 'utf8'));
+  writeFileSync(swapTmp, swapLine, 'utf8');
+  renameSync(swapTmp, failFiles.hookEventsPath);
+  const swappedStatus = await mcpFail.getStatus();
+  assert.equal(swappedStatus.conversationId, swappedConv);
+  assert.ok(swappedStatus.fencedConversations.includes(replacedConv));
   await mcpFail.close();
 
   // 5. Fresh mcp.js seeing [SessionStart(B), Stop(A)] without ever seeing SessionStart(A) stays bound to B.
@@ -2224,20 +2248,29 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   const defPreId = randomUUID();
   appendFileSync(
     defFiles.hookEventsPath,
-    JSON.stringify({
-      eventId: defPreId,
-      hookEventName: 'PreInvocation',
-      conversationId: defConvY,
-      cwd: repoRoot,
-      explicitConnect: true,
-      updatedAt: new Date().toISOString(),
-    }) + '\n',
+    [
+      JSON.stringify({
+        eventId: defPreId,
+        hookEventName: 'PreInvocation',
+        conversationId: defConvY,
+        cwd: repoRoot,
+        explicitConnect: true,
+        updatedAt: new Date().toISOString(),
+      }),
+      JSON.stringify({
+        eventId: randomUUID(),
+        hookEventName: 'Stop',
+        conversationId: defConvY,
+        cwd: repoRoot,
+        updatedAt: new Date().toISOString(),
+      }),
+    ].join('\n') + '\n',
     'utf8',
   );
-  // Trigger disk reconciliation while still bound to defConvX -> buffers defPreId without marking it seen.
+  // Trigger disk reconciliation while still bound to defConvX -> buffers defPreId + Stop(defConvY) without marking them seen.
   assert.equal((await mcpDef.getStatus()).conversationId, defConvX);
 
-  // Now send SessionStart(defConvY) ONLY over IPC -> must bind defConvY AND replay deferred defPreId (/comms-connect).
+  // Now send SessionStart(defConvY) ONLY over IPC -> must bind defConvY, replay PreInvocation(/comms-connect) AND Stop(defConvY) in order (authorized + idle).
   await sendIpc(defFiles.ipcSockPath, {
     eventId: randomUUID(),
     hookEventName: 'SessionStart',
@@ -2248,11 +2281,11 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   let defStatusY: any = null;
   await waitFor(async () => {
     defStatusY = await mcpDef.getStatus();
-    return defStatusY.conversationId === defConvY && defStatusY.bootstrapCommand !== null && defStatusY.busy === true;
-  }, 4000, 'deferred PreInvocation(/comms-connect) replayed on SessionStart(Y)');
+    return defStatusY.conversationId === defConvY && defStatusY.bootstrapCommand !== null && defStatusY.busy === false;
+  }, 4000, 'deferred PreInvocation(/comms-connect) + Stop(Y) replayed on SessionStart(Y)');
   assert.ok(defStatusY.fencedConversations.includes(defConvX));
 
-  // Sending duplicate IPC copy of defPreId stays safely deduplicated.
+  // Sending duplicate IPC copy of defPreId stays deduplicated and must not flip busy back to true.
   await sendIpc(defFiles.ipcSockPath, {
     eventId: defPreId,
     hookEventName: 'PreInvocation',
@@ -2261,6 +2294,7 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
     explicitConnect: true,
     updatedAt: new Date().toISOString(),
   });
-  assert.equal((await mcpDef.getStatus()).conversationId, defConvY);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal((await mcpDef.getStatus()).busy, false, 'duplicate defPreId over IPC must stay deduplicated');
   await mcpDef.close();
 });

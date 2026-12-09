@@ -82,7 +82,7 @@ async function applyHookEventOnce(ev: HookEventRecord): Promise<void> {
   const applied = await adapter.handleHookEvent(ev);
   const convId = ev.conversationId?.trim() || '';
   if (!applied) {
-    if (ev.hookEventName !== 'Stop' && convId) {
+    if ((ev.hookEventName !== 'Stop' || deferredByConv.has(convId)) && convId) {
       let list = deferredByConv.get(convId);
       if (!list) {
         if (deferredByConv.size >= MAX_DEFERRED_CONVS) {
@@ -119,14 +119,27 @@ async function applyHookEventOnce(ev: HookEventRecord): Promise<void> {
   }
 }
 
+function resetHookLogCursor(): void {
+  hookLogDev = null;
+  hookLogIno = null;
+  hookLogOffset = 0;
+  hookLogRemainder = Buffer.alloc(0);
+}
+
 async function reconcileHookStateFromDisk(): Promise<void> {
-  if (!existsSync(files.hookEventsPath)) return;
+  if (!existsSync(files.hookEventsPath)) {
+    resetHookLogCursor();
+    return;
+  }
   let fd: number | null = null;
   let chunkBuf: Buffer = Buffer.alloc(0);
   try {
     fd = openSync(files.hookEventsPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     const st = fstatSync(fd);
-    if (!st.isFile()) return;
+    if (!st.isFile()) {
+      resetHookLogCursor();
+      return;
+    }
     if (hookLogDev !== st.dev || hookLogIno !== st.ino || st.size < hookLogOffset) {
       hookLogDev = st.dev;
       hookLogIno = st.ino;
@@ -145,7 +158,10 @@ async function reconcileHookStateFromDisk(): Promise<void> {
       hookLogOffset += filled;
       chunkBuf = filled === toRead ? buf : buf.subarray(0, filled);
     }
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      resetHookLogCursor();
+    }
     return;
   } finally {
     if (fd !== null) {
