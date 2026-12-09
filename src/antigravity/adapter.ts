@@ -45,6 +45,7 @@ export type HookNotification = {
   terminationReason?: string | null;
   explicitConnect?: boolean;
   optInAuthorizedConvId?: string | null;
+  fencedConversationIds?: string[];
   fromHostSnapshot?: boolean;
 };
 
@@ -86,6 +87,7 @@ export interface AdapterOptions {
   waitUntilIdle?: (creds: LiveCreds, shouldAbort: () => boolean, maxWaitMs?: number) => Promise<boolean>;
   injectMessage?: (creds: LiveCreds, title: string, content: string, agyBin: string) => Promise<unknown>;
   beforeFlush?: () => Promise<void>;
+  busyReconcileIntervalMs?: number;
   onStateChange?: (status: AdapterStatus) => void;
 }
 
@@ -153,6 +155,7 @@ export class AgyCommsAdapter {
   private readonly waitUntilIdleFn: (creds: LiveCreds, shouldAbort: () => boolean, maxWaitMs?: number) => Promise<boolean>;
   private readonly injectFn: (creds: LiveCreds, title: string, content: string, agyBin: string) => Promise<unknown>;
   private readonly beforeFlush?: () => Promise<void>;
+  private readonly busyReconcileIntervalMs: number;
   private readonly onStateChange?: (status: AdapterStatus) => void;
 
   private boundConvId: string | null = null;
@@ -176,8 +179,11 @@ export class AgyCommsAdapter {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private flushTimer: NodeJS.Timeout | null = null;
   private titleTimer: NodeJS.Timeout | null = null;
+  private busyReconcileTimer: NodeJS.Timeout | null = null;
   private flushing = false;
   private pendingFlushDelayMs: number | null = null;
+  private flushDueAt = 0;
+  private flushWakeEpoch = 0;
   private idleRetryCount = 0;
   private idleBackoffUntil = 0;
   private reconnectDelayMs = 1000;
@@ -197,6 +203,7 @@ export class AgyCommsAdapter {
     this.waitUntilIdleFn = options.waitUntilIdle ?? waitUntilConversationIdle;
     this.injectFn = options.injectMessage ?? injectAgentMessage;
     this.beforeFlush = options.beforeFlush;
+    this.busyReconcileIntervalMs = options.busyReconcileIntervalMs ?? 2000;
     this.onStateChange = options.onStateChange;
   }
 
@@ -254,6 +261,13 @@ export class AgyCommsAdapter {
         convId = null;
       }
     }
+    if (Array.isArray(ev.fencedConversationIds)) {
+      for (const id of ev.fencedConversationIds) {
+        if (typeof id === 'string' && isValidUuid(id)) {
+          this.fencedConvIds.add(id);
+        }
+      }
+    }
     if (convId && this.fencedConvIds.has(convId)) {
       return;
     }
@@ -291,11 +305,14 @@ export class AgyCommsAdapter {
 
     if (name === 'PreInvocation') {
       this.busy = true;
+      this.startBusyReconcileTimer();
       this.publishActivity(true);
     } else if (name === 'Stop') {
       this.busy = false;
+      this.stopBusyReconcileTimer();
       this.idleRetryCount = 0;
       this.idleBackoffUntil = 0;
+      this.flushWakeEpoch += 1;
       this.publishActivity(true);
       void this.syncTitleFromLs();
       this.scheduleFlush(180, 'immediate');
@@ -326,6 +343,7 @@ export class AgyCommsAdapter {
     this.liveCreds = boundCreds;
     this.idleRetryCount = 0;
     this.idleBackoffUntil = 0;
+    this.flushWakeEpoch += 1;
     const meta = await this.getConvMeta(boundCreds).catch(() => null);
     if (this.stopped || this.boundConvId !== convId || this.liveCreds !== boundCreds) {
       throw new Error('CONTEXT_LOST: conversation changed while refreshing credentials');
@@ -430,10 +448,12 @@ export class AgyCommsAdapter {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this.stopBusyReconcileTimer();
     this.asks?.end('context-lost');
     this.busy = false;
     this.pairSnapshotReady = false;
     this.pendingFlushDelayMs = null;
+    this.flushDueAt = 0;
     this.idleRetryCount = 0;
     this.idleBackoffUntil = 0;
     this.liveCreds = null;
@@ -461,13 +481,14 @@ export class AgyCommsAdapter {
   private quarantineHeldConnection(owner: Runtime, candidate = this.client): void {
     if (this.stopped || this.runtime !== owner || !owner.holdReason()) return;
     this.asks?.end('interrupted');
-    this.emitState();
-    if (!candidate) return;
-    if (this.client === candidate) {
-      this.client = null;
-      this.pairSnapshotReady = false;
+    if (candidate) {
+      if (this.client === candidate) {
+        this.client = null;
+        this.pairSnapshotReady = false;
+      }
+      candidate.suspendForRecoveryHold();
     }
-    candidate.suspendForRecoveryHold();
+    this.emitState();
   }
 
   async ensureConnection(): Promise<void> {
@@ -734,8 +755,27 @@ export class AgyCommsAdapter {
     this.titleTimer = setInterval(() => {
       this.publishActivity(false);
       void this.syncTitleFromLs();
+      void this.beforeFlush?.().catch(() => undefined);
     }, 30_000);
     this.titleTimer.unref();
+  }
+
+  private startBusyReconcileTimer() {
+    if (this.stopped || this.busyReconcileTimer || !this.beforeFlush) return;
+    this.busyReconcileTimer = setInterval(() => {
+      if (this.stopped || !this.busy) {
+        this.stopBusyReconcileTimer();
+        return;
+      }
+      void this.beforeFlush?.().catch(() => undefined);
+    }, this.busyReconcileIntervalMs);
+    this.busyReconcileTimer.unref();
+  }
+
+  private stopBusyReconcileTimer() {
+    if (!this.busyReconcileTimer) return;
+    clearInterval(this.busyReconcileTimer);
+    this.busyReconcileTimer = null;
   }
 
   private publishActivity(force = false) {
@@ -782,10 +822,11 @@ export class AgyCommsAdapter {
 
   private scheduleFlush(delayMs = 180, mode: 'normal' | 'backoff' | 'immediate' = 'normal') {
     if (this.stopped) return;
+    const now = Date.now();
     if (mode === 'immediate') {
       this.idleBackoffUntil = 0;
     }
-    const remainingBackoff = mode === 'normal' ? Math.max(0, this.idleBackoffUntil - Date.now()) : 0;
+    const remainingBackoff = mode === 'normal' ? Math.max(0, this.idleBackoffUntil - now) : 0;
     const effectiveDelay = Math.max(delayMs, remainingBackoff);
     if (this.flushing) {
       if (mode === 'backoff') {
@@ -797,12 +838,20 @@ export class AgyCommsAdapter {
       }
       return;
     }
-    if (mode === 'normal' && remainingBackoff > 0 && this.flushTimer) {
-      return;
+    const targetDueAt = now + effectiveDelay;
+    if (this.flushTimer) {
+      if (mode === 'normal' && this.flushDueAt > 0 && (remainingBackoff > 0 || this.flushDueAt <= targetDueAt)) {
+        return;
+      }
+      if (mode === 'immediate' && this.flushDueAt > 0 && this.flushDueAt <= targetDueAt) {
+        return;
+      }
+      clearTimeout(this.flushTimer);
     }
-    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushDueAt = targetDueAt;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
+      this.flushDueAt = 0;
       void this.flushPendingInjections().catch((err) => {
         process.stderr.write(
           `pi-comms flushPendingInjections error: ${err instanceof Error ? err.message : String(err)}\n`,
@@ -893,6 +942,7 @@ export class AgyCommsAdapter {
         if (!initialEligible.length) break;
         if (!creds || creds.conversationId !== convId) break;
 
+        const wakeEpoch = this.flushWakeEpoch;
         const idle = await this.waitUntilIdleFn(
           creds,
           () =>
@@ -923,6 +973,7 @@ export class AgyCommsAdapter {
         ) {
           if (
             !idle &&
+            this.flushWakeEpoch === wakeEpoch &&
             !this.stopped &&
             !this.busy &&
             this.boundConvId === convId &&
@@ -1047,14 +1098,16 @@ export class AgyCommsAdapter {
           break;
         }
 
+        const targetRuntime =
+          !this.stopped && this.boundConvId === convId && this.runtime ? this.runtime : currentRuntime;
         try {
-          currentRuntime.handedOff(deliveredIds, 'agy agentapi send-message');
-          currentRuntime.summarized(plan.summarized);
+          targetRuntime.handedOff(deliveredIds, 'agy agentapi send-message');
+          targetRuntime.summarized(plan.summarized);
         } catch (error) {
           process.stderr.write(
             `pi-comms handedOff persistence error: ${error instanceof Error ? error.message : String(error)}\n`,
           );
-          this.quarantineHeldConnection(currentRuntime);
+          this.quarantineHeldConnection(targetRuntime);
           this.emitState();
           break;
         }
@@ -1090,7 +1143,7 @@ export class AgyCommsAdapter {
     if (this.stopped || this.generation !== startGen || this.boundConvId !== convId) {
       throw new Error('CONTEXT_LOST');
     }
-    const matches = sessions.filter((p) => p.id !== this.boundConvId && p.name === target);
+    const matches = sessions.filter((p) => p.id !== this.boundConvId && isValidUuid(p.id) && p.name === target);
     if (matches.length > 1) {
       throw new Error(
         `AMBIGUOUS_PEER: ${matches.map((p) => `${p.name} · ${p.id}`).join('; ')}`,
@@ -1463,6 +1516,7 @@ export class AgyCommsAdapter {
     this.stopped = true;
     this.generation += 1;
     this.pendingFlushDelayMs = null;
+    this.flushDueAt = 0;
     this.idleBackoffUntil = 0;
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
@@ -1476,6 +1530,7 @@ export class AgyCommsAdapter {
       clearInterval(this.titleTimer);
       this.titleTimer = null;
     }
+    this.stopBusyReconcileTimer();
     this.asks?.end('context-lost');
     const c = this.client;
     this.client = null;

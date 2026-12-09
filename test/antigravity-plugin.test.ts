@@ -1487,3 +1487,387 @@ test('Round 3 fixes: claim-before-write on losing resume, beforeFlush /clear fen
   assert.ok(boTimes.length >= 2);
   assert.ok(boTimes[1] - boTimes[0] >= 500, `expected >=500ms backoff despite concurrent msgs, got ${boTimes[1] - boTimes[0]}ms`);
 });
+
+test('Round 4 fixes: late Stop vs /clear race, busy reconcile, non-starving flush, wakeup epoch, reconnect handoff, quarantine emit, and resolvePeer UUID filter', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const net = await import('node:net');
+  const main = await connectPiPeer('main-r4');
+  t.after(async () => {
+    await main.client.disconnect().catch(() => undefined);
+  });
+
+  // 1a. hook.ts refuses to let late Stop(A) overwrite hook-state.json after SessionStart(B).
+  const r4RunParent = join(shortRunRoot, 'r4-h');
+  mkdirSync(r4RunParent, { recursive: true });
+  const r4Env = {
+    ...process.env,
+    PI_COMMS_AGY_RUN_DIR: r4RunParent,
+    PI_COMMS_BROKER_DIR: join(shortRunRoot, `r4-hb-${randomUUID()}`),
+  };
+  const mcpHook = spawn(process.execPath, [builtMcpPath], {
+    cwd: join(repoRoot, 'plugins/antigravity'),
+    env: r4Env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  t.after(() => {
+    try {
+      mcpHook.kill('SIGKILL');
+    } catch {}
+  });
+  const hookResps = new Map<number, any>();
+  let hookBuf = '';
+  mcpHook.stdout.on('data', (chunk) => {
+    hookBuf += chunk.toString('utf8');
+    let nl;
+    while ((nl = hookBuf.indexOf('\n')) !== -1) {
+      const line = hookBuf.slice(0, nl).trim();
+      hookBuf = hookBuf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (typeof msg.id === 'number') hookResps.set(msg.id, msg);
+    }
+  });
+  mcpHook.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }) + '\n');
+  await waitFor(() => hookResps.has(1), 4000, 'r4 hook init');
+  mcpHook.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+
+  const convH1 = randomUUID();
+  const convH2 = randomUUID();
+  const r4Files = getTempRunFiles(resolveTempRunDir(process.pid, r4Env));
+  await runHook({ hookEventName: 'SessionStart', conversationId: convH1, cwd: repoRoot }, r4Env);
+  await runHook({ hookEventName: 'SessionStart', conversationId: convH2, cwd: repoRoot }, r4Env);
+  const hsAfterSwitch = JSON.parse(readFileSync(r4Files.hookStatePath, 'utf8'));
+  assert.equal(hsAfterSwitch.conversationId, convH2);
+  assert.ok(Array.isArray(hsAfterSwitch.fencedConversationIds) && hsAfterSwitch.fencedConversationIds.includes(convH1));
+
+  await runHook({ hookEventName: 'Stop', conversationId: convH1, cwd: repoRoot }, r4Env);
+  const hsAfterLateStop = JSON.parse(readFileSync(r4Files.hookStatePath, 'utf8'));
+  assert.equal(hsAfterLateStop.conversationId, convH2, 'late Stop(A) must not overwrite SessionStart(B) disk snapshot');
+  mcpHook.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+  await waitFor(() => hookResps.has(2), 4000, 'r4 hook status');
+  assert.equal(JSON.parse(hookResps.get(2).result.content[0].text).conversationId, convH2);
+  mcpHook.stdin.end();
+  await new Promise((r) => mcpHook.on('exit', r));
+
+  // 1b. mcp.ts applies queued SessionStart(B) even if Stop(A) wrote a newer timestamp on disk first.
+  const raceRunParent = join(shortRunRoot, 'r4-race');
+  mkdirSync(raceRunParent, { recursive: true });
+  const raceEnv = {
+    ...process.env,
+    PI_COMMS_AGY_RUN_DIR: raceRunParent,
+    PI_COMMS_BROKER_DIR: join(shortRunRoot, `r4-rb-${randomUUID()}`),
+  };
+  const mcpRace = spawn(process.execPath, [builtMcpPath], {
+    cwd: join(repoRoot, 'plugins/antigravity'),
+    env: raceEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  t.after(() => {
+    try {
+      mcpRace.kill('SIGKILL');
+    } catch {}
+  });
+  const raceResps = new Map<number, any>();
+  let raceBuf = '';
+  mcpRace.stdout.on('data', (chunk) => {
+    raceBuf += chunk.toString('utf8');
+    let nl;
+    while ((nl = raceBuf.indexOf('\n')) !== -1) {
+      const line = raceBuf.slice(0, nl).trim();
+      raceBuf = raceBuf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (typeof msg.id === 'number') raceResps.set(msg.id, msg);
+    }
+  });
+  mcpRace.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }) + '\n');
+  await waitFor(() => raceResps.has(1), 4000, 'r4 race init');
+  mcpRace.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+
+  const convC = randomUUID();
+  const convD = randomUUID();
+  await runHook({ hookEventName: 'SessionStart', conversationId: convC, cwd: repoRoot }, raceEnv);
+  mcpRace.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+  await waitFor(() => raceResps.has(2), 4000, 'r4 race status C');
+  assert.equal(JSON.parse(raceResps.get(2).result.content[0].text).conversationId, convC);
+
+  const raceFiles = getTempRunFiles(resolveTempRunDir(process.pid, raceEnv));
+  writeAtomicPrivateJson(raceFiles.hookStatePath, {
+    hookEventName: 'Stop',
+    conversationId: convC,
+    cwd: repoRoot,
+    explicitConnect: false,
+    optInAuthorizedConvId: null,
+    updatedAt: new Date(Date.now() + 5000).toISOString(),
+  });
+  await new Promise<void>((resolveIpc, rejectIpc) => {
+    const sock = net.createConnection(raceFiles.ipcSockPath);
+    sock.on('error', rejectIpc);
+    sock.on('connect', () => {
+      sock.end(
+        JSON.stringify({
+          hookEventName: 'SessionStart',
+          conversationId: convD,
+          cwd: repoRoot,
+          fencedConversationIds: [convC],
+          updatedAt: new Date(Date.now() + 1000).toISOString(),
+        }) + '\n',
+        () => resolveIpc(),
+      );
+    });
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  mcpRace.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+  await waitFor(() => raceResps.has(3), 4000, 'r4 race status D');
+  const raceStatusD = JSON.parse(raceResps.get(3).result.content[0].text);
+  assert.equal(raceStatusD.conversationId, convD, 'queued SessionStart(B) must still win despite newer Stop(A) on disk');
+  assert.ok(raceStatusD.fencedConversations.includes(convC));
+  mcpRace.stdin.end();
+  await new Promise((r) => mcpRace.on('exit', r));
+
+  // 2. Dropped Stop IPC recovers autonomously via busyReconcileTimer.
+  const recBusyDir = join(root, `r4-busy-${randomUUID()}`);
+  const recBusyConv = randomUUID();
+  let diskStopReady = false;
+  const recBusyInj: string[] = [];
+  let recBusyAdapter!: AgyCommsAdapter;
+  recBusyAdapter = new AgyCommsAdapter({
+    stateDir: recBusyDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    busyReconcileIntervalMs: 40,
+    getConvMeta: async () => ({ title: 'r4-busy', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => true,
+    beforeFlush: async () => {
+      if (diskStopReady) {
+        diskStopReady = false;
+        await recBusyAdapter.handleHookEvent({
+          hookEventName: 'Stop',
+          conversationId: recBusyConv,
+          cwd: repoRoot,
+          fromHostSnapshot: true,
+        });
+      }
+    },
+    injectMessage: async (_c, _t, body) => {
+      recBusyInj.push(body);
+      return {};
+    },
+  });
+  t.after(async () => {
+    await recBusyAdapter.stop().catch(() => undefined);
+  });
+  await recBusyAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: recBusyConv, cwd: repoRoot, explicitConnect: true });
+  await recBusyAdapter.receiveLiveCredentials({ conversationId: recBusyConv, lsAddress: '127.0.0.1:1', csrfToken: 'tok-r4-busy' });
+  const pRecBusy = await main.client.decidePair(recBusyConv, 'remembered', 'r4 busy');
+  main.runtime.syncPairStatus(pRecBusy, 'r4-busy');
+  await waitFor(() => recBusyAdapter.getStatus().approvedPeers.includes(main.id), 4000, 'r4 busy pair');
+
+  await recBusyAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: recBusyConv, cwd: repoRoot });
+  await main.runtime.send({ to: recBusyConv, subject: 'Busy recover', text: 'RECOVER_DROPPED_STOP' });
+  await waitFor(() => recBusyAdapter.getStatus().pendingWaiting === 1, 2000, 'r4 busy waiting');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(recBusyInj.length, 0);
+  diskStopReady = true;
+  await waitFor(() => recBusyInj.length === 1, 3000, 'busyReconcileTimer recovers dropped Stop');
+
+  // 3. Sustained incoming traffic <150ms apart must not starve idle delivery.
+  const starveDir = join(root, `r4-starve-${randomUUID()}`);
+  const starveConv = randomUUID();
+  let firstInjectAt = 0;
+  const starveAdapter = new AgyCommsAdapter({
+    stateDir: starveDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'r4-starve', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => true,
+    injectMessage: async () => {
+      if (!firstInjectAt) firstInjectAt = Date.now();
+      return {};
+    },
+  });
+  t.after(async () => {
+    await starveAdapter.stop().catch(() => undefined);
+  });
+  await starveAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: starveConv, cwd: repoRoot, explicitConnect: true });
+  await starveAdapter.receiveLiveCredentials({ conversationId: starveConv, lsAddress: '127.0.0.1:1', csrfToken: 'tok-r4-starve' });
+  const pStarve = await main.client.decidePair(starveConv, 'remembered', 'r4 starve');
+  main.runtime.syncPairStatus(pStarve, 'r4-starve');
+  await waitFor(() => starveAdapter.getStatus().approvedPeers.includes(main.id), 4000, 'r4 starve pair');
+  await starveAdapter.handleHookEvent({ hookEventName: 'Stop', conversationId: starveConv, cwd: repoRoot });
+  await new Promise((r) => setTimeout(r, 220));
+
+  let streamCount = 0;
+  let countAtFirstInject = 0;
+  const streamTimer = setInterval(() => {
+    streamCount += 1;
+    void main.runtime.send({ to: starveConv, subject: `S-${streamCount}`, text: 'stream' }).catch(() => undefined);
+    if (firstInjectAt && !countAtFirstInject) {
+      countAtFirstInject = streamCount;
+    }
+    if (streamCount >= 24 || countAtFirstInject > 0) {
+      clearInterval(streamTimer);
+    }
+  }, 60);
+  t.after(() => clearInterval(streamTimer));
+  await waitFor(() => firstInjectAt > 0, 4000, 'first injection during sustained traffic');
+  assert.ok((countAtFirstInject || streamCount) < 15, `expected flush before stream ended (sent=${countAtFirstInject || streamCount})`);
+
+  // 4. In-flight failing idle poll must not override concurrent Stop immediate wakeup.
+  const epochDir = join(root, `r4-epoch-${randomUUID()}`);
+  const epochConv = randomUUID();
+  let epochPoll = 0;
+  let releasePoll1!: () => void;
+  const poll1Gate = new Promise<void>((r) => {
+    releasePoll1 = r;
+  });
+  let poll1Entered = false;
+  let poll2Time = 0;
+  const epochInj: string[] = [];
+  const epochAdapter = new AgyCommsAdapter({
+    stateDir: epochDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'r4-epoch', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => {
+      epochPoll += 1;
+      if (epochPoll === 1) {
+        poll1Entered = true;
+        await poll1Gate;
+        return false;
+      }
+      poll2Time = Date.now();
+      return true;
+    },
+    injectMessage: async (_c, _t, body) => {
+      epochInj.push(body);
+      return {};
+    },
+  });
+  t.after(async () => {
+    releasePoll1?.();
+    await epochAdapter.stop().catch(() => undefined);
+  });
+  await epochAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: epochConv, cwd: repoRoot, explicitConnect: true });
+  await epochAdapter.receiveLiveCredentials({ conversationId: epochConv, lsAddress: '127.0.0.1:1', csrfToken: 'tok-r4-epoch' });
+  const pEpoch = await main.client.decidePair(epochConv, 'remembered', 'r4 epoch');
+  main.runtime.syncPairStatus(pEpoch, 'r4-epoch');
+  await waitFor(() => epochAdapter.getStatus().approvedPeers.includes(main.id), 4000, 'r4 epoch pair');
+  await epochAdapter.handleHookEvent({ hookEventName: 'Stop', conversationId: epochConv, cwd: repoRoot });
+  await main.runtime.send({ to: epochConv, subject: 'Wake', text: 'WAKE_FAST' });
+  await waitFor(() => poll1Entered, 3000, 'epoch poll 1 entered');
+
+  await epochAdapter.handleHookEvent({ hookEventName: 'Stop', conversationId: epochConv, cwd: repoRoot });
+  const poll1ReleasedAt = Date.now();
+  releasePoll1();
+  await waitFor(() => epochInj.length === 1, 3000, 'epoch poll 2 injected');
+  assert.ok(poll2Time - poll1ReleasedAt < 450, `Stop wakeup delayed by stale backoff (${poll2Time - poll1ReleasedAt}ms)`);
+
+  // 5. Broker disconnect & reconnect during injectFn clears pendingUncertain on the live replacement runtime.
+  const reconnDir = join(root, `r4-reconn-${randomUUID()}`);
+  const reconnConv = randomUUID();
+  let insideInject = false;
+  let releaseInject!: () => void;
+  const injectGate = new Promise<void>((r) => {
+    releaseInject = r;
+  });
+  const reconnAdapter = new AgyCommsAdapter({
+    stateDir: reconnDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'r4-reconn', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => true,
+    injectMessage: async () => {
+      insideInject = true;
+      await injectGate;
+      return {};
+    },
+  });
+  t.after(async () => {
+    releaseInject?.();
+    await reconnAdapter.stop().catch(() => undefined);
+  });
+  await reconnAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: reconnConv, cwd: repoRoot, explicitConnect: true });
+  await reconnAdapter.receiveLiveCredentials({ conversationId: reconnConv, lsAddress: '127.0.0.1:1', csrfToken: 'tok-r4-reconn' });
+  const pReconn = await main.client.decidePair(reconnConv, 'remembered', 'r4 reconn');
+  main.runtime.syncPairStatus(pReconn, 'r4-reconn');
+  await waitFor(() => reconnAdapter.getStatus().approvedPeers.includes(main.id), 4000, 'r4 reconn pair');
+  await reconnAdapter.handleHookEvent({ hookEventName: 'Stop', conversationId: reconnConv, cwd: repoRoot });
+  await main.runtime.send({ to: reconnConv, subject: 'Mid-inject drop', text: 'HANDOFF_AFTER_RECONNECT' });
+  await waitFor(() => insideInject, 3000, 'entered injectFn');
+
+  const sock = (reconnAdapter as unknown as { client?: { socket?: { destroy: () => void } } }).client?.socket;
+  assert.ok(sock, 'expected active broker socket before simulated drop');
+  sock.destroy();
+  await waitFor(
+    () => reconnAdapter.getStatus().connected === true && reconnAdapter.getStatus().pendingUncertain === 1,
+    5000,
+    'reconnected with offered uncertain item',
+  );
+  releaseInject();
+  await waitFor(() => reconnAdapter.getStatus().pendingUncertain === 0, 3000, 'handedOff cleared pendingUncertain on new runtime');
+
+  // 6a. quarantineHeldConnection emits connected: false via onStateChange on outbound toolMessage write failure.
+  // 6b. resolvePeer ignores non-UUID live session with matching display name (no AMBIGUOUS_PEER).
+  const emittedStates: Array<{ connected: boolean; holdReason: string | null }> = [];
+  const qDir = join(root, `r4-q-${randomUUID()}`);
+  const qConv = randomUUID();
+  const dupeDisplayName = `shared-peer-name-${randomUUID()}`;
+  const namedUuidPeer = await connectPiPeer(dupeDisplayName);
+  const nonUuidSameName = new IntercomClient();
+  t.after(async () => {
+    await namedUuidPeer.client.disconnect().catch(() => undefined);
+    await nonUuidSameName.disconnect().catch(() => undefined);
+  });
+  await connect(
+    `non-uuid-${randomUUID()}`,
+    {
+      name: dupeDisplayName,
+      cwd: repoRoot,
+      model: 'pi-test',
+      pid: process.pid,
+      startedAt: Date.now(),
+      lastActivity: Date.now(),
+      runtimeId: randomUUID(),
+      pairConsentV1: true,
+      durableMailboxV1: true,
+      acknowledgesReceipts: true,
+    },
+    nonUuidSameName,
+    builtBrokerUrl,
+  );
+  const qAdapter = new AgyCommsAdapter({
+    stateDir: qDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'r4-q', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => true,
+    injectMessage: async () => ({}),
+    onStateChange: (s) => emittedStates.push({ connected: s.connected, holdReason: s.holdReason }),
+  });
+  t.after(async () => {
+    await qAdapter.stop().catch(() => undefined);
+  });
+  await qAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: qConv, cwd: repoRoot, explicitConnect: true });
+  await qAdapter.receiveLiveCredentials({ conversationId: qConv, lsAddress: '127.0.0.1:1', csrfToken: 'tok-r4-q' });
+  const pNamed = await namedUuidPeer.client.decidePair(qConv, 'remembered', 'r4 name filter');
+  namedUuidPeer.runtime.syncPairStatus(pNamed, 'r4-q');
+  await waitFor(() => qAdapter.getStatus().approvedPeers.includes(namedUuidPeer.id), 4000, 'r4 named pair');
+
+  const resolvedSend = await qAdapter.toolMessage({ to: dupeDisplayName, subject: 'Unique UUID', text: 'ignores non-uuid' });
+  assert.equal(resolvedSend.ok, true, 'resolvePeer must ignore non-UUID session sharing display name');
+
+  const qLog = join(qDir, 'conversations', `${qConv}.jsonl`);
+  rmSync(qLog, { force: true });
+  mkdirSync(qLog);
+  t.after(() => {
+    try {
+      rmSync(qLog, { recursive: true, force: true });
+    } catch {}
+  });
+  const qFail = await qAdapter.toolMessage({ to: namedUuidPeer.id, subject: 'Disk fail', text: 'must emit disconnected' });
+  assert.equal(qFail.ok, false);
+  const lastEmitted = emittedStates.at(-1);
+  assert.equal(lastEmitted?.connected, false, 'quarantineHeldConnection must publish connected: false after clearing client');
+  assert.ok(lastEmitted?.holdReason, 'quarantineHeldConnection must publish holdReason');
+});

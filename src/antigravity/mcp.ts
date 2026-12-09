@@ -55,6 +55,7 @@ let startupReady = false;
 const queuedIpcEvents: Array<HookNotification & { updatedAt?: string }> = [];
 let lastAppliedHookStateRaw: string | null = null;
 let lastAppliedUpdatedAt = '';
+let lastAppliedSessionStartAt = '';
 let hookQueue: Promise<void> = Promise.resolve();
 
 function enqueueHookTask(fn: () => Promise<void>): Promise<void> {
@@ -88,12 +89,34 @@ async function reconcileHookStateFromDisk(): Promise<void> {
   if (updatedAt && updatedAt > lastAppliedUpdatedAt) {
     lastAppliedUpdatedAt = updatedAt;
   }
+  if (parsed.hookEventName === 'SessionStart' && updatedAt && updatedAt > lastAppliedSessionStartAt) {
+    lastAppliedSessionStartAt = updatedAt;
+  }
   await adapter.handleHookEvent({ ...parsed, fromHostSnapshot: true });
 }
 
 async function processIpcEvent(ev: HookNotification & { updatedAt?: string }): Promise<void> {
   await reconcileHookStateFromDisk();
   const updatedAt = typeof ev.updatedAt === 'string' ? ev.updatedAt : '';
+  if (ev.hookEventName === 'SessionStart' && ev.conversationId) {
+    if (
+      (updatedAt && lastAppliedSessionStartAt && updatedAt < lastAppliedSessionStartAt) ||
+      (updatedAt &&
+        updatedAt === lastAppliedSessionStartAt &&
+        lastAppliedHookStateRaw !== null &&
+        ev.conversationId === adapter.getStatus().conversationId)
+    ) {
+      return;
+    }
+    if (updatedAt && updatedAt > lastAppliedSessionStartAt) {
+      lastAppliedSessionStartAt = updatedAt;
+    }
+    if (updatedAt && updatedAt > lastAppliedUpdatedAt) {
+      lastAppliedUpdatedAt = updatedAt;
+    }
+    await adapter.handleHookEvent(ev);
+    return;
+  }
   if (updatedAt && lastAppliedUpdatedAt && updatedAt < lastAppliedUpdatedAt) {
     return;
   }

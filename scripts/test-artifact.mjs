@@ -126,6 +126,7 @@ try {
     let nextId = 10;
     let connectPollDeadline = 0;
     let bootstrapRan = false;
+    let connectedObserved = false;
     const timer = setTimeout(() => {
       mcpProc.kill('SIGKILL');
       rejectMcp(new Error('Copied standalone MCP probe timed out'));
@@ -202,6 +203,7 @@ try {
             }
             assert.equal(connectedStatus.enabled, true);
             assert.equal(connectedStatus.hasLiveCreds, true);
+            connectedObserved = true;
             mcpProc.stdin.end();
           }
         }
@@ -217,6 +219,7 @@ try {
       try {
         assert.equal(code, 0);
         assert.equal(bootstrapRan, true);
+        assert.equal(connectedObserved, true);
         assert.equal(existsSync(join(copyRunParent, `pc-agy-${process.pid}`)), false);
         resolveMcp();
       } catch (e) {

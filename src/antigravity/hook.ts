@@ -29,7 +29,18 @@ interface HookStateSnapshot {
   terminationReason?: string | null;
   explicitConnect?: boolean;
   optInAuthorizedConvId?: string | null;
+  fencedConversationIds?: string[];
   updatedAt?: string;
+}
+
+function validUuid(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  try {
+    validate(Id, value);
+    return value;
+  } catch {
+    return null;
+  }
 }
 
 interface McpStateSnapshot {
@@ -144,6 +155,26 @@ async function main() {
     Boolean(conversationId) &&
     isExplicitConnectInput(lastUserInput);
   const priorHookState = readHookState(files.hookStatePath);
+  const priorFenced = Array.isArray(priorHookState?.fencedConversationIds)
+    ? priorHookState.fencedConversationIds
+        .map((id) => validUuid(id))
+        .filter((id): id is string => id !== null)
+    : [];
+  const priorConvId = validUuid(priorHookState?.conversationId);
+  if (
+    (conversationId && priorFenced.includes(conversationId)) ||
+    (hookEventName === 'Stop' && priorConvId && conversationId && priorConvId !== conversationId)
+  ) {
+    process.stdout.write('{}\n');
+    return;
+  }
+
+  const fencedSet = new Set(priorFenced);
+  if (hookEventName === 'SessionStart' && priorConvId && conversationId && priorConvId !== conversationId) {
+    fencedSet.add(priorConvId);
+  }
+  const fencedConversationIds = [...fencedSet].slice(-32);
+
   const optInAuthorizedConvId = explicitConnect
     ? conversationId
     : conversationId && priorHookState?.optInAuthorizedConvId === conversationId
@@ -157,6 +188,7 @@ async function main() {
     terminationReason,
     explicitConnect,
     optInAuthorizedConvId,
+    fencedConversationIds,
     updatedAt: new Date().toISOString(),
   };
 
