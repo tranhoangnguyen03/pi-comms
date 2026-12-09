@@ -85,6 +85,7 @@ export interface AdapterOptions {
   getConvMeta?: (creds: LiveCreds) => Promise<ConversationMetadata | null>;
   waitUntilIdle?: (creds: LiveCreds, shouldAbort: () => boolean, maxWaitMs?: number) => Promise<boolean>;
   injectMessage?: (creds: LiveCreds, title: string, content: string, agyBin: string) => Promise<unknown>;
+  beforeFlush?: () => Promise<void>;
   onStateChange?: (status: AdapterStatus) => void;
 }
 
@@ -151,6 +152,7 @@ export class AgyCommsAdapter {
   private readonly getConvMeta: (creds: LiveCreds) => Promise<ConversationMetadata | null>;
   private readonly waitUntilIdleFn: (creds: LiveCreds, shouldAbort: () => boolean, maxWaitMs?: number) => Promise<boolean>;
   private readonly injectFn: (creds: LiveCreds, title: string, content: string, agyBin: string) => Promise<unknown>;
+  private readonly beforeFlush?: () => Promise<void>;
   private readonly onStateChange?: (status: AdapterStatus) => void;
 
   private boundConvId: string | null = null;
@@ -177,6 +179,7 @@ export class AgyCommsAdapter {
   private flushing = false;
   private pendingFlushDelayMs: number | null = null;
   private idleRetryCount = 0;
+  private idleBackoffUntil = 0;
   private reconnectDelayMs = 1000;
   private lastPresenceAt = 0;
 
@@ -193,6 +196,7 @@ export class AgyCommsAdapter {
     this.getConvMeta = options.getConvMeta ?? getConversationMetadata;
     this.waitUntilIdleFn = options.waitUntilIdle ?? waitUntilConversationIdle;
     this.injectFn = options.injectMessage ?? injectAgentMessage;
+    this.beforeFlush = options.beforeFlush;
     this.onStateChange = options.onStateChange;
   }
 
@@ -250,6 +254,9 @@ export class AgyCommsAdapter {
         convId = null;
       }
     }
+    if (convId && this.fencedConvIds.has(convId)) {
+      return;
+    }
     if (this.boundConvId !== null) {
       if (!convId) {
         return;
@@ -288,9 +295,10 @@ export class AgyCommsAdapter {
     } else if (name === 'Stop') {
       this.busy = false;
       this.idleRetryCount = 0;
+      this.idleBackoffUntil = 0;
       this.publishActivity(true);
       void this.syncTitleFromLs();
-      this.scheduleFlush(180);
+      this.scheduleFlush(180, 'immediate');
     }
     this.emitState();
   }
@@ -317,6 +325,7 @@ export class AgyCommsAdapter {
     const boundCreds: LiveCreds = { ...creds, conversationId: convId };
     this.liveCreds = boundCreds;
     this.idleRetryCount = 0;
+    this.idleBackoffUntil = 0;
     const meta = await this.getConvMeta(boundCreds).catch(() => null);
     if (this.stopped || this.boundConvId !== convId || this.liveCreds !== boundCreds) {
       throw new Error('CONTEXT_LOST: conversation changed while refreshing credentials');
@@ -354,7 +363,7 @@ export class AgyCommsAdapter {
     this.startMaintenanceTimer();
 
     if (!this.busy) {
-      this.scheduleFlush(150);
+      this.scheduleFlush(150, 'immediate');
     }
     this.emitState();
     return { ok: true, conversationId: convId };
@@ -401,7 +410,7 @@ export class AgyCommsAdapter {
   }
 
   async fenceAndSwitch(oldConvId: string, newConvId: string): Promise<void> {
-    if (this.boundConvId === newConvId) return;
+    if (this.boundConvId === newConvId || this.fencedConvIds.has(newConvId)) return;
     this.generation += 1;
     this.fencedConvIds.add(oldConvId);
     this.claimedConvIds.delete(oldConvId);
@@ -426,6 +435,7 @@ export class AgyCommsAdapter {
     this.pairSnapshotReady = false;
     this.pendingFlushDelayMs = null;
     this.idleRetryCount = 0;
+    this.idleBackoffUntil = 0;
     this.liveCreds = null;
     this.currentName = null;
     this.lastSeenLsTitle = null;
@@ -451,6 +461,7 @@ export class AgyCommsAdapter {
   private quarantineHeldConnection(owner: Runtime, candidate = this.client): void {
     if (this.stopped || this.runtime !== owner || !owner.holdReason()) return;
     this.asks?.end('interrupted');
+    this.emitState();
     if (!candidate) return;
     if (this.client === candidate) {
       this.client = null;
@@ -480,7 +491,10 @@ export class AgyCommsAdapter {
       const candidate = new IntercomClient();
       let currentRuntime: Runtime | null = null;
       let snapshotApplied = false;
-      const bufferedMessages: Array<{ from: SessionInfo; wire: WireMessage }> = [];
+      type BufferedBrokerEvent =
+        | { kind: 'message'; from: SessionInfo; wire: WireMessage }
+        | { kind: 'pair_update'; status: PairStatus };
+      const bufferedEvents: BufferedBrokerEvent[] = [];
 
       const handleIncoming = (from: SessionInfo, wire: WireMessage) => {
         if (!currentRuntime || this.stopped || this.runtime !== currentRuntime || this.boundConvId !== convId) return;
@@ -532,34 +546,7 @@ export class AgyCommsAdapter {
           this.peerNames.set(peer.id, peer.name ?? peer.id);
         }
       });
-      candidate.on('pair_snapshot', (items: PairStatus[]) => {
-        if (!currentRuntime || this.runtime !== currentRuntime || this.stopped) return;
-        const validItems = items.filter((item) => {
-          const ok = isValidUuid(item.peer);
-          if (!ok) {
-            process.stderr.write(`pi-comms ignored non-UUID peer in pair_snapshot: ${item.peer}\n`);
-          }
-          return ok;
-        });
-        try {
-          currentRuntime.replacePairs(validItems, (id) => this.displayName(id));
-          snapshotApplied = true;
-          if (this.client === candidate) {
-            this.pairSnapshotReady = true;
-          }
-          const pending = bufferedMessages.splice(0);
-          for (const item of pending) {
-            handleIncoming(item.from, item.wire);
-          }
-        } catch (error) {
-          process.stderr.write(
-            `pi-comms pair_snapshot error: ${error instanceof Error ? error.message : String(error)}\n`,
-          );
-          this.quarantineHeldConnection(currentRuntime, candidate);
-          this.emitState();
-        }
-      });
-      candidate.on('pair_update', (status: PairStatus) => {
+      const applyPairUpdate = (status: PairStatus) => {
         if (!currentRuntime || this.runtime !== currentRuntime || this.stopped) return;
         if (!isValidUuid(status.peer)) {
           process.stderr.write(`pi-comms ignored non-UUID peer in pair_update: ${status.peer}\n`);
@@ -586,10 +573,49 @@ export class AgyCommsAdapter {
           this.scheduleFlush(150);
         }
         this.emitState();
+      };
+      candidate.on('pair_snapshot', (items: PairStatus[]) => {
+        if (!currentRuntime || this.runtime !== currentRuntime || this.stopped) return;
+        const validItems = items.filter((item) => {
+          const ok = isValidUuid(item.peer);
+          if (!ok) {
+            process.stderr.write(`pi-comms ignored non-UUID peer in pair_snapshot: ${item.peer}\n`);
+          }
+          return ok;
+        });
+        try {
+          currentRuntime.replacePairs(validItems, (id) => this.displayName(id));
+          snapshotApplied = true;
+          if (this.client === candidate) {
+            this.pairSnapshotReady = true;
+          }
+          const pending = bufferedEvents.splice(0);
+          for (const ev of pending) {
+            if (ev.kind === 'message') {
+              handleIncoming(ev.from, ev.wire);
+            } else {
+              applyPairUpdate(ev.status);
+            }
+          }
+        } catch (error) {
+          process.stderr.write(
+            `pi-comms pair_snapshot error: ${error instanceof Error ? error.message : String(error)}\n`,
+          );
+          this.quarantineHeldConnection(currentRuntime, candidate);
+          this.emitState();
+        }
+      });
+      candidate.on('pair_update', (status: PairStatus) => {
+        if (!currentRuntime || this.runtime !== currentRuntime || this.stopped) return;
+        if (!snapshotApplied) {
+          bufferedEvents.push({ kind: 'pair_update', status });
+          return;
+        }
+        applyPairUpdate(status);
       });
       candidate.on('message', (from: SessionInfo, wire: WireMessage) => {
         if (!snapshotApplied) {
-          bufferedMessages.push({ from, wire });
+          bufferedEvents.push({ kind: 'message', from, wire });
           return;
         }
         handleIncoming(from, wire);
@@ -624,7 +650,6 @@ export class AgyCommsAdapter {
         // E_SESSION_HELD retry never injects messages already handed off by the prior owner.
         if (!this.claimedConvIds.has(convId)) {
           this.loadLocalConversation(convId, true);
-          this.claimedConvIds.add(convId);
         }
         currentRuntime = this.runtime!;
         if (currentRuntime.holdReason()) {
@@ -643,6 +668,7 @@ export class AgyCommsAdapter {
         }
 
         this.client = candidate;
+        this.claimedConvIds.add(convId);
         this.pairSnapshotReady = snapshotApplied;
         this.reconnectDelayMs = 1000;
         candidate.updatePresence({
@@ -652,10 +678,14 @@ export class AgyCommsAdapter {
         this.lastPresenceAt = Date.now();
         this.startMaintenanceTimer();
 
-        if (snapshotApplied && bufferedMessages.length) {
-          const pending = bufferedMessages.splice(0);
-          for (const item of pending) {
-            handleIncoming(item.from, item.wire);
+        if (snapshotApplied && bufferedEvents.length) {
+          const pending = bufferedEvents.splice(0);
+          for (const ev of pending) {
+            if (ev.kind === 'message') {
+              handleIncoming(ev.from, ev.wire);
+            } else {
+              applyPairUpdate(ev.status);
+            }
           }
         }
         this.asks?.admit();
@@ -664,6 +694,9 @@ export class AgyCommsAdapter {
         }
         this.emitState();
       } catch (error) {
+        if (this.client !== candidate) {
+          this.claimedConvIds.delete(convId);
+        }
         await candidate.disconnect().catch(() => undefined);
         const holdSet = Boolean(currentRuntime?.holdReason() ?? this.runtime?.holdReason());
         if (this.boundConvId === convId && this.registry.isEnabled(convId) && !holdSet) {
@@ -747,11 +780,24 @@ export class AgyCommsAdapter {
     }
   }
 
-  private scheduleFlush(delayMs = 180) {
+  private scheduleFlush(delayMs = 180, mode: 'normal' | 'backoff' | 'immediate' = 'normal') {
     if (this.stopped) return;
+    if (mode === 'immediate') {
+      this.idleBackoffUntil = 0;
+    }
+    const remainingBackoff = mode === 'normal' ? Math.max(0, this.idleBackoffUntil - Date.now()) : 0;
+    const effectiveDelay = Math.max(delayMs, remainingBackoff);
     if (this.flushing) {
-      this.pendingFlushDelayMs =
-        this.pendingFlushDelayMs === null ? delayMs : Math.min(this.pendingFlushDelayMs, delayMs);
+      if (mode === 'backoff') {
+        this.pendingFlushDelayMs =
+          this.pendingFlushDelayMs === null ? effectiveDelay : Math.max(this.pendingFlushDelayMs, effectiveDelay);
+      } else {
+        this.pendingFlushDelayMs =
+          this.pendingFlushDelayMs === null ? effectiveDelay : Math.min(this.pendingFlushDelayMs, effectiveDelay);
+      }
+      return;
+    }
+    if (mode === 'normal' && remainingBackoff > 0 && this.flushTimer) {
       return;
     }
     if (this.flushTimer) clearTimeout(this.flushTimer);
@@ -762,7 +808,7 @@ export class AgyCommsAdapter {
           `pi-comms flushPendingInjections error: ${err instanceof Error ? err.message : String(err)}\n`,
         );
       });
-    }, delayMs);
+    }, effectiveDelay);
     this.flushTimer.unref();
   }
 
@@ -819,13 +865,14 @@ export class AgyCommsAdapter {
   async flushPendingInjections(): Promise<void> {
     if (this.stopped) return;
     if (this.flushing) {
-      this.pendingFlushDelayMs =
-        this.pendingFlushDelayMs === null ? 150 : Math.min(this.pendingFlushDelayMs, 150);
+      this.scheduleFlush(150);
       return;
     }
     this.flushing = true;
     try {
       while (!this.stopped) {
+        await this.beforeFlush?.().catch(() => undefined);
+        if (this.stopped) break;
         const convId = this.boundConvId;
         const currentRuntime = this.runtime;
         const creds = this.liveCreds;
@@ -891,7 +938,8 @@ export class AgyCommsAdapter {
             this.idleRetryCount++;
             if (this.idleRetryCount <= MAX_IDLE_POLL_RETRIES) {
               const delay = Math.min(600 * 2 ** (this.idleRetryCount - 1), 15_000);
-              this.scheduleFlush(delay);
+              this.idleBackoffUntil = Date.now() + delay;
+              this.scheduleFlush(delay, 'backoff');
             } else {
               process.stderr.write(
                 `pi-comms pausing idle polling for ${convId} after ${MAX_IDLE_POLL_RETRIES} retries\n`,
@@ -900,7 +948,25 @@ export class AgyCommsAdapter {
           }
           break;
         }
+        await this.beforeFlush?.().catch(() => undefined);
+        if (
+          this.stopped ||
+          this.busy ||
+          this.boundConvId !== convId ||
+          this.runtime !== currentRuntime ||
+          this.liveCreds !== creds ||
+          this.fencedConvIds.has(convId) ||
+          !this.registry.isEnabled(convId) ||
+          currentRuntime.holdReason() ||
+          currentRuntime.paused ||
+          !this.client?.isConnected() ||
+          this.client.sessionId !== convId ||
+          !this.pairSnapshotReady
+        ) {
+          break;
+        }
         this.idleRetryCount = 0;
+        this.idleBackoffUntil = 0;
 
         // Recompute eligibility and plan immediately after the idle wait so any
         // revocation, pause, hold, or ask claim during the wait takes effect.
@@ -1000,7 +1066,7 @@ export class AgyCommsAdapter {
       if (this.pendingFlushDelayMs !== null && !this.stopped) {
         const nextDelay = this.pendingFlushDelayMs;
         this.pendingFlushDelayMs = null;
-        this.scheduleFlush(nextDelay);
+        this.scheduleFlush(nextDelay, this.idleBackoffUntil > Date.now() ? 'backoff' : 'normal');
       }
     }
   }
@@ -1101,6 +1167,12 @@ export class AgyCommsAdapter {
     }
     this.runtime.assertOperational();
     validate(MessageInput, input);
+    if (!this.client?.isConnected() || this.client.sessionId !== convId || !this.claimedConvIds.has(convId)) {
+      await this.ensureConnection();
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !this.runtime) {
+        throw new Error('CONTEXT_LOST');
+      }
+    }
     const resolved = input.to
       ? { ...input, to: await this.resolvePeer(input.to, convId, startGen) }
       : input;
@@ -1145,7 +1217,7 @@ export class AgyCommsAdapter {
       ) {
         throw new Error('CONTEXT_LOST');
       }
-      const live = (await this.client.listSessions()).filter((p) => p.id !== owner.self);
+      const live = (await this.client.listSessions()).filter((p) => p.id !== owner.self && isValidUuid(p.id));
       if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
         throw new Error('CONTEXT_LOST');
       }
@@ -1239,8 +1311,8 @@ export class AgyCommsAdapter {
       if (!this.registry.isEnabled(convId)) {
         throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
       }
-      if (!this.client?.isConnected()) {
-        await this.ensureConnection().catch(() => undefined);
+      if (!this.client?.isConnected() || this.client.sessionId !== convId || !this.claimedConvIds.has(convId)) {
+        await this.ensureConnection();
       }
       const owner = this.runtime;
       const pending = this.asks;
@@ -1257,6 +1329,9 @@ export class AgyCommsAdapter {
           const item = items[index];
           try {
             const resolved = await this.prepareSend(req, item, startGen);
+            if (this.runtime !== owner || this.asks !== pending) {
+              throw new Error('CONTEXT_LOST');
+            }
             if (pending.ended(callId)) {
               item.outcome = pending.ended(callId);
               return;
@@ -1388,6 +1463,7 @@ export class AgyCommsAdapter {
     this.stopped = true;
     this.generation += 1;
     this.pendingFlushDelayMs = null;
+    this.idleBackoffUntil = 0;
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;

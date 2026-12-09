@@ -119,6 +119,7 @@ function writeMcpState(state: unknown) {
 
 const adapter = new AgyCommsAdapter({
   bootstrapCommandProvider: () => bootstrapCommand,
+  beforeFlush: () => enqueueHookTask(() => reconcileHookStateFromDisk()),
   onStateChange: (status) => writeMcpState(status),
 });
 
@@ -224,11 +225,11 @@ await enqueueHookTask(() => reconcileHookStateFromDisk()).catch((err) => {
     `pi-comms initial handleHookEvent error: ${err instanceof Error ? err.message : String(err)}\n`,
   );
 });
-startupReady = true;
 while (queuedIpcEvents.length > 0) {
   const ev = queuedIpcEvents.shift()!;
   await enqueueHookTask(() => processIpcEvent(ev)).catch(() => undefined);
 }
+startupReady = true;
 setupCredFifo();
 writeMcpState(adapter.getStatus());
 

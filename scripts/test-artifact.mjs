@@ -131,78 +131,84 @@ try {
       rejectMcp(new Error('Copied standalone MCP probe timed out'));
     }, 10_000);
     mcpProc.stdout.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
-      let nl;
-      while ((nl = buf.indexOf('\n')) !== -1) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line) continue;
-        const msg = JSON.parse(line);
-        if (typeof msg.id === 'number') responses.set(msg.id, msg);
-        if (msg.id === 1) {
-          mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
-          mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n');
-        } else if (msg.id === 2) {
-          assert.equal(msg.result.tools.length, 5);
-          mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
-        } else if (msg.id === 3) {
-          assert.equal(msg.result.isError, false);
-          const beforeOptIn = JSON.parse(msg.result.content[0].text);
-          assert.equal(beforeOptIn.bootstrapCommand, null, 'bootstrapCommand must stay hidden before opt-in');
-          const hookConnect = execFileSync(process.execPath, ['./dist/hook.js'], {
-            cwd: copiedPluginDir,
-            env: standaloneEnv,
-            input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: convId, lastUserInput: '/comms-connect' }),
-            encoding: 'utf8',
-          });
-          assert.equal(JSON.parse(hookConnect).injectSteps.length, 1);
-          connectPollDeadline = Date.now() + 2000;
-          mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
-        } else if (msg.id >= 4 && !bootstrapRan) {
-          assert.equal(msg.result.isError, false);
-          const afterOptIn = JSON.parse(msg.result.content[0].text);
-          if (afterOptIn.bootstrapCommand === null) {
-            if (Date.now() < connectPollDeadline) {
-              setTimeout(() => {
-                mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++nextId, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
-              }, 50);
-              return;
+      try {
+        buf += chunk.toString('utf8');
+        let nl;
+        while ((nl = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const msg = JSON.parse(line);
+          if (typeof msg.id === 'number') responses.set(msg.id, msg);
+          if (msg.id === 1) {
+            mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+            mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n');
+          } else if (msg.id === 2) {
+            assert.equal(msg.result.tools.length, 5);
+            mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+          } else if (msg.id === 3) {
+            assert.equal(msg.result.isError, false);
+            const beforeOptIn = JSON.parse(msg.result.content[0].text);
+            assert.equal(beforeOptIn.bootstrapCommand, null, 'bootstrapCommand must stay hidden before opt-in');
+            const hookConnect = execFileSync(process.execPath, ['./dist/hook.js'], {
+              cwd: copiedPluginDir,
+              env: standaloneEnv,
+              input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: convId, lastUserInput: '/comms-connect' }),
+              encoding: 'utf8',
+            });
+            assert.equal(JSON.parse(hookConnect).injectSteps.length, 1);
+            connectPollDeadline = Date.now() + 2000;
+            mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+          } else if (msg.id >= 4 && !bootstrapRan) {
+            assert.equal(msg.result.isError, false);
+            const afterOptIn = JSON.parse(msg.result.content[0].text);
+            if (afterOptIn.bootstrapCommand === null) {
+              if (Date.now() < connectPollDeadline) {
+                setTimeout(() => {
+                  mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++nextId, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+                }, 50);
+                return;
+              }
+              throw new Error('Timed out waiting for opt-in bootstrapCommand');
             }
-            throw new Error('Timed out waiting for opt-in bootstrapCommand');
-          }
-          assert.equal(afterOptIn.conversationId, convId);
-          assert.match(afterOptIn.bootstrapCommand, /^'[^']+'/);
-          bootstrapRan = true;
-          connectPollDeadline = Date.now() + 4000;
-          const bootOut = execFileSync('/bin/sh', ['-c', afterOptIn.bootstrapCommand], {
-            env: {
-              ...standaloneEnv,
-              ANTIGRAVITY_CONVERSATION_ID: convId,
-              ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
-              ANTIGRAVITY_CSRF_TOKEN: 'standalone-tok',
-            },
-            encoding: 'utf8',
-          });
-          assert.equal(JSON.parse(bootOut).ok, true);
-          setTimeout(() => {
-            mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++nextId, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
-          }, 80);
-        } else if (bootstrapRan) {
-          assert.equal(msg.result.isError, false);
-          const connectedStatus = JSON.parse(msg.result.content[0].text);
-          if (!connectedStatus.connected) {
-            if (Date.now() < connectPollDeadline) {
-              setTimeout(() => {
-                mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++nextId, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
-              }, 80);
-              return;
+            assert.equal(afterOptIn.conversationId, convId);
+            assert.match(afterOptIn.bootstrapCommand, /^'[^']+'/);
+            bootstrapRan = true;
+            connectPollDeadline = Date.now() + 4000;
+            const bootOut = execFileSync('/bin/sh', ['-c', afterOptIn.bootstrapCommand], {
+              env: {
+                ...standaloneEnv,
+                ANTIGRAVITY_CONVERSATION_ID: convId,
+                ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
+                ANTIGRAVITY_CSRF_TOKEN: 'standalone-tok',
+              },
+              encoding: 'utf8',
+            });
+            assert.equal(JSON.parse(bootOut).ok, true);
+            setTimeout(() => {
+              mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++nextId, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+            }, 80);
+          } else if (bootstrapRan) {
+            assert.equal(msg.result.isError, false);
+            const connectedStatus = JSON.parse(msg.result.content[0].text);
+            if (!connectedStatus.connected) {
+              if (Date.now() < connectPollDeadline) {
+                setTimeout(() => {
+                  mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++nextId, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+                }, 80);
+                return;
+              }
+              throw new Error(`Copied standalone MCP did not connect to broker: ${JSON.stringify(connectedStatus)}`);
             }
-            throw new Error(`Copied standalone MCP did not connect to broker: ${JSON.stringify(connectedStatus)}`);
+            assert.equal(connectedStatus.enabled, true);
+            assert.equal(connectedStatus.hasLiveCreds, true);
+            mcpProc.stdin.end();
           }
-          assert.equal(connectedStatus.enabled, true);
-          assert.equal(connectedStatus.hasLiveCreds, true);
-          mcpProc.stdin.end();
         }
+      } catch (err) {
+        clearTimeout(timer);
+        mcpProc.kill('SIGKILL');
+        rejectMcp(err);
       }
     });
     mcpProc.on('error', (err) => { clearTimeout(timer); rejectMcp(err); });

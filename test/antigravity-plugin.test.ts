@@ -1031,9 +1031,13 @@ test('paths, store, and CLI installer security boundaries', async (t) => {
   // parseLaunchArgs guards & -- end-of-options forwarding.
   await assert.rejects(() => execFileAsync(process.execPath, [builtCliPath, '--name', '--model', 'x'], { env: secEnv }));
   await assert.rejects(() => execFileAsync(process.execPath, [builtCliPath, '--name='], { env: secEnv }));
-  await assert.rejects(() => execFileAsync(process.execPath, [builtCliPath, '-i', '--model', 'x'], { env: secEnv }));
+  await assert.rejects(
+    () => execFileAsync(process.execPath, [builtCliPath, '-i', '--model', 'x'], { env: secEnv }),
+    (err: { stderr?: string }) =>
+      Boolean(err.stderr?.includes('--initial-prompt=...')) && !Boolean(err.stderr?.includes('-i=...')),
+  );
 
-  // install --link-bin over an existing matching symlink (no marker) must NOT claim ownership;
+  // install --link-bin over an existing matching symlink (no marker or stale marker) must NOT claim ownership;
   // install --link-bin with symlinked ~/.gemini/config must preserve permissions and succeed.
   const symHome = join(root, `sym-home-${randomUUID()}`);
   const symConfigReal = join(root, `real-gemini-cfg-${randomUUID()}`);
@@ -1055,6 +1059,25 @@ test('paths, store, and CLI installer security boundaries', async (t) => {
   assert.equal(existsSync(join(symHome, '.gemini/config/plugins/pi-comms')), false);
   assert.ok(lstatSync(preExistingBin).isSymbolicLink(), 'uninstall must preserve pre-existing unmanaged matching symlink');
 
+  // Stale .pi-comms-bin.json pointing to a different target must NOT be reclaimed when matching symlink exists.
+  const staleMetaPath = join(symConfigReal, '.pi-comms-bin.json');
+  const staleTarget = join(root, 'other-pi-comms-cli.js');
+  writeFileSync(staleMetaPath, JSON.stringify({ managedBy: 'pi-comms-agy', binLink: resolve(preExistingBin), target: staleTarget }), 'utf8');
+  await execFileAsync(process.execPath, [builtCliPath, 'install', '--link-bin'], { env: symEnv });
+  assert.equal(JSON.parse(readFileSync(staleMetaPath, 'utf8')).target, staleTarget, 'stale marker must not be overwritten');
+  await assert.rejects(() => execFileAsync(process.execPath, [builtCliPath, 'uninstall'], { env: symEnv }));
+  assert.ok(lstatSync(preExistingBin).isSymbolicLink(), 'uninstall without --force must refuse to remove symlink covered only by stale marker');
+
+  // Fresh install --link-bin through symlinked .gemini/config creates binary, marker (writeAtomicPrivateFile), and preserves 0755.
+  rmSync(preExistingBin, { force: true });
+  rmSync(staleMetaPath, { force: true });
+  await execFileAsync(process.execPath, [builtCliPath, 'install', '--link-bin'], { env: symEnv });
+  assert.equal(JSON.parse(readFileSync(staleMetaPath, 'utf8')).target, resolve(builtCliPath));
+  assert.equal(lstatSync(symConfigReal).mode & 0o777, 0o755);
+  await execFileAsync(process.execPath, [builtCliPath, 'uninstall'], { env: symEnv });
+  assert.equal(existsSync(preExistingBin), false);
+  assert.equal(existsSync(staleMetaPath), false);
+
   const argRecorder = join(root, 'echo-agy.mjs');
   writeFileSync(
     argRecorder,
@@ -1068,6 +1091,12 @@ test('paths, store, and CLI installer security boundaries', async (t) => {
   });
   const captured = JSON.parse(readFileSync(outArgsPath, 'utf8')) as string[];
   assert.deepEqual(captured, ['-i', '/comms-connect', '--name', 'literal-after-dashdash']);
+
+  await execFileAsync(process.execPath, [builtCliPath, '--initial-prompt=-bullet'], {
+    env: { ...secEnv, PI_COMMS_AGY_BIN: argRecorder, OUT_ARGS: outArgsPath },
+  });
+  const capturedDashPrompt = JSON.parse(readFileSync(outArgsPath, 'utf8')) as string[];
+  assert.deepEqual(capturedDashPrompt, ['-i', '/comms-connect\n\n-bullet']);
 });
 
 test('Round 2 fixes: claim reload prevents duplicate resume, non-UUID pair_update ignored, outbound hold quarantines, structured/NUL bounded, backoff preserved, and lost /clear IPC reconciled', async (t) => {
@@ -1215,12 +1244,13 @@ test('Round 2 fixes: claim reload prevents duplicate resume, non-UUID pair_updat
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(injSecond.length, 0, 'second resume must reload journal on winning claim and avoid duplicate injection');
 
-  // 3. Outbound journal failure in toolMessage immediately quarantines connection.
+  // 3. Outbound journal failure in toolMessage immediately quarantines connection (EISDIR works even as UID 0).
   const errLogPath = join(stateDir1, 'conversations', `${convId1}.jsonl`);
-  chmodSync(errLogPath, 0o444);
+  rmSync(errLogPath, { force: true });
+  mkdirSync(errLogPath);
   t.after(() => {
     try {
-      chmodSync(errLogPath, 0o600);
+      rmSync(errLogPath, { recursive: true, force: true });
     } catch {}
   });
   const writeFailRes = await a1.toolMessage({ to: main.id, subject: 'Fail disk', text: 'should quarantine' });
@@ -1289,4 +1319,171 @@ test('Round 2 fixes: claim reload prevents duplicate resume, non-UUID pair_updat
 
   mcpRec.stdin.end();
   await new Promise((resolveExit) => mcpRec.on('exit', resolveExit));
+});
+
+test('Round 3 fixes: claim-before-write on losing resume, beforeFlush /clear fencing, late fenced snapshot ignored, and idle backoff survives concurrent flush', async (t) => {
+  const main = await connectPiPeer('main-r3');
+  t.after(async () => {
+    await main.client.disconnect().catch(() => undefined);
+  });
+
+  // 1. Losing duplicate resume must not write sending/rejected into the winner's journal on toolMessage or toolAsk.
+  const dupStateDir3 = join(root, `r3-dup-${randomUUID()}`);
+  const dupConv3 = randomUUID();
+  const winner3 = new AgyCommsAdapter({
+    stateDir: dupStateDir3,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'winner-3', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => true,
+    injectMessage: async () => ({}),
+  });
+  const loser3 = new AgyCommsAdapter({
+    stateDir: dupStateDir3,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'loser-3', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => true,
+    injectMessage: async () => ({}),
+  });
+  t.after(async () => {
+    await winner3.stop().catch(() => undefined);
+    await loser3.stop().catch(() => undefined);
+  });
+
+  await winner3.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: dupConv3, cwd: repoRoot, explicitConnect: true });
+  await winner3.receiveLiveCredentials({ conversationId: dupConv3, lsAddress: '127.0.0.1:1', csrfToken: 'tok-w3' });
+  const p3 = await main.client.decidePair(dupConv3, 'remembered', 'r3 dup');
+  main.runtime.syncPairStatus(p3, 'winner-3');
+  await waitFor(() => winner3.getStatus().approvedPeers.includes(main.id), 4000, 'r3 dup pair');
+
+  await loser3.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: dupConv3, cwd: repoRoot });
+  const logFile3 = join(dupStateDir3, 'conversations', `${dupConv3}.jsonl`);
+  const beforeLines = existsSync(logFile3) ? readFileSync(logFile3, 'utf8').trim().split('\n').filter(Boolean) : [];
+
+  const loserMsg = await loser3.toolMessage({ to: main.id, subject: 'Conflict msg', text: 'must not touch journal' });
+  assert.equal(loserMsg.ok, false);
+  assert.equal(loserMsg.error?.code, 'E_SESSION_HELD');
+
+  const loserAsk = await loser3.toolAsk({
+    requests: [{ to: main.id, subject: 'Conflict ask', text: 'must not touch journal' }],
+    timeoutSeconds: 1,
+  });
+  assert.equal(loserAsk.ok, false);
+  assert.equal(loserAsk.error?.code, 'E_SESSION_HELD');
+
+  const afterLines = existsSync(logFile3) ? readFileSync(logFile3, 'utf8').trim().split('\n').filter(Boolean) : [];
+  assert.deepEqual(afterLines, beforeLines, 'losing resume sends must not mutate winner journal');
+  assert.equal(winner3.getStatus().connected, true);
+
+  // 2. Dropped /clear reconciled via beforeFlush stops in-flight flushPendingInjections before offered/injectFn,
+  //    and late Stop/snapshot events for the fenced conversation are ignored.
+  const clearStateDir = join(root, `r3-clear-${randomUUID()}`);
+  const convA = randomUUID();
+  const convB = randomUUID();
+  let clearInjectCount = 0;
+  let clearOnDiskPending = false;
+  let bfAdapter!: AgyCommsAdapter;
+  bfAdapter = new AgyCommsAdapter({
+    stateDir: clearStateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'clear-a', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => {
+      clearOnDiskPending = true;
+      return true;
+    },
+    beforeFlush: async () => {
+      if (clearOnDiskPending) {
+        clearOnDiskPending = false;
+        await bfAdapter.fenceAndSwitch(convA, convB);
+      }
+    },
+    injectMessage: async () => {
+      clearInjectCount += 1;
+      return {};
+    },
+  });
+  t.after(async () => {
+    await bfAdapter.stop().catch(() => undefined);
+  });
+
+  await bfAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: convA, cwd: repoRoot, explicitConnect: true });
+  await bfAdapter.receiveLiveCredentials({ conversationId: convA, lsAddress: '127.0.0.1:1', csrfToken: 'tok-ca' });
+  const pClear = await main.client.decidePair(convA, 'remembered', 'r3 clear');
+  main.runtime.syncPairStatus(pClear, 'clear-a');
+  await waitFor(() => bfAdapter.getStatus().approvedPeers.includes(main.id), 4000, 'r3 clear pair');
+
+  await bfAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: convA, cwd: repoRoot });
+  const clearMsg = await main.runtime.send({ to: convA, subject: 'Do not inject', text: 'stale after clear' });
+  assert.equal(clearMsg.state, 'accepted');
+  await waitFor(() => bfAdapter.getStatus().pendingWaiting === 1, 2000, 'convA waiting msg');
+  await bfAdapter.handleHookEvent({ hookEventName: 'Stop', conversationId: convA, cwd: repoRoot });
+  await waitFor(() => bfAdapter.getStatus().conversationId === convB, 4000, 'beforeFlush switched to convB');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(clearInjectCount, 0, 'beforeFlush switch during idle wait must abort host injection');
+  const convALog = readFileSync(join(clearStateDir, 'conversations', `${convA}.jsonl`), 'utf8');
+  assert.equal(convALog.includes('"offered"'), false, 'must not record offered after /clear');
+
+  // Late Stop / snapshot referencing fenced convA must not clear busy state or switch away from convB.
+  await bfAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: convB, cwd: repoRoot });
+  assert.equal(bfAdapter.getStatus().busy, true);
+  await bfAdapter.handleHookEvent({ hookEventName: 'Stop', conversationId: convA, cwd: '/tmp/wrong', fromHostSnapshot: true });
+  assert.equal(bfAdapter.getStatus().conversationId, convB);
+  assert.equal(bfAdapter.getStatus().busy, true, 'late fenced Stop must not clear new conversation busy flag');
+
+  // 3. Concurrent incoming messages during & after failed idle poll preserve >= 500ms backoff.
+  const backoffStateDir = join(root, `r3-backoff-${randomUUID()}`);
+  const boConv = randomUUID();
+  const boTimes: number[] = [];
+  const boBodies: string[] = [];
+  let boPoll = 0;
+  let boSentSecond = false;
+  let boAdapter!: AgyCommsAdapter;
+  boAdapter = new AgyCommsAdapter({
+    stateDir: backoffStateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'bo-peer', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => {
+      boPoll += 1;
+      boTimes.push(Date.now());
+      if (boPoll === 1) {
+        if (!boSentSecond) {
+          boSentSecond = true;
+          await main.runtime.send({ to: boConv, subject: 'Concurrent 2', text: 'DURING_WAIT' });
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        return false;
+      }
+      return true;
+    },
+    injectMessage: async (_c, _t, body) => {
+      boBodies.push(body);
+      return {};
+    },
+  });
+  t.after(async () => {
+    await boAdapter.stop().catch(() => undefined);
+  });
+
+  await boAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: boConv, cwd: repoRoot, explicitConnect: true });
+  await boAdapter.receiveLiveCredentials({ conversationId: boConv, lsAddress: '127.0.0.1:1', csrfToken: 'tok-bo' });
+  const pBo = await main.client.decidePair(boConv, 'remembered', 'r3 bo');
+  main.runtime.syncPairStatus(pBo, 'bo-peer');
+  await waitFor(() => boAdapter.getStatus().approvedPeers.includes(main.id), 4000, 'r3 bo pair');
+
+  await boAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: boConv, cwd: repoRoot });
+  await main.runtime.send({ to: boConv, subject: 'Initial 1', text: 'FIRST_MSG' });
+  await waitFor(() => boAdapter.getStatus().pendingWaiting === 1, 2000, 'bo initial waiting');
+  await boAdapter.handleHookEvent({ hookEventName: 'Stop', conversationId: boConv, cwd: repoRoot });
+  await waitFor(() => boPoll === 1, 2000, 'bo poll 1 started');
+  // Also send a 3rd message shortly after poll 1 arms its 600ms timer.
+  setTimeout(() => {
+    void main.runtime.send({ to: boConv, subject: 'Concurrent 3', text: 'AFTER_ARM' }).catch(() => undefined);
+  }, 80);
+
+  await waitFor(() => boBodies.length >= 1, 5000, 'bo delivered after backoff');
+  assert.ok(boTimes.length >= 2);
+  assert.ok(boTimes[1] - boTimes[0] >= 500, `expected >=500ms backoff despite concurrent msgs, got ${boTimes[1] - boTimes[0]}ms`);
 });

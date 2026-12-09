@@ -330,8 +330,9 @@ function cmdInstall(args: string[]) {
   }
 
   if (opts.linkBin && binPlan) {
+    const existingMarker = binPlan === 'unchanged' ? readManagedBinMarker(targets.binMetaFile, targets.binLink) : null;
     const hadManagedMarker =
-      binPlan === 'unchanged' && readManagedBinMarker(targets.binMetaFile, targets.binLink) !== null;
+      existingMarker !== null && resolve(existingMarker.target) === resolve(targets.cliSource);
     const binState = applySymlink(targets.binLink, targets.cliSource, binPlan);
     if (binPlan === 'create' || binPlan === 'replace' || hadManagedMarker) {
       writeAtomicPrivateFile(targets.binMetaFile, {
@@ -624,7 +625,7 @@ function parseLaunchArgs(argv: string[]) {
     if (arg === '-i' || arg === '--initial-prompt') {
       const next = argv[i + 1];
       if (next === undefined || next.startsWith('-')) {
-        throw new Error(`${arg} requires a prompt string (use ${arg}=... if it starts with '-')`);
+        throw new Error(`${arg} requires a prompt string (use --initial-prompt=... if it starts with '-')`);
       }
       initialPrompt = next;
       i++;
