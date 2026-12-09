@@ -4,7 +4,6 @@ import {
   closeSync,
   existsSync,
   fsyncSync,
-  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -268,15 +267,28 @@ export class AgySessionStore {
     if (this.blockedReason) {
       throw new Error(`RECOVERY_BLOCKED: ${this.blockedReason}`);
     }
-    mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const fd = openSync(this.filePath, 'a', PRIVATE_FILE_MODE);
     try {
-      writeSync(fd, JSON.stringify(event) + '\n', undefined, 'utf8');
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
+      ensurePrivateDir(dirname(this.filePath));
+      const fd = openSync(this.filePath, 'a', PRIVATE_FILE_MODE);
+      try {
+        const buf = Buffer.from(JSON.stringify(event) + '\n', 'utf8');
+        let offset = 0;
+        while (offset < buf.length) {
+          const written = writeSync(fd, buf, offset, buf.length - offset);
+          if (written <= 0) {
+            throw new Error('Short write (0 bytes) while appending communication record');
+          }
+          offset += written;
+        }
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      return 'saved';
+    } catch (err) {
+      this.blockedReason ??= `Failed writing Antigravity communication log: ${err instanceof Error ? err.message : String(err)}`;
+      throw err;
     }
-    return 'saved';
   };
 }
 

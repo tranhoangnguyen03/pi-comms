@@ -53,7 +53,18 @@ await build({
   target: 'node22',
   sourcemap: false,
   define,
+  banner,
+});
+await build({
+  entryPoints: ['src/transport/broker/broker.ts'],
+  outfile: 'plugins/antigravity/dist/transport/broker/broker.js',
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  sourcemap: false,
+  define,
+  banner,
 });
 await chmod('dist/antigravity/cli.js', 0o755);
-await copyFile('dist/transport/broker/broker.js', 'plugins/antigravity/dist/transport/broker/broker.js');
 await copyFile('dist/VERSION', 'plugins/antigravity/dist/VERSION');

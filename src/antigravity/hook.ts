@@ -21,6 +21,16 @@ interface HookInput {
   terminationReason?: string;
 }
 
+interface HookStateSnapshot {
+  hookEventName?: string;
+  conversationId?: string | null;
+  cwd?: string;
+  terminationReason?: string | null;
+  explicitConnect?: boolean;
+  optInAuthorizedConvId?: string | null;
+  updatedAt?: string;
+}
+
 interface McpStateSnapshot {
   conversationId?: string | null;
   enabled?: boolean;
@@ -57,6 +67,15 @@ function sendIpcNotification(sockPath: string, payload: unknown): Promise<void> 
   });
 }
 
+function readHookState(hookStatePath: string): HookStateSnapshot | null {
+  if (!existsSync(hookStatePath)) return null;
+  try {
+    return JSON.parse(readFileSync(hookStatePath, 'utf8')) as HookStateSnapshot;
+  } catch {
+    return null;
+  }
+}
+
 function readMcpState(mcpStatePath: string): McpStateSnapshot | null {
   if (!existsSync(mcpStatePath)) return null;
   try {
@@ -68,8 +87,9 @@ function readMcpState(mcpStatePath: string): McpStateSnapshot | null {
 
 function isExplicitConnectInput(input: string): boolean {
   if (!input) return false;
-  if (input.includes('<!-- pi-comms:comms-connect -->')) return true;
-  return /^\/(?:pi-comms:)?comms-connect(?:\s|$)/i.test(input.trim());
+  const trimmed = input.trim();
+  if (/^\/(?:pi-comms:)?comms-connect(?:\s|$)/i.test(trimmed)) return true;
+  return /^(?:# Connect to pi-comms\s*\r?\n)?<!-- pi-comms:comms-connect -->/.test(trimmed);
 }
 
 function ensureBootstrapScript(bootstrapPath: string) {
@@ -118,11 +138,24 @@ async function main() {
   ensurePrivateDir(runDir);
   const files = getTempRunFiles(runDir);
 
+  const explicitConnect =
+    hookEventName === 'PreInvocation' &&
+    Boolean(conversationId) &&
+    isExplicitConnectInput(lastUserInput);
+  const priorHookState = readHookState(files.hookStatePath);
+  const optInAuthorizedConvId = explicitConnect
+    ? conversationId
+    : conversationId && priorHookState?.optInAuthorizedConvId === conversationId
+      ? conversationId
+      : null;
+
   const hookState = {
     hookEventName,
     conversationId,
     cwd,
     terminationReason,
+    explicitConnect,
+    optInAuthorizedConvId,
     updatedAt: new Date().toISOString(),
   };
 
@@ -144,12 +177,11 @@ async function main() {
       mcpState.conversationId === conversationId,
   );
 
-  const explicitConnect = isExplicitConnectInput(lastUserInput);
   const persistedPeer = conversationId
     ? new PeerRegistry(resolveAgyStateDir()).isEnabled(conversationId)
     : false;
 
-  if (hasLiveCredsForConv || (!explicitConnect && !persistedPeer)) {
+  if (hasLiveCredsForConv || !conversationId || (!explicitConnect && !persistedPeer)) {
     process.stdout.write('{}\n');
     return;
   }

@@ -376,18 +376,18 @@ export class Runtime {
     this.waiting = this.waiting.filter(id => !posted.has(id));
     ids.forEach(id => { const entry = this.required(id); entry.intake = 'posted'; entry.intakeSource = source; this.uncertainAdmission.delete(id); this.addFact(entry, { kind: 'posted', at: new Date().toISOString(), source }); });
   }
-  handedOff(ids: string[]) {
+  handedOff(ids: string[], source = NESTED_HANDOFF) {
     if (!ids.length) return;
     // A nested caller has received this reply. That is a completed handoff,
     // not a native Pi post or proof that the caller used the reply.
-    this.write({ kind: 'intake', ids, disposition: 'handed-off', source: NESTED_HANDOFF }, ids);
+    this.write({ kind: 'intake', ids, disposition: 'handed-off', source }, ids);
     const handed = new Set(ids);
     this.waiting = this.waiting.filter(id => !handed.has(id));
     ids.forEach(id => {
       const entry = this.required(id);
-      entry.intake = 'handed-off'; entry.intakeSource = NESTED_HANDOFF;
+      entry.intake = 'handed-off'; entry.intakeSource = source;
       this.uncertainAdmission.delete(id);
-      this.addFact(entry, { kind: 'handed-off', at: new Date().toISOString(), source: NESTED_HANDOFF });
+      this.addFact(entry, { kind: 'handed-off', at: new Date().toISOString(), source });
     });
   }
   summarized(ids: string[]) {

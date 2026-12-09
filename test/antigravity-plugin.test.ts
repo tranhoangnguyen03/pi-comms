@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import http from 'node:http';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -10,6 +11,7 @@ import {
   readFileSync,
   readlinkSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -160,12 +162,13 @@ test('opt-in gating: unregistered sessions stay offline even on toolPeers and ho
   ensurePrivateDir(runParent);
   const hookBrokerDir = join(root, `hb-${randomUUID()}`);
   const hookEnv = { PI_COMMS_AGY_RUN_DIR: runParent, PI_COMMS_BROKER_DIR: hookBrokerDir };
-  const files = getTempRunFiles(resolveTempRunDir(process.ppid, hookEnv));
+  const files = getTempRunFiles(resolveTempRunDir(process.pid, hookEnv));
 
   const adapter = new AgyCommsAdapter({
     stateDir,
     brokerUrl: builtBrokerUrl,
     cwd: repoRoot,
+    bootstrapCommandProvider: () => 'node /tmp/bootstrap.mjs /tmp/cred.fifo',
   });
   t.after(async () => {
     await adapter.stop();
@@ -180,9 +183,35 @@ test('opt-in gating: unregistered sessions stay offline even on toolPeers and ho
   assert.equal(st.enabled, false);
   assert.equal(st.connected, false);
   assert.equal(st.hasLiveCreds, false);
+  assert.equal(st.bootstrapCommand, null, 'bootstrapCommand must not be exposed before opt-in');
+
+  await assert.rejects(
+    () =>
+      adapter.receiveLiveCredentials({
+        conversationId: unregisteredId,
+        lsAddress: '127.0.0.1:1',
+        csrfToken: 'unsolicited-tok',
+      }),
+    /OPT_IN_REQUIRED/,
+  );
+  assert.equal(adapter.getStatus().enabled, false);
 
   const sessions = await observer.client.listSessions();
   assert.equal(sessions.some((s) => s.id === unregisteredId), false);
+
+  // Mid-prose HTML comment must NOT trigger opt-in injection.
+  const proseMarker = await runHook(
+    {
+      hookEventName: 'PreInvocation',
+      conversationId: unregisteredId,
+      invocationNum: 0,
+      lastUserInput: 'Inspecting docs containing <!-- pi-comms:comms-connect --> should not auto-opt-in.',
+      cwd: repoRoot,
+    },
+    hookEnv,
+  );
+  assert.equal(proseMarker.code, 0);
+  assert.deepEqual(JSON.parse(proseMarker.stdout), {});
 
   const plain = await runHook(
     { hookEventName: 'PreInvocation', conversationId: unregisteredId, invocationNum: 0, lastUserInput: 'hello there', cwd: repoRoot },
@@ -258,6 +287,8 @@ test('real broker pairing, Stop-hook busy gate, slow-idle retry, linked report, 
   let idleChecks = 0;
   let heldIdlePromise: Promise<boolean> | null = null;
   let releaseHeldIdle: ((value: boolean) => void) | null = null;
+  let signalIdleEntered: (() => void) | null = null;
+  let waitIdleEntered: Promise<void> | null = null;
   const injections: Array<{ title: string; content: string }> = [];
 
   const agy = new AgyCommsAdapter({
@@ -267,6 +298,7 @@ test('real broker pairing, Stop-hook busy gate, slow-idle retry, linked report, 
     getConvMeta: async () => ({ title: 'peer-1', runState: 'RUN_STATE_IDLE' }),
     waitUntilIdle: async () => {
       if (heldIdlePromise) {
+        signalIdleEntered?.();
         return heldIdlePromise;
       }
       idleChecks += 1;
@@ -283,7 +315,12 @@ test('real broker pairing, Stop-hook busy gate, slow-idle retry, linked report, 
   });
 
   await agy.handleHookEvent({ hookEventName: 'SessionStart', conversationId: agyId, cwd: repoRoot });
-  await agy.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: agyId, cwd: repoRoot });
+  await agy.handleHookEvent({
+    hookEventName: 'PreInvocation',
+    conversationId: agyId,
+    cwd: repoRoot,
+    explicitConnect: true,
+  });
   await agy.receiveLiveCredentials({
     conversationId: agyId,
     lsAddress: '127.0.0.1:1',
@@ -383,6 +420,9 @@ test('real broker pairing, Stop-hook busy gate, slow-idle retry, linked report, 
   heldIdlePromise = new Promise<boolean>((resolvePromise) => {
     releaseHeldIdle = resolvePromise;
   });
+  waitIdleEntered = new Promise<void>((resolveEntered) => {
+    signalIdleEntered = resolveEntered;
+  });
   await agy.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: agyId, cwd: repoRoot });
   const beforeRevoke = await main.runtime.send({
     to: agyId,
@@ -392,7 +432,7 @@ test('real broker pairing, Stop-hook busy gate, slow-idle retry, linked report, 
   assert.equal(beforeRevoke.state, 'accepted');
   await waitFor(() => agy.getStatus().pendingWaiting >= 1, 2000, 'queued waiting entry before Stop');
   await agy.handleHookEvent({ hookEventName: 'Stop', conversationId: agyId, cwd: repoRoot });
-  await new Promise((r) => setTimeout(r, 220));
+  await waitIdleEntered;
   const ended = await main.client.decidePair(agyId, 'none', '');
   main.runtime.syncPairStatus(ended, 'peer-1');
   await waitFor(() => !agy.getStatus().approvedPeers.includes(main.id), 3000, 'AGY sees pair revocation');
@@ -428,6 +468,12 @@ test('F12 offline durable delivery across restart + dedup, /rename sync, and /cl
     },
   });
   await agy1.handleHookEvent({ hookEventName: 'SessionStart', conversationId: agyId, cwd: repoRoot });
+  await agy1.handleHookEvent({
+    hookEventName: 'PreInvocation',
+    conversationId: agyId,
+    cwd: repoRoot,
+    explicitConnect: true,
+  });
   await agy1.receiveLiveCredentials({ conversationId: agyId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-1' });
   const pair = await main.client.decidePair(agyId, 'remembered', 'offline delivery');
   main.runtime.syncPairStatus(pair, 'peer-initial');
@@ -499,16 +545,39 @@ test('F12 offline durable delivery across restart + dedup, /rename sync, and /cl
   await agy3.handleHookEvent({ hookEventName: 'Stop', conversationId: agyId, cwd: repoRoot });
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(injections3.length, 0, 'Already delivered offline message must not duplicate across restarts');
+  assert.equal(agy3.getStatus().pendingWaiting, 0);
+  assert.equal(agy3.getStatus().pendingUncertain, 0, 'Delivered AGY batch must restore as handed-off, never uncertainAdmission');
 
-  // Test /clear fencing: SessionStart with new UUID fences old conversation and old respondTo handle.
+  // Restart offline approved peer (`agy4`) can auto-connect and send directly by exact UUID or respondTo.
+  await agy3.stop();
+  const agy4 = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+  });
+  t.after(async () => {
+    await agy4.stop();
+  });
+  await agy4.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: agyId, cwd: repoRoot });
+  assert.equal(agy4.getStatus().connected, false);
+  const directByUuid = await agy4.toolMessage({
+    to: main.id,
+    subject: 'Auto-connect UUID',
+    text: 'UUID_AUTO_CONNECT_OK',
+  });
+  assert.equal(directByUuid.ok, true);
+  await waitFor(() => main.received.some((m) => m.text === 'UUID_AUTO_CONNECT_OK'), 4000, 'Pi receives UUID send');
+
+  // Test /clear fencing: SessionStart with new UUID binds atomically, resets busy, and fences stale handles.
   const clearedId = randomUUID();
-  await agy3.handleHookEvent({ hookEventName: 'SessionStart', conversationId: clearedId, cwd: repoRoot });
-  const clearedStatus = agy3.getStatus();
+  await agy4.handleHookEvent({ hookEventName: 'SessionStart', conversationId: clearedId, cwd: repoRoot });
+  const clearedStatus = agy4.getStatus();
   assert.equal(clearedStatus.conversationId, clearedId);
+  assert.equal(clearedStatus.busy, false, '/clear must reset sticky busy flag');
   assert.ok(clearedStatus.fencedConversations.includes(agyId));
   assert.equal(new PeerRegistry(stateDir).isEnabled(clearedId), false);
 
-  const fencedSend = await agy3.toolMessage({ respondTo: staleHandle, text: 'stale reply' });
+  const fencedSend = await agy4.toolMessage({ respondTo: staleHandle, text: 'stale reply' });
   assert.equal(fencedSend.ok, false);
   assert.equal(fencedSend.error?.code, 'E_CONVERSATION_FENCED');
 });
@@ -548,6 +617,7 @@ test('PeerRegistry per-UUID safety and cli.js install (--copy / --link-bin) agai
     ...process.env,
     HOME: fakeHome,
     PI_COMMS_BROKER_DIR: join(root, `cli-broker-${randomUUID()}`),
+    PI_COMMS_AGY_BIN: '/nonexistent/agy',
   };
 
   // Unknown flags fail cleanly.
@@ -627,6 +697,12 @@ test('explicit PI_COMMS_AGY_NAME beats Turn 1 LS auto-title, survives restart, a
   });
 
   await a1.handleHookEvent({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot });
+  await a1.handleHookEvent({
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    cwd: repoRoot,
+    explicitConnect: true,
+  });
   await a1.receiveLiveCredentials({ conversationId: convId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-a1' });
   assert.equal(a1.getStatus().name, 'e2e-peer');
   const regAfterStart = new PeerRegistry(stateDir).get(convId);
@@ -765,5 +841,186 @@ test('mcp.js leaves caller PI_COMMS_AGY_RUN_DIR files untouched and responds ove
   const exitCode = await new Promise<number | null>((resolveExit) => mcpProc.on('exit', resolveExit));
   assert.equal(exitCode, 0);
   assert.equal(readFileSync(sentinelPath, 'utf8'), 'must-stay');
-  assert.equal(existsSync(join(callerRunDir, 'pc-agy')), false);
+  assert.equal(existsSync(join(callerRunDir, `pc-agy-${process.pid}`)), false);
+});
+
+test('runtime robustness: invalid payload does not brick session, oversized batch truncates under 96 KiB, and overlapping /clear binds immediately', async (t) => {
+  const stateDir = join(root, `robust-state-${randomUUID()}`);
+  const main = await connectPiPeer('main-robust');
+  t.after(async () => {
+    await main.client.disconnect().catch(() => undefined);
+  });
+
+  const agyId = randomUUID();
+  const injections: string[] = [];
+  const agy = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'robust-peer', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => true,
+    injectMessage: async (_creds, _title, content) => {
+      injections.push(content);
+      return {};
+    },
+  });
+  t.after(async () => {
+    await agy.stop();
+  });
+
+  await agy.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: agyId, cwd: repoRoot, explicitConnect: true });
+  await agy.receiveLiveCredentials({ conversationId: agyId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-robust' });
+  const pair = await main.client.decidePair(agyId, 'remembered', 'robust check');
+  main.runtime.syncPairStatus(pair, 'robust-peer');
+  await waitFor(() => agy.getStatus().approvedPeers.includes(main.id), 4000, 'robust pair');
+  await agy.handleHookEvent({ hookEventName: 'Stop', conversationId: agyId, cwd: repoRoot });
+
+  // Send malformed payload over raw client -> AGY must NOT enter permanent RECOVERY_BLOCKED.
+  await main.client.sendExact(agyId, undefined, { text: '{not valid json', messageId: randomUUID() }, 'live_only').catch(() => undefined);
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(agy.getStatus().holdReason, null, 'invalid incoming payload must not trigger recovery hold');
+
+  // Re-ensure valid >128 KiB message still arrives and injects truncated under 96 KiB.
+  const hugeBody = 'X'.repeat(140 * 1024);
+  const bigSent = await main.runtime.send({
+    to: agyId,
+    subject: 'Huge brief',
+    text: hugeBody,
+  });
+  assert.equal(bigSent.state, 'accepted');
+  await waitFor(() => injections.length === 1, 5000, 'truncated large injection');
+  assert.ok(Buffer.byteLength(injections[0], 'utf8') <= 96 * 1024, 'injected arg must stay <= 96 KiB');
+  assert.match(injections[0], /Truncated for host CLI arg limit/);
+
+  const inspected = await agy.toolInspect({ message: bigSent.message.id });
+  assert.equal(inspected.ok, true);
+  assert.equal((inspected.data as { message?: { text?: string } }).message?.text.length, hugeBody.length);
+
+  // Message recorded while busy, then peer restarts after Pi revokes while offline -> must NOT flush.
+  await agy.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: agyId, cwd: repoRoot });
+  const pendingBeforeOfflineRevoke = await main.runtime.send({
+    to: agyId,
+    subject: 'Offline revoke check',
+    text: 'MUST_NOT_FLUSH_AFTER_OFFLINE_REVOKE',
+  });
+  assert.equal(pendingBeforeOfflineRevoke.state, 'accepted');
+  await waitFor(() => agy.getStatus().pendingWaiting >= 1, 2000, 'waiting before offline stop');
+  await agy.stop();
+  const revokedOffline = await main.client.decidePair(agyId, 'none', '');
+  main.runtime.syncPairStatus(revokedOffline, 'robust-peer');
+
+  const injectionsAfterRevoke: string[] = [];
+  const agyReconnected = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'robust-peer', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => true,
+    injectMessage: async (_creds, _title, content) => {
+      injectionsAfterRevoke.push(content);
+      return {};
+    },
+  });
+  t.after(async () => {
+    await agyReconnected.stop();
+  });
+  await agyReconnected.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: agyId, cwd: repoRoot });
+  await agyReconnected.receiveLiveCredentials({ conversationId: agyId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-re' });
+  await agyReconnected.handleHookEvent({ hookEventName: 'Stop', conversationId: agyId, cwd: repoRoot });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(injectionsAfterRevoke.length, 0, 'revocation while offline must prevent injection on reconnect');
+
+  // Overlapping /clear must bind newConvId and reset busy synchronously before disconnect settles;
+  // unscoped hooks afterward must be ignored.
+  await agyReconnected.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: agyId, cwd: repoRoot });
+  assert.equal(agyReconnected.getStatus().busy, true);
+  const nextId = randomUUID();
+  const switchPromise = agyReconnected.handleHookEvent({ hookEventName: 'SessionStart', conversationId: nextId, cwd: repoRoot });
+  assert.equal(agyReconnected.getStatus().conversationId, nextId, 'new conversation binds synchronously before old disconnect awaits');
+  assert.equal(agyReconnected.getStatus().busy, false, 'busy resets immediately on switch');
+  await switchPromise;
+
+  await agyReconnected.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: null, cwd: repoRoot });
+  assert.equal(agyReconnected.getStatus().busy, false, 'unscoped hook must not flip busy once bound');
+});
+
+test('paths, store, and CLI installer security boundaries', async (t) => {
+  // resolveTempRunDir namespaces by pid and rejects >99-byte override socket paths.
+  const validOverride = join(root, 'r9');
+  assert.equal(resolveTempRunDir(4242, { PI_COMMS_AGY_RUN_DIR: validOverride }), join(validOverride, 'pc-agy-4242'));
+  assert.throws(
+    () => resolveTempRunDir(4242, { PI_COMMS_AGY_RUN_DIR: join(root, 'x'.repeat(90)) }),
+    /RUN_DIR_PATH_TOO_LONG/,
+  );
+
+  // ensurePrivateDir rejects dangling symlinks cleanly as UNSAFE_RUN_DIR.
+  const danglingLink = join(root, 'dangling-run-dir');
+  symlinkSync(join(root, 'does-not-exist-target'), danglingLink);
+  assert.throws(() => ensurePrivateDir(danglingLink), /UNSAFE_RUN_DIR/);
+
+  // AgySessionStore corrupt log latches blockedReason and refuses subsequent append().
+  const storeDir = join(root, `st-${randomUUID()}`);
+  const cid = randomUUID();
+  const convLog = join(storeDir, 'conversations', `${cid}.jsonl`);
+  mkdirSync(join(storeDir, 'conversations'), { recursive: true });
+  writeFileSync(convLog, '{bad-jsonl\n', 'utf8');
+  const brokenStore = new AgySessionStore(storeDir, cid);
+  const loaded = brokenStore.load();
+  assert.equal(loaded.blocked, true);
+  assert.throws(
+    () => brokenStore.append({ kind: 'pause', value: true }),
+    /RECOVERY_BLOCKED/,
+  );
+
+  // CLI installer protections: symlinked marker rejected even with --force; unmanaged bin preserved on uninstall.
+  const fakeHome = join(root, `sec-home-${randomUUID()}`);
+  const binDir = join(fakeHome, '.local/bin');
+  const pluginDest = join(fakeHome, '.gemini/config/plugins/pi-comms');
+  const realBin = join(binDir, 'pi-comms-agy');
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(realBin, '#!/bin/sh\necho npm-global\n', 'utf8');
+  chmodSync(realBin, 0o755);
+
+  const secEnv = {
+    ...process.env,
+    HOME: fakeHome,
+    PI_COMMS_BROKER_DIR: join(root, `sec-b-${randomUUID()}`),
+    PI_COMMS_AGY_BIN: '/nonexistent/agy',
+  };
+
+  // Plugin-only install followed by uninstall leaves pre-existing unmanaged bin untouched.
+  await execFileAsync(process.execPath, [builtCliPath, 'install'], { env: secEnv });
+  assert.ok(lstatSync(pluginDest).isSymbolicLink());
+  await execFileAsync(process.execPath, [builtCliPath, 'uninstall'], { env: secEnv });
+  assert.equal(existsSync(pluginDest), false);
+  assert.equal(readFileSync(realBin, 'utf8'), '#!/bin/sh\necho npm-global\n');
+
+  // Foreign dir containing a symlinked .pi-comms-install.json must be rejected even with --force.
+  const legitMarker = join(root, 'legit-marker.json');
+  writeFileSync(legitMarker, JSON.stringify({ managedBy: 'pi-comms-agy', version: '0.3.0', mode: 'copy' }), 'utf8');
+  mkdirSync(pluginDest, { recursive: true });
+  symlinkSync(legitMarker, join(pluginDest, '.pi-comms-install.json'));
+  writeFileSync(join(pluginDest, 'user-secret.txt'), 'keep-me', 'utf8');
+  await assert.rejects(() =>
+    execFileAsync(process.execPath, [builtCliPath, 'uninstall', '--force'], { env: secEnv }),
+  );
+  assert.equal(readFileSync(join(pluginDest, 'user-secret.txt'), 'utf8'), 'keep-me');
+
+  // parseLaunchArgs guards & -- end-of-options forwarding.
+  await assert.rejects(() => execFileAsync(process.execPath, [builtCliPath, '--name', '--model', 'x'], { env: secEnv }));
+  await assert.rejects(() => execFileAsync(process.execPath, [builtCliPath, '--name='], { env: secEnv }));
+
+  const argRecorder = join(root, 'echo-agy.mjs');
+  writeFileSync(
+    argRecorder,
+    '#!/usr/bin/env node\nimport { writeFileSync } from "node:fs"; writeFileSync(process.env.OUT_ARGS, JSON.stringify(process.argv.slice(2)));\n',
+    'utf8',
+  );
+  chmodSync(argRecorder, 0o755);
+  const outArgsPath = join(root, 'recorded-args.json');
+  await execFileAsync(process.execPath, [builtCliPath, '--name', 'w1', '--', '--name', 'literal-after-dashdash'], {
+    env: { ...secEnv, PI_COMMS_AGY_BIN: argRecorder, OUT_ARGS: outArgsPath },
+  });
+  const captured = JSON.parse(readFileSync(outArgsPath, 'utf8')) as string[];
+  assert.deepEqual(captured, ['-i', '/comms-connect', '--name', 'literal-after-dashdash']);
 });

@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+
+function walkJsFiles(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkJsFiles(full));
+    else if (entry.name.endsWith('.js')) out.push(full);
+  }
+  return out;
+}
 
 const root = mkdtempSync(join(tmpdir(), 'pc-package-'));
 try {
@@ -38,7 +48,7 @@ try {
 
   const prefix = join(root, 'install'); mkdirSync(prefix);
   writeFileSync(join(prefix, 'package.json'), '{"private":true,"type":"module"}');
-  execFileSync('npm', ['install', '--ignore-scripts', '--omit=dev', '--legacy-peer-deps', '--no-audit', '--no-fund', join(root, pack.filename)], { cwd: prefix, stdio: 'inherit' });
+  execFileSync('npm', ['install', '--ignore-scripts', '--omit=dev', '--no-audit', '--no-fund', join(root, pack.filename)], { cwd: prefix, stdio: 'inherit' });
   const installed = join(prefix, 'node_modules/pi-comms');
   const manifest = JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8'));
   const sourceManifest = JSON.parse(readFileSync('package.json', 'utf8'));
@@ -49,6 +59,11 @@ try {
   assert.equal(readFileSync(join(installed, 'dist/antigravity/cli.js'), 'utf8').startsWith('#!/usr/bin/env node\n'), true);
   assert.deepEqual(manifest.pi.extensions, ['./dist/extension.js']); assert.deepEqual(manifest.pi.skills, ['./skills']);
   assert.equal(manifest.dependencies, undefined, 'no runtime dependencies bundled; host supplies Pi/typebox/TUI');
+  assert.equal(existsSync(join(prefix, 'node_modules/@earendil-works')), false, 'optional peerDependencies must not auto-install');
+  assert.equal(existsSync(join(prefix, 'node_modules/typebox')), false, 'optional typebox peer must not auto-install');
+  for (const jsFile of walkJsFiles(join(installed, 'plugins/antigravity/dist'))) {
+    assert.equal(readFileSync(jsFile, 'utf8').includes('sourceMappingURL'), false, `unexpected sourceMappingURL in ${jsFile}`);
+  }
 
   // Verify installed .bin/pi-comms-agy link/uninstall and copied standalone plugin without source tree.
   const binExe = join(prefix, 'node_modules/.bin/pi-comms-agy');
@@ -69,7 +84,9 @@ try {
 
   const copyPrefix = join(root, 'copy-install'); mkdirSync(copyPrefix);
   writeFileSync(join(copyPrefix, 'package.json'), '{"private":true,"type":"module"}');
-  execFileSync('npm', ['install', '--ignore-scripts', '--omit=dev', '--legacy-peer-deps', '--no-audit', '--no-fund', join(root, pack.filename)], { cwd: copyPrefix, stdio: 'inherit' });
+  execFileSync('npm', ['install', '--ignore-scripts', '--omit=dev', '--no-audit', '--no-fund', join(root, pack.filename)], { cwd: copyPrefix, stdio: 'inherit' });
+  assert.equal(existsSync(join(copyPrefix, 'node_modules/@earendil-works')), false, 'copy install must not pull Pi peerDependencies');
+  assert.equal(existsSync(join(copyPrefix, 'node_modules/typebox')), false, 'copy install must not pull typebox peerDependency');
   const copyHome = join(root, 'h2'); mkdirSync(copyHome, { recursive: true });
   const copyEnv = {
     ...process.env,
@@ -82,25 +99,21 @@ try {
   rmSync(join(copyPrefix, 'node_modules'), { recursive: true, force: true });
 
   const copiedPluginDir = join(copyHome, '.gemini/config/plugins/pi-comms');
+  for (const jsFile of walkJsFiles(join(copiedPluginDir, 'dist'))) {
+    assert.equal(readFileSync(jsFile, 'utf8').includes('sourceMappingURL'), false, `unexpected sourceMappingURL in ${jsFile}`);
+  }
   const copyRunParent = join(root, 'r');
   mkdirSync(copyRunParent, { recursive: true });
   const standaloneEnv = { ...copyEnv, PI_COMMS_AGY_RUN_DIR: copyRunParent };
 
+  const convId = '11111111-1111-4111-8111-111111111111';
   const hookPlain = execFileSync(process.execPath, ['./dist/hook.js'], {
     cwd: copiedPluginDir,
     env: standaloneEnv,
-    input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: '11111111-1111-4111-8111-111111111111', lastUserInput: 'hello' }),
+    input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: convId, lastUserInput: 'hello' }),
     encoding: 'utf8',
   });
   assert.deepEqual(JSON.parse(hookPlain), {});
-
-  const hookConnect = execFileSync(process.execPath, ['./dist/hook.js'], {
-    cwd: copiedPluginDir,
-    env: standaloneEnv,
-    input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: '11111111-1111-4111-8111-111111111111', lastUserInput: '/comms-connect' }),
-    encoding: 'utf8',
-  });
-  assert.equal(JSON.parse(hookConnect).injectSteps.length, 1);
 
   await new Promise((resolveMcp, rejectMcp) => {
     const mcpProc = spawn(process.execPath, ['./dist/mcp.js'], { cwd: copiedPluginDir, env: standaloneEnv, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -127,6 +140,35 @@ try {
           mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
         } else if (msg.id === 3) {
           assert.equal(msg.result.isError, false);
+          const beforeOptIn = JSON.parse(msg.result.content[0].text);
+          assert.equal(beforeOptIn.bootstrapCommand, null, 'bootstrapCommand must stay hidden before opt-in');
+          const hookConnect = execFileSync(process.execPath, ['./dist/hook.js'], {
+            cwd: copiedPluginDir,
+            env: standaloneEnv,
+            input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: convId, lastUserInput: '/comms-connect' }),
+            encoding: 'utf8',
+          });
+          assert.equal(JSON.parse(hookConnect).injectSteps.length, 1);
+          setTimeout(() => {
+            mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+          }, 80);
+        } else if (msg.id === 4) {
+          assert.equal(msg.result.isError, false);
+          const afterOptIn = JSON.parse(msg.result.content[0].text);
+          if (afterOptIn.bootstrapCommand === null) {
+            setTimeout(() => {
+              mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+            }, 80);
+            return;
+          }
+          assert.equal(afterOptIn.conversationId, convId);
+          assert.match(afterOptIn.bootstrapCommand, /bootstrap\.mjs/);
+          mcpProc.stdin.end();
+        } else if (msg.id === 5) {
+          assert.equal(msg.result.isError, false);
+          const afterOptIn = JSON.parse(msg.result.content[0].text);
+          assert.equal(afterOptIn.conversationId, convId);
+          assert.match(afterOptIn.bootstrapCommand ?? '', /bootstrap\.mjs/);
           mcpProc.stdin.end();
         }
       }
@@ -136,8 +178,8 @@ try {
       clearTimeout(timer);
       try {
         assert.equal(code, 0);
-        assert.equal(responses.has(3), true);
-        assert.equal(existsSync(join(copyRunParent, 'pc-agy')), false);
+        assert.equal(responses.has(4), true);
+        assert.equal(existsSync(join(copyRunParent, `pc-agy-${process.pid}`)), false);
         resolveMcp();
       } catch (e) {
         rejectMcp(e);

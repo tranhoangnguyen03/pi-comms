@@ -115,6 +115,7 @@ function setupIpcSocket() {
     unlinkSync(files.ipcSockPath);
   } catch {}
   ipcServer = net.createServer((sock) => {
+    sock.on('error', () => undefined);
     let buf = '';
     sock.on('data', (chunk) => {
       buf += chunk.toString('utf8');
@@ -144,19 +145,18 @@ function setupIpcSocket() {
   });
 }
 
-setupCredFifo();
-setupIpcSocket();
-
 if (existsSync(files.hookStatePath)) {
   try {
     const initial = JSON.parse(readFileSync(files.hookStatePath, 'utf8')) as HookNotification;
-    void adapter.handleHookEvent(initial).catch((err) => {
-      process.stderr.write(
-        `pi-comms initial handleHookEvent error: ${err instanceof Error ? err.message : String(err)}\n`,
-      );
-    });
-  } catch {}
+    await adapter.handleHookEvent(initial);
+  } catch (err) {
+    process.stderr.write(
+      `pi-comms initial handleHookEvent error: ${err instanceof Error ? err.message : String(err)}\n`,
+    );
+  }
 }
+setupIpcSocket();
+setupCredFifo();
 writeMcpState(adapter.getStatus());
 
 function sendRpc(obj: unknown) {
@@ -167,13 +167,13 @@ const TOOL_DEFINITIONS = [
   {
     name: 'comms_peers',
     description:
-      'Discover exact pi-comms colleagues (both Pi and Antigravity sessions). Approved online peers first; discovery sends nothing.',
+      'Discover exact pi-comms colleagues (Pi and Antigravity sessions; pair approval originates on Pi). Approved online peers first; discovery sends nothing.',
     inputSchema: PeersInput,
   },
   {
     name: 'comms_message',
     description:
-      'Send {to,subject,text,workRef?,recipientLabel?,handoverFrom?,structured?} for a new exchange, or reply/report with {respondTo,text,structured?,report:{request,state}} where state is progress|needs-input|blocked|complete.',
+      'Send {to,subject,text,workRef?,recipientLabel?,handoverFrom?,structured?} for a new exchange, or reply/report with {respondTo,text,structured?,report?:{request,state}} where state is progress|needs-input|blocked|complete.',
     inputSchema: MessageInput,
   },
   {

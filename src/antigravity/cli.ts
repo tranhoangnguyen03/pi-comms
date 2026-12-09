@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { INTERCOM_PACKAGE_VERSION } from '../transport/broker/runtime-claim.ts';
 import { cleanSubprocessEnv } from './ls.ts';
 import { assertSupportedPlatform, resolveAgyBin, resolveAgyStateDir } from './paths.ts';
-import { PeerRegistry, type PeerRegistryRecord } from './store.ts';
+import { PeerRegistry, writeAtomicPrivateJson, type PeerRegistryRecord } from './store.ts';
 
 interface AgyConversationSummary {
   id: string;
@@ -32,6 +32,13 @@ interface InstallMarker {
   managedBy: string;
   version: string;
   mode: 'copy';
+  installedAt: string;
+}
+
+interface BinMarker {
+  managedBy: string;
+  binLink: string;
+  target: string;
   installedAt: string;
 }
 
@@ -54,6 +61,7 @@ function getInstallTargets(env: NodeJS.ProcessEnv = process.env) {
     cliSource: join(repoRoot, 'dist/antigravity/cli.js'),
     pluginLink: join(home, '.gemini/config/plugins/pi-comms'),
     binLink: join(home, '.local/bin/pi-comms-agy'),
+    binMetaFile: join(home, '.gemini/config/.pi-comms-bin.json'),
   };
 }
 
@@ -70,12 +78,34 @@ function isManagedCopyDir(dirPath: string): boolean {
   const stat = readLstat(dirPath);
   if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return false;
   const metaPath = join(dirPath, INSTALL_META_FILE);
-  if (!existsSync(metaPath)) return false;
+  const metaStat = readLstat(metaPath);
+  if (!metaStat || metaStat.isSymbolicLink() || !metaStat.isFile()) return false;
+  if (typeof process.getuid === 'function' && metaStat.uid !== process.getuid()) return false;
   try {
     const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as Partial<InstallMarker>;
     return parsed.managedBy === 'pi-comms-agy';
   } catch {
     return false;
+  }
+}
+
+function readManagedBinMarker(metaPath: string, expectedBinLink: string): BinMarker | null {
+  const metaStat = readLstat(metaPath);
+  if (!metaStat || metaStat.isSymbolicLink() || !metaStat.isFile()) return null;
+  if (typeof process.getuid === 'function' && metaStat.uid !== process.getuid()) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as Partial<BinMarker>;
+    if (
+      parsed.managedBy !== 'pi-comms-agy' ||
+      typeof parsed.binLink !== 'string' ||
+      typeof parsed.target !== 'string'
+    ) {
+      return null;
+    }
+    if (resolve(parsed.binLink) !== resolve(expectedBinLink)) return null;
+    return parsed as BinMarker;
+  } catch {
+    return null;
   }
 }
 
@@ -210,17 +240,17 @@ function applyStagedCopy(
   rmSync(stageDir, { recursive: true, force: true });
   rmSync(backupDir, { recursive: true, force: true });
 
-  cpSync(sourcePath, stageDir, { recursive: true });
-  const marker: InstallMarker = {
-    managedBy: 'pi-comms-agy',
-    version: INTERCOM_PACKAGE_VERSION,
-    mode: 'copy',
-    installedAt: new Date().toISOString(),
-  };
-  writeFileSync(join(stageDir, INSTALL_META_FILE), JSON.stringify(marker, null, 2) + '\n', 'utf8');
-
   let movedOldToBackup = false;
   try {
+    cpSync(sourcePath, stageDir, { recursive: true });
+    const marker: InstallMarker = {
+      managedBy: 'pi-comms-agy',
+      version: INTERCOM_PACKAGE_VERSION,
+      mode: 'copy',
+      installedAt: new Date().toISOString(),
+    };
+    writeFileSync(join(stageDir, INSTALL_META_FILE), JSON.stringify(marker, null, 2) + '\n', 'utf8');
+
     if (plan === 'replace') {
       renameSync(destPath, backupDir);
       movedOldToBackup = true;
@@ -245,9 +275,10 @@ function cmdInstall(args: string[]) {
   const opts = parseInstallFlags(args);
   const targets = getInstallTargets();
 
-  if (!opts.copy && (targets.repoRoot.includes('/_npx/') || targets.repoRoot.includes('\\_npx\\'))) {
+  const isEphemeralNpx = targets.repoRoot.includes('/_npx/') || targets.repoRoot.includes('\\_npx\\');
+  if (isEphemeralNpx && (!opts.copy || opts.linkBin)) {
     throw new Error(
-      'EPHEMERAL_NPX_INSTALL: invoked from an ephemeral npx cache. Re-run with: npx -y -p pi-comms pi-comms-agy install --copy',
+      'EPHEMERAL_NPX_INSTALL: invoked from an ephemeral npx cache. Re-run with "npx -y -p pi-comms pi-comms-agy install --copy" (without --link-bin), or use "npm install -g pi-comms" / "pi install npm:pi-comms" with --link-bin.',
     );
   }
 
@@ -286,6 +317,12 @@ function cmdInstall(args: string[]) {
 
   if (opts.linkBin && binPlan) {
     const binState = applySymlink(targets.binLink, targets.cliSource, binPlan);
+    writeAtomicPrivateJson(targets.binMetaFile, {
+      managedBy: 'pi-comms-agy',
+      binLink: resolve(targets.binLink),
+      target: resolve(targets.cliSource),
+      installedAt: new Date().toISOString(),
+    } satisfies BinMarker);
     console.log(`Shortcut binary (${binState}): ${targets.binLink} -> ${targets.cliSource}`);
     const binDir = dirname(targets.binLink);
     const pathDirs = (process.env.PATH || '').split(':').map((p) => resolve(p || '.'));
@@ -328,7 +365,8 @@ function cmdUninstall(args: string[]) {
   const { force } = parseUninstallFlags(args);
   const targets = getInstallTargets();
   const pluginPlan = preflightRemovePlugin(targets.pluginLink, targets.pluginSource, force);
-  const binPlan = preflightRemoveBin(targets.binLink, targets.cliSource, force);
+  const binMarker = readManagedBinMarker(targets.binMetaFile, targets.binLink);
+  const binPlan = binMarker ? preflightRemoveBin(targets.binLink, binMarker.target, force) : 'unmanaged';
 
   if (pluginPlan === 'symlink') {
     rmSync(targets.pluginLink, { force: true });
@@ -342,8 +380,10 @@ function cmdUninstall(args: string[]) {
 
   if (binPlan === 'symlink') {
     rmSync(targets.binLink, { force: true });
+    rmSync(targets.binMetaFile, { force: true });
     console.log(`Removed shortcut binary: ${targets.binLink}`);
-  } else {
+  } else if (binPlan === 'missing') {
+    rmSync(targets.binMetaFile, { force: true });
     console.log(`Shortcut binary not present: ${targets.binLink}`);
   }
 }
@@ -459,6 +499,9 @@ async function pickConversationInteractively(
     if (!answer || answer.toLowerCase() === 'q') {
       throw new Error('Cancelled.');
     }
+    if (!/^\d+$/.test(answer)) {
+      throw new Error(`Invalid selection: ${answer}`);
+    }
     const idx = Number.parseInt(answer, 10);
     if (!Number.isInteger(idx) || idx < 1 || idx > items.length) {
       throw new Error(`Invalid selection: ${answer}`);
@@ -525,15 +568,25 @@ function parseLaunchArgs(argv: string[]) {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (arg === '--') {
+      passArgs.push(...argv.slice(i + 1));
+      break;
+    }
     if (arg === '--name') {
       const next = argv[i + 1];
-      if (!next) throw new Error('--name requires a label value');
-      name = next;
+      if (!next || next.startsWith('-') || !next.trim()) {
+        throw new Error('--name requires a non-empty label value');
+      }
+      name = next.trim();
       i++;
       continue;
     }
     if (arg.startsWith('--name=')) {
-      name = arg.slice('--name='.length);
+      const val = arg.slice('--name='.length);
+      if (!val.trim()) {
+        throw new Error('--name= requires a non-empty label value');
+      }
+      name = val.trim();
       continue;
     }
     if (arg === '--resume' || arg === '-r') {

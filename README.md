@@ -150,7 +150,7 @@ The package includes a permanent Antigravity CLI plugin (`plugins/antigravity`) 
   npm install -g pi-comms
   pi-comms-agy install
   ```
-- **One-shot standalone plugin copy (`npx`):**
+- **One-shot standalone plugin copy (`npx` — installs the Antigravity plugin only; use bare `agy` + `/comms-connect`):**
   ```sh
   npx -y -p pi-comms pi-comms-agy install --copy
   ```
@@ -276,6 +276,7 @@ npm run test:base          # builds + tests production path, no paid calls
 npm test                  # Base and historical/prototype tests, no paid calls
 npm run test:original      # separate pinned original-intercom regressions
 npm run check
+npm run check:agy
 npm run test:artifact     # pack/install in isolation + rerun Base model/tool and lifecycle journeys
 ```
 

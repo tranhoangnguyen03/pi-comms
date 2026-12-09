@@ -1,4 +1,4 @@
-import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -19,13 +19,13 @@ export function resolveSystemBin(name: string, fallbacks: string[]): string {
     const candidate = join(dir, name);
     try {
       accessSync(candidate, constants.X_OK);
-      return candidate;
+      if (statSync(candidate).isFile()) return candidate;
     } catch {}
   }
   for (const fallback of fallbacks) {
     try {
       accessSync(fallback, constants.X_OK);
-      return fallback;
+      if (statSync(fallback).isFile()) return fallback;
     } catch {}
   }
   return name;
@@ -35,7 +35,11 @@ export function resolveTempRunDir(agyPid: number = process.ppid, env: NodeJS.Pro
   const override = env.PI_COMMS_AGY_RUN_DIR?.trim();
   if (override) {
     if (!isAbsolute(override)) throw new Error('PI_COMMS_AGY_RUN_DIR must be an absolute path');
-    return join(resolve(override), 'pc-agy');
+    const candidate = join(resolve(override), `pc-agy-${agyPid}`);
+    if (Buffer.byteLength(join(candidate, 'ipc.sock'), 'utf8') >= 100) {
+      throw new Error(`RUN_DIR_PATH_TOO_LONG: socket path under ${candidate} exceeds 99 bytes`);
+    }
+    return candidate;
   }
   const base = env.TMPDIR?.trim() || tmpdir();
   const preferred = join(resolve(base), `pc-agy-${agyPid}`);
@@ -57,7 +61,14 @@ function assertPrivateDirOwnership(dirPath: string): void {
 }
 
 export function ensurePrivateDir(dirPath: string): string {
-  if (existsSync(dirPath)) {
+  let preExisting = true;
+  try {
+    lstatSync(dirPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') preExisting = false;
+    else throw err;
+  }
+  if (preExisting) {
     assertPrivateDirOwnership(dirPath);
   }
   mkdirSync(dirPath, { recursive: true, mode: TEMP_DIR_MODE });
@@ -107,7 +118,8 @@ export function resolveNodeBin(): string {
 export function resolveAgyBin(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.PI_COMMS_AGY_BIN?.trim() || env.ANTIGRAVITY_AGENTAPI_EXE?.trim();
   if (configured) return configured;
-  const homeLocal = join(homedir(), '.local/bin/agy');
+  const home = env.HOME?.trim() || homedir();
+  const homeLocal = join(home, '.local/bin/agy');
   if (existsSync(homeLocal)) return homeLocal;
   return 'agy';
 }
