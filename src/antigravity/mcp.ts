@@ -4,8 +4,9 @@ import {
   closeSync,
   constants,
   existsSync,
+  fstatSync,
   openSync,
-  readFileSync,
+  readSync,
   rmdirSync,
   unlinkSync,
   writeFileSync,
@@ -52,14 +53,13 @@ let credHoldFd: number | null = null;
 let credCatProc: ChildProcess | null = null;
 let ipcServer: net.Server | null = null;
 let startupReady = false;
-type HookEventWithStamp = HookNotification & { updatedAt?: string; seq?: number };
-type AppliedHookStamp = { updatedAt: string; seq: number | null; eventName: string };
+type HookEventRecord = HookNotification & { eventId?: string; updatedAt?: string };
 
-const queuedIpcEvents: HookEventWithStamp[] = [];
-let lastAppliedHookStateRaw: string | null = null;
-const lastAppliedByConv = new Map<string, AppliedHookStamp>();
-let lastAppliedSessionStartAt = '';
-let lastAppliedSessionStartSeq: number | null = null;
+const queuedIpcEvents: HookEventRecord[] = [];
+let hookLogOffset = 0;
+let hookLogRemainder: Buffer = Buffer.alloc(0);
+const seenEventIds = new Set<string>();
+const MAX_SEEN_EVENT_IDS = 4096;
 let hookQueue: Promise<void> = Promise.resolve();
 
 function enqueueHookTask(fn: () => Promise<void>): Promise<void> {
@@ -70,118 +70,78 @@ function enqueueHookTask(fn: () => Promise<void>): Promise<void> {
   return next;
 }
 
-function shouldApplyHookEvent(ev: HookEventWithStamp, fromDisk: boolean): boolean {
-  const convId = ev.conversationId?.trim() || '';
-  const updatedAt = typeof ev.updatedAt === 'string' ? ev.updatedAt : '';
-  const seq = typeof ev.seq === 'number' && Number.isFinite(ev.seq) ? ev.seq : null;
-
-  if (ev.hookEventName === 'SessionStart' && convId) {
-    if (seq !== null && lastAppliedSessionStartSeq !== null) {
-      if (seq < lastAppliedSessionStartSeq) return false;
-      if (
-        !fromDisk &&
-        seq === lastAppliedSessionStartSeq &&
-        lastAppliedHookStateRaw !== null &&
-        convId === adapter.getStatus().conversationId
-      ) {
-        return false;
-      }
-      return true;
-    }
-    if (updatedAt && lastAppliedSessionStartAt && updatedAt < lastAppliedSessionStartAt) {
-      return false;
-    }
-    if (
-      !fromDisk &&
-      updatedAt &&
-      updatedAt === lastAppliedSessionStartAt &&
-      lastAppliedHookStateRaw !== null &&
-      convId === adapter.getStatus().conversationId
-    ) {
-      return false;
-    }
-    return true;
-  }
-
-  const prev = convId ? lastAppliedByConv.get(convId) : undefined;
-  if (!prev) return true;
-  if (seq !== null && prev.seq !== null) {
-    if (seq < prev.seq) return false;
-    if (!fromDisk && seq === prev.seq && lastAppliedHookStateRaw !== null) {
-      return false;
-    }
-    return true;
-  }
-  if (updatedAt && prev.updatedAt) {
-    if (updatedAt < prev.updatedAt) return false;
-    if (
-      !fromDisk &&
-      updatedAt === prev.updatedAt &&
-      ev.hookEventName === prev.eventName &&
-      lastAppliedHookStateRaw !== null
-    ) {
-      return false;
+async function applyHookEventOnce(ev: HookEventRecord): Promise<void> {
+  const eventId = typeof ev.eventId === 'string' && ev.eventId.length > 0 ? ev.eventId : null;
+  if (eventId) {
+    if (seenEventIds.has(eventId)) return;
+    seenEventIds.add(eventId);
+    if (seenEventIds.size > MAX_SEEN_EVENT_IDS) {
+      const oldest = seenEventIds.values().next().value;
+      if (oldest !== undefined) seenEventIds.delete(oldest);
     }
   }
-  return true;
-}
-
-function recordAppliedHookEvent(ev: HookEventWithStamp): void {
-  const convId = ev.conversationId?.trim() || '';
-  const updatedAt = typeof ev.updatedAt === 'string' ? ev.updatedAt : '';
-  const seq = typeof ev.seq === 'number' && Number.isFinite(ev.seq) ? ev.seq : null;
-  if (ev.hookEventName === 'SessionStart' && convId) {
-    if (updatedAt && updatedAt > lastAppliedSessionStartAt) {
-      lastAppliedSessionStartAt = updatedAt;
-    }
-    if (seq !== null && (lastAppliedSessionStartSeq === null || seq > lastAppliedSessionStartSeq)) {
-      lastAppliedSessionStartSeq = seq;
-    }
-  }
-  if (convId) {
-    const prev = lastAppliedByConv.get(convId);
-    const advancesEvent =
-      !prev ||
-      (seq !== null ? prev.seq === null || seq >= prev.seq : Boolean(updatedAt && (!prev.updatedAt || updatedAt >= prev.updatedAt)));
-    lastAppliedByConv.set(convId, {
-      updatedAt: updatedAt && (!prev?.updatedAt || updatedAt > prev.updatedAt) ? updatedAt : (prev?.updatedAt ?? ''),
-      seq: seq !== null && (prev?.seq === null || prev?.seq === undefined || seq > prev.seq) ? seq : (prev?.seq ?? null),
-      eventName: advancesEvent ? ev.hookEventName : prev.eventName,
-    });
-  }
+  await adapter.handleHookEvent(ev);
 }
 
 async function reconcileHookStateFromDisk(): Promise<void> {
-  if (!existsSync(files.hookStatePath)) return;
-  let raw: string;
+  if (!existsSync(files.hookEventsPath)) return;
+  let fd: number | null = null;
+  let chunkBuf: Buffer = Buffer.alloc(0);
   try {
-    raw = readFileSync(files.hookStatePath, 'utf8');
+    fd = openSync(files.hookEventsPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const st = fstatSync(fd);
+    if (!st.isFile()) return;
+    if (st.size < hookLogOffset) {
+      hookLogOffset = 0;
+      hookLogRemainder = Buffer.alloc(0);
+    }
+    const toRead = st.size - hookLogOffset;
+    if (toRead > 0) {
+      const buf = Buffer.allocUnsafe(toRead);
+      let filled = 0;
+      while (filled < toRead) {
+        const n = readSync(fd, buf, filled, toRead - filled, hookLogOffset + filled);
+        if (n <= 0) break;
+        filled += n;
+      }
+      hookLogOffset += filled;
+      chunkBuf = filled === toRead ? buf : buf.subarray(0, filled);
+    }
   } catch {
     return;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
   }
-  if (raw === lastAppliedHookStateRaw) return;
-  let parsed: HookEventWithStamp;
-  try {
-    parsed = JSON.parse(raw) as HookEventWithStamp;
-  } catch {
-    return;
+  if (!chunkBuf.length) return;
+  const combined = hookLogRemainder.length ? Buffer.concat([hookLogRemainder, chunkBuf]) : chunkBuf;
+  const parsedEvents: HookEventRecord[] = [];
+  let lineStart = 0;
+  let nlIdx: number;
+  while ((nlIdx = combined.indexOf(0x0a, lineStart)) !== -1) {
+    const line = combined.subarray(lineStart, nlIdx).toString('utf8').trim();
+    lineStart = nlIdx + 1;
+    if (!line) continue;
+    try {
+      parsedEvents.push(JSON.parse(line) as HookEventRecord);
+    } catch {}
   }
-  if (!shouldApplyHookEvent(parsed, true)) {
-    lastAppliedHookStateRaw = raw;
-    return;
+  hookLogRemainder = lineStart < combined.length ? Buffer.from(combined.subarray(lineStart)) : Buffer.alloc(0);
+  for (const ev of parsedEvents) {
+    try {
+      await applyHookEventOnce(ev);
+    } catch (err) {
+      process.stderr.write(`pi-comms hook log apply error: ${err instanceof Error ? err.message : String(err)}\n`);
+    }
   }
-  lastAppliedHookStateRaw = raw;
-  recordAppliedHookEvent(parsed);
-  await adapter.handleHookEvent({ ...parsed, fromHostSnapshot: true });
 }
 
-async function processIpcEvent(ev: HookEventWithStamp): Promise<void> {
+async function processIpcEvent(ev: HookEventRecord): Promise<void> {
   await reconcileHookStateFromDisk();
-  if (!shouldApplyHookEvent(ev, false)) {
-    return;
-  }
-  recordAppliedHookEvent(ev);
-  await adapter.handleHookEvent(ev);
+  await applyHookEventOnce(ev);
 }
 
 function writeMcpState(state: unknown) {
@@ -261,7 +221,7 @@ function setupIpcSocket(): Promise<void> {
         buf = buf.slice(nl + 1);
         if (!line) continue;
         try {
-          const ev = JSON.parse(line) as HookNotification & { updatedAt?: string };
+          const ev = JSON.parse(line) as HookEventRecord;
           if (!startupReady) {
             queuedIpcEvents.push(ev);
           } else {
@@ -464,7 +424,7 @@ async function shutdown() {
     files.bootstrapPath,
     files.fifoPath,
     files.ipcSockPath,
-    files.hookStatePath,
+    files.hookEventsPath,
     files.mcpStatePath,
   ]) {
     try {

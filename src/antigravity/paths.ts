@@ -83,9 +83,7 @@ export function getTempRunFiles(runDir: string) {
     bootstrapPath: join(runDir, 'bootstrap.mjs'),
     fifoPath: join(runDir, 'cred.fifo'),
     ipcSockPath: join(runDir, 'ipc.sock'),
-    hookStatePath: join(runDir, 'hook-state.json'),
-    hookLockPath: join(runDir, 'hook-state.lock'),
-    hookReclaimLockDir: join(runDir, 'hook-state.lock.reclaim'),
+    hookEventsPath: join(runDir, 'hook-events.jsonl'),
     mcpStatePath: join(runDir, 'mcp-state.json'),
   };
 }

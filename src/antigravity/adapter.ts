@@ -44,9 +44,6 @@ export type HookNotification = {
   cwd?: string | null;
   terminationReason?: string | null;
   explicitConnect?: boolean;
-  optInAuthorizedConvId?: string | null;
-  fencedConversationIds?: string[];
-  fromHostSnapshot?: boolean;
 };
 
 const MAX_HOST_ARG_BYTES = 96 * 1024;
@@ -264,18 +261,12 @@ export class AgyCommsAdapter {
     if (!convId) {
       return;
     }
-    const incomingFenced = Array.isArray(ev.fencedConversationIds)
-      ? ev.fencedConversationIds.filter((id): id is string => typeof id === 'string' && isValidUuid(id))
-      : [];
-    if (this.fencedConvIds.has(convId) || incomingFenced.includes(convId)) {
+    if (this.fencedConvIds.has(convId)) {
       return;
     }
     if (this.boundConvId !== null) {
       if (convId !== this.boundConvId) {
-        if (name === 'SessionStart' || ev.fromHostSnapshot || incomingFenced.includes(this.boundConvId)) {
-          for (const id of incomingFenced) {
-            this.fencedConvIds.add(id);
-          }
+        if (name === 'SessionStart') {
           if (ev.cwd?.trim()) {
             this.defaultCwd = ev.cwd.trim();
           }
@@ -285,15 +276,12 @@ export class AgyCommsAdapter {
         }
       }
     }
-    for (const id of incomingFenced) {
-      this.fencedConvIds.add(id);
-    }
 
     if (ev.cwd?.trim()) {
       this.defaultCwd = ev.cwd.trim();
     }
 
-    if (convId && (ev.explicitConnect === true || ev.optInAuthorizedConvId === convId)) {
+    if (ev.explicitConnect === true) {
       this.authorizedConvIds.add(convId);
     }
 

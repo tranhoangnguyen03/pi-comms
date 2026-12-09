@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import http from 'node:http';
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
   lstatSync,
@@ -1301,20 +1302,24 @@ test('Round 2 fixes: claim reload prevents duplicate resume, non-UUID pair_updat
   await waitFor(() => recResponses.has(2), 4000, 'rec status 1');
   assert.equal(JSON.parse(recResponses.get(2).result.content[0].text).conversationId, firstConv);
 
-  // Simulate dropped SessionStart IPC for /clear: write hook-state.json with secondConv ONLY on disk.
+  // Simulate dropped SessionStart IPC for /clear: append to hook-events.jsonl ONLY on disk.
   const recFiles = getTempRunFiles(resolveTempRunDir(process.pid, recEnv));
-  writeAtomicPrivateJson(recFiles.hookStatePath, {
-    hookEventName: 'SessionStart',
-    conversationId: secondConv,
-    cwd: repoRoot,
-    explicitConnect: false,
-    optInAuthorizedConvId: null,
-    updatedAt: new Date(Date.now() + 1000).toISOString(),
-  });
+  appendFileSync(
+    recFiles.hookEventsPath,
+    JSON.stringify({
+      eventId: randomUUID(),
+      hookEventName: 'SessionStart',
+      conversationId: secondConv,
+      cwd: repoRoot,
+      explicitConnect: false,
+      updatedAt: new Date(Date.now() + 1000).toISOString(),
+    }) + '\n',
+    'utf8',
+  );
   mcpRec.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
   await waitFor(() => recResponses.has(3), 4000, 'rec status 2');
   const stAfterCleared = JSON.parse(recResponses.get(3).result.content[0].text);
-  assert.equal(stAfterCleared.conversationId, secondConv, 'lost /clear SessionStart IPC must reconcile from hook-state.json');
+  assert.equal(stAfterCleared.conversationId, secondConv, 'lost /clear SessionStart IPC must reconcile from hook-events.jsonl');
   assert.equal(stAfterCleared.bootstrapCommand, null);
 
   mcpRec.stdin.end();
@@ -1428,7 +1433,7 @@ test('Round 3 fixes: claim-before-write on losing resume, beforeFlush /clear fen
   // Late Stop / snapshot referencing fenced convA must not clear busy state or switch away from convB.
   await bfAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: convB, cwd: repoRoot });
   assert.equal(bfAdapter.getStatus().busy, true);
-  await bfAdapter.handleHookEvent({ hookEventName: 'Stop', conversationId: convA, cwd: '/tmp/wrong', fromHostSnapshot: true });
+  await bfAdapter.handleHookEvent({ hookEventName: 'Stop', conversationId: convA, cwd: '/tmp/wrong' });
   assert.equal(bfAdapter.getStatus().conversationId, convB);
   assert.equal(bfAdapter.getStatus().busy, true, 'late fenced Stop must not clear new conversation busy flag');
 
@@ -1496,7 +1501,7 @@ test('Round 4 fixes: late Stop vs /clear race, busy reconcile, non-starving flus
     await main.client.disconnect().catch(() => undefined);
   });
 
-  // 1a. hook.ts refuses to let late Stop(A) overwrite hook-state.json after SessionStart(B).
+  // 1a. Late Stop(A) appended to hook-events.jsonl does not suppress SessionStart(B) or switch mcp away from B.
   const r4RunParent = join(shortRunRoot, 'r4-h');
   mkdirSync(r4RunParent, { recursive: true });
   const r4Env = {
@@ -1536,20 +1541,22 @@ test('Round 4 fixes: late Stop vs /clear race, busy reconcile, non-starving flus
   const r4Files = getTempRunFiles(resolveTempRunDir(process.pid, r4Env));
   await runHook({ hookEventName: 'SessionStart', conversationId: convH1, cwd: repoRoot }, r4Env);
   await runHook({ hookEventName: 'SessionStart', conversationId: convH2, cwd: repoRoot }, r4Env);
-  const hsAfterSwitch = JSON.parse(readFileSync(r4Files.hookStatePath, 'utf8'));
-  assert.equal(hsAfterSwitch.conversationId, convH2);
-  assert.ok(Array.isArray(hsAfterSwitch.fencedConversationIds) && hsAfterSwitch.fencedConversationIds.includes(convH1));
-
   await runHook({ hookEventName: 'Stop', conversationId: convH1, cwd: repoRoot }, r4Env);
-  const hsAfterLateStop = JSON.parse(readFileSync(r4Files.hookStatePath, 'utf8'));
-  assert.equal(hsAfterLateStop.conversationId, convH2, 'late Stop(A) must not overwrite SessionStart(B) disk snapshot');
+  const eventsAfterLateStop = readFileSync(r4Files.hookEventsPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.equal(eventsAfterLateStop.length, 3, 'append-only log must preserve all events without overwriting');
+  assert.equal(eventsAfterLateStop[1].conversationId, convH2);
   mcpHook.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
   await waitFor(() => hookResps.has(2), 4000, 'r4 hook status');
-  assert.equal(JSON.parse(hookResps.get(2).result.content[0].text).conversationId, convH2);
+  const hookStatusH2 = JSON.parse(hookResps.get(2).result.content[0].text);
+  assert.equal(hookStatusH2.conversationId, convH2);
+  assert.ok(hookStatusH2.fencedConversations.includes(convH1));
   mcpHook.stdin.end();
   await new Promise((r) => mcpHook.on('exit', r));
 
-  // 1b. mcp.ts applies queued SessionStart(B) even if Stop(A) wrote a newer timestamp on disk first.
+  // 1b. mcp.ts applies queued SessionStart(B) even if Stop(A) wrote a newer wall-clock timestamp on disk first.
   const raceRunParent = join(shortRunRoot, 'r4-race');
   mkdirSync(raceRunParent, { recursive: true });
   const raceEnv = {
@@ -1592,24 +1599,28 @@ test('Round 4 fixes: late Stop vs /clear race, busy reconcile, non-starving flus
   assert.equal(JSON.parse(raceResps.get(2).result.content[0].text).conversationId, convC);
 
   const raceFiles = getTempRunFiles(resolveTempRunDir(process.pid, raceEnv));
-  writeAtomicPrivateJson(raceFiles.hookStatePath, {
-    hookEventName: 'Stop',
-    conversationId: convC,
-    cwd: repoRoot,
-    explicitConnect: false,
-    optInAuthorizedConvId: null,
-    updatedAt: new Date(Date.now() + 5000).toISOString(),
-  });
+  appendFileSync(
+    raceFiles.hookEventsPath,
+    JSON.stringify({
+      eventId: randomUUID(),
+      hookEventName: 'Stop',
+      conversationId: convC,
+      cwd: repoRoot,
+      explicitConnect: false,
+      updatedAt: new Date(Date.now() + 5000).toISOString(),
+    }) + '\n',
+    'utf8',
+  );
   await new Promise<void>((resolveIpc, rejectIpc) => {
     const sock = net.createConnection(raceFiles.ipcSockPath);
     sock.on('error', rejectIpc);
     sock.on('connect', () => {
       sock.end(
         JSON.stringify({
+          eventId: randomUUID(),
           hookEventName: 'SessionStart',
           conversationId: convD,
           cwd: repoRoot,
-          fencedConversationIds: [convC],
           updatedAt: new Date(Date.now() + 1000).toISOString(),
         }) + '\n',
         () => resolveIpc(),
@@ -1650,7 +1661,6 @@ test('Round 4 fixes: late Stop vs /clear race, busy reconcile, non-starving flus
           hookEventName: 'Stop',
           conversationId: recBusyConv,
           cwd: repoRoot,
-          fromHostSnapshot: true,
         });
       }
     },
@@ -1877,109 +1887,51 @@ test('Round 4 fixes: late Stop vs /clear race, busy reconcile, non-starving flus
   assert.ok(lastEmitted?.holdReason, 'quarantineHeldConnection must publish holdReason');
 });
 
-test('Round 5 fixes: hook lock serialization, unscoped hook preserves Stop, per-conv MCP watermarks, dropped-IPC SessionStart reconcile, and non-wedging fencedConversationIds', async (t) => {
+test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-order timestamps, dropped IPC, dedup, and EISDIR writes', async (t) => {
   const { spawn } = await import('node:child_process');
   const net = await import('node:net');
 
-  // 1. hook.ts serializes overlapping Stop(old) and SessionStart(new) via hook-state.lock, keeping SessionStart(new).
-  const r5LockParent = join(shortRunRoot, 'r5-lock');
-  mkdirSync(r5LockParent, { recursive: true });
-  const r5LockEnv = {
-    ...process.env,
-    PI_COMMS_AGY_RUN_DIR: r5LockParent,
-    PI_COMMS_BROKER_DIR: join(shortRunRoot, `r5-lb-${randomUUID()}`),
+  const spawnMcpHelper = async (env: Record<string, string>, label: string) => {
+    const proc = spawn(process.execPath, [builtMcpPath], {
+      cwd: join(repoRoot, 'plugins/antigravity'),
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    t.after(() => {
+      try {
+        proc.kill('SIGKILL');
+      } catch {}
+    });
+    const resps = new Map<number, any>();
+    let buf = '';
+    proc.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (typeof msg.id === 'number') resps.set(msg.id, msg);
+      }
+    });
+    proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }) + '\n');
+    await waitFor(() => resps.has(1), 4000, `${label} init`);
+    proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    let nextId = 2;
+    const getStatus = async () => {
+      const id = nextId++;
+      proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+      await waitFor(() => resps.has(id), 4000, `${label} status ${id}`);
+      return JSON.parse(resps.get(id).result.content[0].text);
+    };
+    const close = async () => {
+      proc.stdin.end();
+      await new Promise((r) => proc.on('exit', r));
+    };
+    return { proc, getStatus, close };
   };
-  const r5LockFiles = getTempRunFiles(resolveTempRunDir(process.pid, r5LockEnv));
-  const convSeq = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
-  await runHook({ hookEventName: 'SessionStart', conversationId: convSeq[0], cwd: repoRoot }, r5LockEnv);
 
-  // 1a. Live hook-state.lock blocks concurrent child until released, then advances seq monotonically.
-  const firstSnap = JSON.parse(readFileSync(r5LockFiles.hookStatePath, 'utf8'));
-  const liveLockTok = randomUUID();
-  writeFileSync(r5LockFiles.hookLockPath, `${process.pid}\n${Date.now()}\n${liveLockTok}\n`, { mode: 0o600 });
-  const convHeldNext = randomUUID();
-  const blockedChild = runHook({ hookEventName: 'SessionStart', conversationId: convHeldNext, cwd: repoRoot }, r5LockEnv);
-  await new Promise((r) => setTimeout(r, 140));
-  const whileHeldSnap = JSON.parse(readFileSync(r5LockFiles.hookStatePath, 'utf8'));
-  assert.equal(whileHeldSnap.conversationId, convSeq[0], 'child must block while live hook-state.lock is held');
-  assert.equal(whileHeldSnap.seq, firstSnap.seq);
-  rmSync(r5LockFiles.hookLockPath, { force: true });
-  await blockedChild;
-  const afterHeldSnap = JSON.parse(readFileSync(r5LockFiles.hookStatePath, 'utf8'));
-  assert.equal(afterHeldSnap.conversationId, convHeldNext);
-  assert.equal(afterHeldSnap.seq, firstSnap.seq + 1);
-  assert.ok(afterHeldSnap.fencedConversationIds.includes(convSeq[0]));
-
-  // Reset base to convSeq[0] for concurrent dead-PID stale-lock recovery race across 3 transitions.
-  await runHook({ hookEventName: 'SessionStart', conversationId: convSeq[0], cwd: repoRoot }, r5LockEnv);
-  for (let idx = 0; idx < 3; idx++) {
-    const oldConv = convSeq[idx];
-    const nextConv = convSeq[idx + 1];
-    const deadChild = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
-    await new Promise<void>((resolveDead) => deadChild.on('exit', () => resolveDead()));
-    const deadPid = deadChild.pid!;
-    writeFileSync(r5LockFiles.hookLockPath, `${deadPid}\n${Date.now()}\ndead-${idx}\n`, { mode: 0o600 });
-    const prevSeq = JSON.parse(readFileSync(r5LockFiles.hookStatePath, 'utf8')).seq;
-    const pSwitch = runHook({ hookEventName: 'SessionStart', conversationId: nextConv, cwd: repoRoot }, r5LockEnv);
-    const pStop = runHook({ hookEventName: 'Stop', conversationId: oldConv, cwd: repoRoot }, r5LockEnv);
-    await Promise.all([pSwitch, pStop]);
-    const snap = JSON.parse(readFileSync(r5LockFiles.hookStatePath, 'utf8'));
-    assert.equal(snap.conversationId, nextConv, `iteration ${idx}: SessionStart(${nextConv}) must win over concurrent Stop(${oldConv}) on dead lock`);
-    assert.ok(snap.fencedConversationIds.includes(oldConv));
-    assert.ok(snap.seq >= prevSeq + 1);
-    assert.equal(existsSync(r5LockFiles.hookLockPath), false);
-    assert.equal(existsSync(r5LockFiles.hookReclaimLockDir), false);
-  }
-
-  // 2. Unscoped PreInvocation without conversationId preserves dropped Stop(conv) snapshot on disk.
-  await runHook({ hookEventName: 'Stop', conversationId: convSeq[3], cwd: repoRoot }, r5LockEnv);
-  await runHook({ hookEventName: 'PreInvocation', cwd: repoRoot, lastUserInput: 'unscoped ping' }, r5LockEnv);
-  const afterUnscoped = JSON.parse(readFileSync(r5LockFiles.hookStatePath, 'utf8'));
-  assert.equal(afterUnscoped.hookEventName, 'Stop');
-  assert.equal(afterUnscoped.conversationId, convSeq[3], 'unscoped hook must preserve prior scoped Stop snapshot');
-
-  // 3. Per-conversation MCP watermarks & dropped-IPC SessionStart disk reconciliation.
-  const r5McpParent = join(shortRunRoot, 'r5-mcp');
-  mkdirSync(r5McpParent, { recursive: true });
-  const r5McpEnv = {
-    ...process.env,
-    PI_COMMS_AGY_RUN_DIR: r5McpParent,
-    PI_COMMS_BROKER_DIR: join(shortRunRoot, `r5-mb-${randomUUID()}`),
-  };
-  const mcpR5 = spawn(process.execPath, [builtMcpPath], {
-    cwd: join(repoRoot, 'plugins/antigravity'),
-    env: r5McpEnv,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  t.after(() => {
-    try {
-      mcpR5.kill('SIGKILL');
-    } catch {}
-  });
-  const r5Resps = new Map<number, any>();
-  let r5Buf = '';
-  mcpR5.stdout.on('data', (chunk) => {
-    r5Buf += chunk.toString('utf8');
-    let nl;
-    while ((nl = r5Buf.indexOf('\n')) !== -1) {
-      const line = r5Buf.slice(0, nl).trim();
-      r5Buf = r5Buf.slice(nl + 1);
-      if (!line) continue;
-      const msg = JSON.parse(line);
-      if (typeof msg.id === 'number') r5Resps.set(msg.id, msg);
-    }
-  });
-  mcpR5.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }) + '\n');
-  await waitFor(() => r5Resps.has(1), 4000, 'r5 mcp init');
-  mcpR5.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
-
-  let r5NextId = 2;
-  const callR5Status = async () => {
-    const id = r5NextId++;
-    mcpR5.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
-    await waitFor(() => r5Resps.has(id), 4000, `r5 status ${id}`);
-    return JSON.parse(r5Resps.get(id).result.content[0].text);
-  };
   const sendIpc = (sockPath: string, payload: unknown) =>
     new Promise<void>((resolveIpc, rejectIpc) => {
       const sock = net.createConnection(sockPath);
@@ -1987,123 +1939,53 @@ test('Round 5 fixes: hook lock serialization, unscoped hook preserves Stop, per-
       sock.on('connect', () => sock.end(JSON.stringify(payload) + '\n', () => resolveIpc()));
     });
 
-  const convA = randomUUID();
-  const convB = randomUUID();
-  const convC = randomUUID();
-  const r5McpFiles = getTempRunFiles(resolveTempRunDir(process.pid, r5McpEnv));
-  await runHook({ hookEventName: 'SessionStart', conversationId: convA, cwd: repoRoot }, r5McpEnv);
-  assert.equal((await callR5Status()).conversationId, convA);
+  // 1. Overlapping concurrent hook.js invocations (SessionStart(next) + Stop(old)) across 5 transitions preserve every line and replay to latest SessionStart on dropped IPC.
+  const concRunParent = join(shortRunRoot, 'aol-conc');
+  mkdirSync(concRunParent, { recursive: true });
+  const concEnv = {
+    ...process.env,
+    PI_COMMS_AGY_RUN_DIR: concRunParent,
+    PI_COMMS_BROKER_DIR: join(shortRunRoot, `aol-cb-${randomUUID()}`),
+  };
+  const concFiles = getTempRunFiles(resolveTempRunDir(process.pid, concEnv));
+  const convChain = Array.from({ length: 6 }, () => randomUUID());
+  await runHook({ hookEventName: 'SessionStart', conversationId: convChain[0], cwd: repoRoot }, concEnv);
 
-  // Stop(A) wrote newer updatedAt/seq (seq: 4) to disk before IPC SessionStart(B, seq: 3) + PreInvocation(B, seq: 4, /comms-connect).
-  const baseMs = Date.now();
-  writeAtomicPrivateJson(r5McpFiles.hookStatePath, {
-    hookEventName: 'Stop',
-    conversationId: convA,
-    cwd: repoRoot,
-    explicitConnect: false,
-    optInAuthorizedConvId: null,
-    seq: 4,
-    updatedAt: new Date(baseMs + 5000).toISOString(),
-  });
-  await sendIpc(r5McpFiles.ipcSockPath, {
-    hookEventName: 'SessionStart',
-    conversationId: convB,
-    cwd: repoRoot,
-    fencedConversationIds: [convA],
-    seq: 3,
-    updatedAt: new Date(baseMs + 1000).toISOString(),
-  });
-  await sendIpc(r5McpFiles.ipcSockPath, {
-    hookEventName: 'PreInvocation',
-    conversationId: convB,
-    cwd: repoRoot,
-    explicitConnect: true,
-    optInAuthorizedConvId: convB,
-    fencedConversationIds: [convA],
-    seq: 4,
-    updatedAt: new Date(baseMs + 1005).toISOString(),
-  });
+  for (let i = 0; i < 5; i++) {
+    await Promise.all([
+      runHook({ hookEventName: 'SessionStart', conversationId: convChain[i + 1], cwd: repoRoot }, concEnv),
+      runHook({ hookEventName: 'Stop', conversationId: convChain[i], cwd: repoRoot }, concEnv),
+    ]);
+  }
+  const recordedLines = readFileSync(concFiles.hookEventsPath, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.equal(recordedLines.length, 1 + 10, 'every concurrent O_APPEND event must survive intact');
 
-  let statusB: any = null;
-  await waitFor(async () => {
-    statusB = await callR5Status();
-    return statusB.conversationId === convB && statusB.bootstrapCommand !== null;
-  }, 4000, 'r5 B SessionStart + /comms-connect applied past Stop(A) seq/watermark');
-  assert.ok(statusB.fencedConversations.includes(convA));
+  // Replaying that disk log into a fresh MCP server (simulating 100% dropped IPC) must land on convChain[5] with convChain[0..4] fenced.
+  const replayMcp = await spawnMcpHelper(concEnv, 'aol-replay');
+  const replayStatus = await replayMcp.getStatus();
+  assert.equal(replayStatus.conversationId, convChain[5]);
+  for (let i = 0; i < 5; i++) {
+    assert.ok(replayStatus.fencedConversations.includes(convChain[i]), `convChain[${i}] must be fenced`);
+  }
+  await replayMcp.close();
 
-  // Dropped-IPC SessionStart(C, seq: 5) written ONLY on disk after Stop(B, seq: 6) already reconciled.
-  writeAtomicPrivateJson(r5McpFiles.hookStatePath, {
-    hookEventName: 'Stop',
-    conversationId: convB,
-    cwd: repoRoot,
-    explicitConnect: false,
-    optInAuthorizedConvId: convB,
-    fencedConversationIds: [convA],
-    seq: 6,
-    updatedAt: new Date(baseMs + 9000).toISOString(),
-  });
-  assert.equal((await callR5Status()).busy, false);
-
-  writeAtomicPrivateJson(r5McpFiles.hookStatePath, {
-    hookEventName: 'SessionStart',
-    conversationId: convC,
-    cwd: repoRoot,
-    explicitConnect: false,
-    optInAuthorizedConvId: null,
-    fencedConversationIds: [convA, convB],
-    seq: 5,
-    updatedAt: new Date(baseMs + 6000).toISOString(),
-  });
-  const statusC = await callR5Status();
-  assert.equal(statusC.conversationId, convC, 'reconcileHookStateFromDisk must apply SessionStart(C) despite higher Stop(B) seq');
-  assert.ok(statusC.fencedConversations.includes(convB));
-  mcpR5.stdin.end();
-  await new Promise((r) => mcpR5.on('exit', r));
-
-  // 4. adapter.ts handleHookEvent ignores unscoped events before ingesting fencedConversationIds and switches cleanly on PreInvocation carrying fenced boundConvId.
-  const fenceOrderDir = join(root, `r5-fence-order-${randomUUID()}`);
-  const fAdapter = new AgyCommsAdapter({
-    stateDir: fenceOrderDir,
-    brokerUrl: builtBrokerUrl,
-    cwd: repoRoot,
-  });
-  t.after(async () => {
-    await fAdapter.stop().catch(() => undefined);
-  });
-  const fConv1 = randomUUID();
-  const fConv2 = randomUUID();
-  await fAdapter.handleHookEvent({ hookEventName: 'SessionStart', conversationId: fConv1, cwd: repoRoot });
-  await fAdapter.handleHookEvent({ hookEventName: 'PreInvocation', fencedConversationIds: [fConv1], cwd: repoRoot });
-  assert.equal(fAdapter.getStatus().conversationId, fConv1);
-  assert.equal(fAdapter.getStatus().fencedConversations.includes(fConv1), false, 'ignored unscoped event must not fence active conversation');
-
-  await fAdapter.handleHookEvent({
-    hookEventName: 'PreInvocation',
-    conversationId: fConv2,
-    fencedConversationIds: [fConv1],
-    cwd: repoRoot,
-  });
-  assert.equal(fAdapter.getStatus().conversationId, fConv2, 'PreInvocation carrying fenced boundConvId must switch to new conversation');
-  assert.ok(fAdapter.getStatus().fencedConversations.includes(fConv1));
-});
-
-test('Round 6 fixes: fresh unscoped hook does not write/set busy, and consecutive snapshot write failures never drop Stop(A)', async (t) => {
-  const { spawn } = await import('node:child_process');
-
-  // 1. Fresh runDir + fresh adapter ignore unscoped PreInvocation without writing hook-state.json or flipping busy.
-  const freshRunParent = join(shortRunRoot, 'r6-fresh');
+  // 2. Unscoped hooks (!conversationId) are dropped in fresh runDir, fresh adapter, and after Stop(conv).
+  const freshRunParent = join(shortRunRoot, 'aol-fresh');
   mkdirSync(freshRunParent, { recursive: true });
   const freshEnv = {
     ...process.env,
     PI_COMMS_AGY_RUN_DIR: freshRunParent,
-    PI_COMMS_BROKER_DIR: join(shortRunRoot, `r6-fb-${randomUUID()}`),
+    PI_COMMS_BROKER_DIR: join(shortRunRoot, `aol-fb-${randomUUID()}`),
   };
   const freshFiles = getTempRunFiles(resolveTempRunDir(process.pid, freshEnv));
   await runHook({ hookEventName: 'PreInvocation', cwd: repoRoot, lastUserInput: 'no conv' }, freshEnv);
-  assert.equal(existsSync(freshFiles.hookStatePath), false, 'fresh runDir must not persist unscoped hook snapshot');
+  assert.equal(existsSync(freshFiles.hookEventsPath), false, 'fresh runDir must not write unscoped events');
 
   const freshAdapter = new AgyCommsAdapter({
-    stateDir: join(root, `r6-fresh-state-${randomUUID()}`),
+    stateDir: join(root, `aol-fresh-state-${randomUUID()}`),
     brokerUrl: builtBrokerUrl,
     cwd: repoRoot,
   });
@@ -2114,69 +1996,167 @@ test('Round 6 fixes: fresh unscoped hook does not write/set busy, and consecutiv
   assert.equal(freshAdapter.getStatus().conversationId, null);
   assert.equal(freshAdapter.getStatus().busy, false);
 
-  // 2. Consecutive hook-state.json write failures must not emit uncommitted duplicate seq or drop Stop(A) over IPC.
-  const failRunParent = join(shortRunRoot, 'r6-wf');
+  await runHook({ hookEventName: 'SessionStart', conversationId: convChain[0], cwd: repoRoot }, freshEnv);
+  await runHook({ hookEventName: 'Stop', conversationId: convChain[0], cwd: repoRoot }, freshEnv);
+  const logBeforeUnscoped = readFileSync(freshFiles.hookEventsPath, 'utf8');
+  await runHook({ hookEventName: 'PreInvocation', cwd: repoRoot, lastUserInput: 'unscoped follow-up' }, freshEnv);
+  assert.equal(readFileSync(freshFiles.hookEventsPath, 'utf8'), logBeforeUnscoped, 'unscoped hook must leave hook-events.jsonl untouched');
+
+  // 3. Out-of-order wall-clock timestamps, dropped-IPC disk SessionStart, and duplicate eventId deduplication.
+  const mcpRunParent = join(shortRunRoot, 'aol-mcp');
+  mkdirSync(mcpRunParent, { recursive: true });
+  const mcpEnv = {
+    ...process.env,
+    PI_COMMS_AGY_RUN_DIR: mcpRunParent,
+    PI_COMMS_BROKER_DIR: join(shortRunRoot, `aol-mb-${randomUUID()}`),
+  };
+  const mcpObj = await spawnMcpHelper(mcpEnv, 'aol-mcp');
+  const mcpFiles = getTempRunFiles(resolveTempRunDir(process.pid, mcpEnv));
+  const convA = randomUUID();
+  const convB = randomUUID();
+  const convC = randomUUID();
+
+  await runHook({ hookEventName: 'SessionStart', conversationId: convA, cwd: repoRoot }, mcpEnv);
+  assert.equal((await mcpObj.getStatus()).conversationId, convA);
+
+  const baseMs = Date.now();
+  appendFileSync(
+    mcpFiles.hookEventsPath,
+    JSON.stringify({
+      eventId: randomUUID(),
+      hookEventName: 'Stop',
+      conversationId: convA,
+      cwd: repoRoot,
+      explicitConnect: false,
+      updatedAt: new Date(baseMs + 5000).toISOString(),
+    }) + '\n',
+    'utf8',
+  );
+  await sendIpc(mcpFiles.ipcSockPath, {
+    eventId: randomUUID(),
+    hookEventName: 'SessionStart',
+    conversationId: convB,
+    cwd: repoRoot,
+    updatedAt: new Date(baseMs + 1000).toISOString(),
+  });
+  await sendIpc(mcpFiles.ipcSockPath, {
+    eventId: randomUUID(),
+    hookEventName: 'PreInvocation',
+    conversationId: convB,
+    cwd: repoRoot,
+    explicitConnect: true,
+    updatedAt: new Date(baseMs + 1005).toISOString(),
+  });
+
+  let statusB: any = null;
+  await waitFor(async () => {
+    statusB = await mcpObj.getStatus();
+    return statusB.conversationId === convB && statusB.bootstrapCommand !== null;
+  }, 4000, 'SessionStart(B) + PreInvocation(/comms-connect) applied past newer Stop(A)');
+  assert.ok(statusB.fencedConversations.includes(convA));
+
+  // Duplicate eventId across disk and IPC applies once only.
+  const dupStopId = randomUUID();
+  appendFileSync(
+    mcpFiles.hookEventsPath,
+    JSON.stringify({
+      eventId: dupStopId,
+      hookEventName: 'Stop',
+      conversationId: convB,
+      cwd: repoRoot,
+      updatedAt: new Date(baseMs + 9000).toISOString(),
+    }) + '\n',
+    'utf8',
+  );
+  assert.equal((await mcpObj.getStatus()).busy, false);
+
+  await sendIpc(mcpFiles.ipcSockPath, {
+    eventId: randomUUID(),
+    hookEventName: 'PreInvocation',
+    conversationId: convB,
+    cwd: repoRoot,
+    updatedAt: new Date(baseMs + 9010).toISOString(),
+  });
+  await waitFor(async () => (await mcpObj.getStatus()).busy === true, 3000, 'PreInvocation(B) sets busy');
+
+  // Re-sending dupStopId over IPC must be deduplicated and keep busy === true.
+  await sendIpc(mcpFiles.ipcSockPath, {
+    eventId: dupStopId,
+    hookEventName: 'Stop',
+    conversationId: convB,
+    cwd: repoRoot,
+    updatedAt: new Date(baseMs + 9020).toISOString(),
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal((await mcpObj.getStatus()).busy, true, 'duplicate eventId over IPC must be ignored');
+
+  // Dropped-IPC SessionStart(C) appended only on disk after Stop(B) with earlier wall-clock timestamp still applies.
+  appendFileSync(
+    mcpFiles.hookEventsPath,
+    JSON.stringify({
+      eventId: randomUUID(),
+      hookEventName: 'SessionStart',
+      conversationId: convC,
+      cwd: repoRoot,
+      explicitConnect: false,
+      updatedAt: new Date(baseMs + 6000).toISOString(),
+    }) + '\n',
+    'utf8',
+  );
+  const statusC = await mcpObj.getStatus();
+  assert.equal(statusC.conversationId, convC);
+  assert.ok(statusC.fencedConversations.includes(convB));
+  await mcpObj.close();
+
+  // 4. Consecutive hook-events.jsonl write failures (EISDIR) still allow PreInvocation -> Stop over IPC.
+  const failRunParent = join(shortRunRoot, 'aol-wf');
   mkdirSync(failRunParent, { recursive: true });
   const failEnv = {
     ...process.env,
     PI_COMMS_AGY_RUN_DIR: failRunParent,
-    PI_COMMS_BROKER_DIR: join(shortRunRoot, `r6-wb-${randomUUID()}`),
+    PI_COMMS_BROKER_DIR: join(shortRunRoot, `aol-wb-${randomUUID()}`),
   };
-  const mcpFail = spawn(process.execPath, [builtMcpPath], {
-    cwd: join(repoRoot, 'plugins/antigravity'),
-    env: failEnv,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  t.after(() => {
-    try {
-      mcpFail.kill('SIGKILL');
-    } catch {}
-  });
-  const failResps = new Map<number, any>();
-  let failBuf = '';
-  mcpFail.stdout.on('data', (chunk) => {
-    failBuf += chunk.toString('utf8');
-    let nl;
-    while ((nl = failBuf.indexOf('\n')) !== -1) {
-      const line = failBuf.slice(0, nl).trim();
-      failBuf = failBuf.slice(nl + 1);
-      if (!line) continue;
-      const msg = JSON.parse(line);
-      if (typeof msg.id === 'number') failResps.set(msg.id, msg);
-    }
-  });
-  mcpFail.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }) + '\n');
-  await waitFor(() => failResps.has(1), 4000, 'r6 wf init');
-  mcpFail.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
-
-  let failReqId = 2;
-  const getFailStatus = async () => {
-    const id = failReqId++;
-    mcpFail.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
-    await waitFor(() => failResps.has(id), 4000, `r6 wf status ${id}`);
-    return JSON.parse(failResps.get(id).result.content[0].text);
-  };
-
+  const mcpFail = await spawnMcpHelper(failEnv, 'aol-wf');
   const wfConv = randomUUID();
   const failFiles = getTempRunFiles(resolveTempRunDir(process.pid, failEnv));
   await runHook({ hookEventName: 'SessionStart', conversationId: wfConv, cwd: repoRoot }, failEnv);
-  assert.equal((await getFailStatus()).conversationId, wfConv);
+  assert.equal((await mcpFail.getStatus()).conversationId, wfConv);
 
-  // Replace hook-state.json with a directory so writeAtomicPrivateJson fails deterministically even as UID 0.
-  rmSync(failFiles.hookStatePath, { force: true });
-  mkdirSync(failFiles.hookStatePath);
+  rmSync(failFiles.hookEventsPath, { force: true });
+  mkdirSync(failFiles.hookEventsPath);
   t.after(() => {
     try {
-      rmSync(failFiles.hookStatePath, { recursive: true, force: true });
+      rmSync(failFiles.hookEventsPath, { recursive: true, force: true });
     } catch {}
   });
-
   await runHook({ hookEventName: 'PreInvocation', conversationId: wfConv, cwd: repoRoot }, failEnv);
-  await waitFor(async () => (await getFailStatus()).busy === true, 4000, 'PreInvocation busy despite write failure');
-
+  await waitFor(async () => (await mcpFail.getStatus()).busy === true, 4000, 'PreInvocation busy despite EISDIR');
   await runHook({ hookEventName: 'Stop', conversationId: wfConv, cwd: repoRoot }, failEnv);
-  await waitFor(async () => (await getFailStatus()).busy === false, 4000, 'Stop clears busy despite second consecutive write failure');
+  await waitFor(async () => (await mcpFail.getStatus()).busy === false, 4000, 'Stop clears busy despite second EISDIR');
+  await mcpFail.close();
 
-  mcpFail.stdin.end();
-  await new Promise((r) => mcpFail.on('exit', r));
+  // 5. Fresh mcp.js seeing [SessionStart(B), Stop(A)] without ever seeing SessionStart(A) stays bound to B.
+  const hijRunParent = join(shortRunRoot, 'aol-hij');
+  mkdirSync(hijRunParent, { recursive: true });
+  const hijEnv = {
+    ...process.env,
+    PI_COMMS_AGY_RUN_DIR: hijRunParent,
+    PI_COMMS_BROKER_DIR: join(shortRunRoot, `aol-hb-${randomUUID()}`),
+  };
+  const hijFiles = getTempRunFiles(resolveTempRunDir(process.pid, hijEnv));
+  ensurePrivateDir(hijFiles.runDir);
+  const onlyB = randomUUID();
+  const unseenA = randomUUID();
+  writeFileSync(
+    hijFiles.hookEventsPath,
+    [
+      JSON.stringify({ eventId: randomUUID(), hookEventName: 'SessionStart', conversationId: onlyB, cwd: repoRoot, updatedAt: new Date().toISOString() }),
+      JSON.stringify({ eventId: randomUUID(), hookEventName: 'Stop', conversationId: unseenA, cwd: repoRoot, updatedAt: new Date().toISOString() }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const mcpHij = await spawnMcpHelper(hijEnv, 'aol-hij');
+  const hijStatus = await mcpHij.getStatus();
+  assert.equal(hijStatus.conversationId, onlyB, 'Stop for unseen conversation A must never hijack bound conversation B');
+  await mcpHij.close();
 });
