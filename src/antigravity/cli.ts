@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
+  chmodSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -19,7 +21,19 @@ import { fileURLToPath } from 'node:url';
 import { INTERCOM_PACKAGE_VERSION } from '../transport/broker/runtime-claim.ts';
 import { cleanSubprocessEnv } from './ls.ts';
 import { assertSupportedPlatform, resolveAgyBin, resolveAgyStateDir } from './paths.ts';
-import { PeerRegistry, writeAtomicPrivateJson, type PeerRegistryRecord } from './store.ts';
+import { PeerRegistry, type PeerRegistryRecord } from './store.ts';
+
+function writeAtomicPrivateFile(filePath: string, value: unknown): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
+  try {
+    writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, filePath);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
 
 interface AgyConversationSummary {
   id: string;
@@ -316,13 +330,17 @@ function cmdInstall(args: string[]) {
   }
 
   if (opts.linkBin && binPlan) {
+    const hadManagedMarker =
+      binPlan === 'unchanged' && readManagedBinMarker(targets.binMetaFile, targets.binLink) !== null;
     const binState = applySymlink(targets.binLink, targets.cliSource, binPlan);
-    writeAtomicPrivateJson(targets.binMetaFile, {
-      managedBy: 'pi-comms-agy',
-      binLink: resolve(targets.binLink),
-      target: resolve(targets.cliSource),
-      installedAt: new Date().toISOString(),
-    } satisfies BinMarker);
+    if (binPlan === 'create' || binPlan === 'replace' || hadManagedMarker) {
+      writeAtomicPrivateFile(targets.binMetaFile, {
+        managedBy: 'pi-comms-agy',
+        binLink: resolve(targets.binLink),
+        target: resolve(targets.cliSource),
+        installedAt: new Date().toISOString(),
+      } satisfies BinMarker);
+    }
     console.log(`Shortcut binary (${binState}): ${targets.binLink} -> ${targets.cliSource}`);
     const binDir = dirname(targets.binLink);
     const pathDirs = (process.env.PATH || '').split(':').map((p) => resolve(p || '.'));
@@ -605,7 +623,9 @@ function parseLaunchArgs(argv: string[]) {
     }
     if (arg === '-i' || arg === '--initial-prompt') {
       const next = argv[i + 1];
-      if (next === undefined) throw new Error(`${arg} requires a prompt string`);
+      if (next === undefined || next.startsWith('-')) {
+        throw new Error(`${arg} requires a prompt string (use ${arg}=... if it starts with '-')`);
+      }
       initialPrompt = next;
       i++;
       continue;

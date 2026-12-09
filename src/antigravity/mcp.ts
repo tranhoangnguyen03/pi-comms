@@ -20,6 +20,7 @@ import {
   PRIVATE_FILE_MODE,
   assertSupportedPlatform,
   ensurePrivateDir,
+  formatBootstrapCommand,
   getTempRunFiles,
   resolveNodeBin,
   resolveSystemBin,
@@ -45,11 +46,66 @@ const nodeBin = resolveNodeBin();
 writeFileSync(files.bootstrapPath, BOOTSTRAP_SCRIPT_SOURCE, { mode: PRIVATE_FILE_MODE });
 chmodSync(files.bootstrapPath, PRIVATE_FILE_MODE);
 
-const bootstrapCommand = `${JSON.stringify(nodeBin)} ${JSON.stringify(files.bootstrapPath)} ${JSON.stringify(files.fifoPath)}`;
+const bootstrapCommand = formatBootstrapCommand(nodeBin, files.bootstrapPath, files.fifoPath);
 
 let credHoldFd: number | null = null;
 let credCatProc: ChildProcess | null = null;
 let ipcServer: net.Server | null = null;
+let startupReady = false;
+const queuedIpcEvents: Array<HookNotification & { updatedAt?: string }> = [];
+let lastAppliedHookStateRaw: string | null = null;
+let lastAppliedUpdatedAt = '';
+let hookQueue: Promise<void> = Promise.resolve();
+
+function enqueueHookTask(fn: () => Promise<void>): Promise<void> {
+  const next = hookQueue.then(fn, fn);
+  hookQueue = next.catch((err) => {
+    process.stderr.write(`pi-comms hookQueue error: ${err instanceof Error ? err.message : String(err)}\n`);
+  });
+  return next;
+}
+
+async function reconcileHookStateFromDisk(): Promise<void> {
+  if (!existsSync(files.hookStatePath)) return;
+  let raw: string;
+  try {
+    raw = readFileSync(files.hookStatePath, 'utf8');
+  } catch {
+    return;
+  }
+  if (raw === lastAppliedHookStateRaw) return;
+  let parsed: HookNotification & { updatedAt?: string };
+  try {
+    parsed = JSON.parse(raw) as HookNotification & { updatedAt?: string };
+  } catch {
+    return;
+  }
+  const updatedAt = typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '';
+  if (updatedAt && lastAppliedUpdatedAt && updatedAt < lastAppliedUpdatedAt) {
+    return;
+  }
+  lastAppliedHookStateRaw = raw;
+  if (updatedAt && updatedAt > lastAppliedUpdatedAt) {
+    lastAppliedUpdatedAt = updatedAt;
+  }
+  await adapter.handleHookEvent({ ...parsed, fromHostSnapshot: true });
+}
+
+async function processIpcEvent(ev: HookNotification & { updatedAt?: string }): Promise<void> {
+  await reconcileHookStateFromDisk();
+  const updatedAt = typeof ev.updatedAt === 'string' ? ev.updatedAt : '';
+  if (updatedAt && lastAppliedUpdatedAt && updatedAt < lastAppliedUpdatedAt) {
+    return;
+  }
+  if (updatedAt && updatedAt === lastAppliedUpdatedAt && lastAppliedHookStateRaw !== null) {
+    // Disk snapshot from the same hook invocation already applied above.
+    return;
+  }
+  if (updatedAt && updatedAt > lastAppliedUpdatedAt) {
+    lastAppliedUpdatedAt = updatedAt;
+  }
+  await adapter.handleHookEvent(ev);
+}
 
 function writeMcpState(state: unknown) {
   try {
@@ -92,13 +148,15 @@ function setupCredFifo() {
       try {
         const msg = JSON.parse(line) as Partial<LiveCreds> & { type?: string };
         if (msg.type === 'credentials' && msg.conversationId && msg.lsAddress && msg.csrfToken) {
-          void adapter
-            .receiveLiveCredentials({
-              conversationId: msg.conversationId,
-              lsAddress: msg.lsAddress,
-              csrfToken: msg.csrfToken,
-              ...(msg.agentapiExe ? { agentapiExe: msg.agentapiExe } : {}),
-            })
+          void enqueueHookTask(() => reconcileHookStateFromDisk())
+            .then(() =>
+              adapter.receiveLiveCredentials({
+                conversationId: msg.conversationId!,
+                lsAddress: msg.lsAddress!,
+                csrfToken: msg.csrfToken!,
+                ...(msg.agentapiExe ? { agentapiExe: msg.agentapiExe } : {}),
+              }),
+            )
             .catch((err) => {
               process.stderr.write(
                 `pi-comms receiveLiveCredentials error: ${err instanceof Error ? err.message : String(err)}\n`,
@@ -110,7 +168,7 @@ function setupCredFifo() {
   });
 }
 
-function setupIpcSocket() {
+function setupIpcSocket(): Promise<void> {
   try {
     unlinkSync(files.ipcSockPath);
   } catch {}
@@ -125,37 +183,52 @@ function setupIpcSocket() {
         buf = buf.slice(nl + 1);
         if (!line) continue;
         try {
-          const ev = JSON.parse(line) as HookNotification;
-          void adapter.handleHookEvent(ev).catch((err) => {
-            process.stderr.write(
-              `pi-comms handleHookEvent error: ${err instanceof Error ? err.message : String(err)}\n`,
-            );
-          });
+          const ev = JSON.parse(line) as HookNotification & { updatedAt?: string };
+          if (!startupReady) {
+            queuedIpcEvents.push(ev);
+          } else {
+            void enqueueHookTask(() => processIpcEvent(ev)).catch((err) => {
+              process.stderr.write(
+                `pi-comms handleHookEvent error: ${err instanceof Error ? err.message : String(err)}\n`,
+              );
+            });
+          }
         } catch {}
       }
     });
   });
-  ipcServer.on('error', (err) => {
-    process.stderr.write(`pi-comms ipcServer error: ${err instanceof Error ? err.message : String(err)}\n`);
-  });
-  ipcServer.listen(files.ipcSockPath, () => {
-    try {
-      chmodSync(files.ipcSockPath, PRIVATE_FILE_MODE);
-    } catch {}
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    ipcServer!.on('error', (err) => {
+      process.stderr.write(`pi-comms ipcServer error: ${err instanceof Error ? err.message : String(err)}\n`);
+      if (!settled) {
+        settled = true;
+        resolvePromise();
+      }
+    });
+    ipcServer!.listen(files.ipcSockPath, () => {
+      try {
+        chmodSync(files.ipcSockPath, PRIVATE_FILE_MODE);
+      } catch {}
+      if (!settled) {
+        settled = true;
+        resolvePromise();
+      }
+    });
   });
 }
 
-if (existsSync(files.hookStatePath)) {
-  try {
-    const initial = JSON.parse(readFileSync(files.hookStatePath, 'utf8')) as HookNotification;
-    await adapter.handleHookEvent(initial);
-  } catch (err) {
-    process.stderr.write(
-      `pi-comms initial handleHookEvent error: ${err instanceof Error ? err.message : String(err)}\n`,
-    );
-  }
+await setupIpcSocket();
+await enqueueHookTask(() => reconcileHookStateFromDisk()).catch((err) => {
+  process.stderr.write(
+    `pi-comms initial handleHookEvent error: ${err instanceof Error ? err.message : String(err)}\n`,
+  );
+});
+startupReady = true;
+while (queuedIpcEvents.length > 0) {
+  const ev = queuedIpcEvents.shift()!;
+  await enqueueHookTask(() => processIpcEvent(ev)).catch(() => undefined);
 }
-setupIpcSocket();
 setupCredFifo();
 writeMcpState(adapter.getStatus());
 
@@ -236,6 +309,7 @@ async function handleRpc(msg: {
   }
 
   if (method === 'tools/call') {
+    await enqueueHookTask(() => reconcileHookStateFromDisk()).catch(() => undefined);
     const rawName = String(params?.name ?? '');
     const toolName = rawName.includes('/') ? rawName.split('/').pop()! : rawName.includes(':') ? rawName.split(':').pop()! : rawName;
     const args = (params?.arguments ?? {}) as Record<string, unknown>;

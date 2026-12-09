@@ -5,6 +5,7 @@ import {
   BOOTSTRAP_SCRIPT_SOURCE,
   PRIVATE_FILE_MODE,
   ensurePrivateDir,
+  formatBootstrapCommand,
   getTempRunFiles,
   resolveAgyStateDir,
   resolveNodeBin,
@@ -188,7 +189,7 @@ async function main() {
 
   ensureBootstrapScript(files.bootstrapPath);
   const nodeBin = resolveNodeBin();
-  const bootstrapCmd = `${JSON.stringify(nodeBin)} ${JSON.stringify(files.bootstrapPath)} ${JSON.stringify(files.fifoPath)}`;
+  const bootstrapCmd = formatBootstrapCommand(nodeBin, files.bootstrapPath, files.fifoPath);
 
   const systemMessage = explicitConnect
     ? `[pi-comms] To connect this Antigravity conversation to pi-comms, FIRST execute this exact command with run_command (writes live credentials into the private FIFO; ok: true means the credentials were sent to the FIFO, not yet broker confirmation): ${bootstrapCmd} — then call comms_status and comms_peers (via call_mcp_tool or direct pi-comms_pi-comms/* tools) when declared in this turn's toolset and only report connected: true once confirmed by comms_status.`

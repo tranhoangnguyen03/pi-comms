@@ -24,17 +24,20 @@ import type { Message as WireMessage, PairStatus, SessionInfo } from '../src/tra
 const execFileAsync = promisify(execFile);
 
 const root = mkdtempSync(join(tmpdir(), 'pc-agy-t-'));
-const brokerDir = join(root, 'comms');
+const shortRunRoot = mkdtempSync('/tmp/pc-agy-');
+const brokerDir = join(shortRunRoot, 'comms');
 mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
 const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 const prevBrokerDir = process.env.PI_COMMS_BROKER_DIR;
+const prevAgyName = process.env.PI_COMMS_AGY_NAME;
 process.env.PI_CODING_AGENT_DIR = root;
 process.env.PI_COMMS_BROKER_DIR = brokerDir;
+delete process.env.PI_COMMS_AGY_NAME;
 
 const [
   { AgyCommsAdapter },
   { getConversationMetadata, waitUntilConversationIdle },
-  { ensurePrivateDir, getTempRunFiles, resolveTempRunDir },
+  { ensurePrivateDir, formatBootstrapCommand, getTempRunFiles, resolveSystemBin, resolveTempRunDir },
   { AgySessionStore, PeerRegistry, writeAtomicPrivateJson },
   { Runtime },
   { sendExactSession },
@@ -67,7 +70,10 @@ after(async () => {
   else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
   if (prevBrokerDir === undefined) delete process.env.PI_COMMS_BROKER_DIR;
   else process.env.PI_COMMS_BROKER_DIR = prevBrokerDir;
+  if (prevAgyName === undefined) delete process.env.PI_COMMS_AGY_NAME;
+  else process.env.PI_COMMS_AGY_NAME = prevAgyName;
   rmSync(root, { recursive: true, force: true });
+  rmSync(shortRunRoot, { recursive: true, force: true });
 });
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 6000, label = 'condition') {
@@ -158,9 +164,9 @@ test('opt-in gating: unregistered sessions stay offline even on toolPeers and ho
   });
 
   const stateDir = join(root, `state-${randomUUID()}`);
-  const runParent = join(root, `r1-${process.pid}`);
+  const runParent = join(shortRunRoot, `r1-${process.pid}`);
   ensurePrivateDir(runParent);
-  const hookBrokerDir = join(root, `hb-${randomUUID()}`);
+  const hookBrokerDir = join(shortRunRoot, `hb-${randomUUID()}`);
   const hookEnv = { PI_COMMS_AGY_RUN_DIR: runParent, PI_COMMS_BROKER_DIR: hookBrokerDir };
   const files = getTempRunFiles(resolveTempRunDir(process.pid, hookEnv));
 
@@ -785,7 +791,7 @@ test('getConversationMetadata and waitUntilConversationIdle fall back to GetAllC
 
 test('mcp.js leaves caller PI_COMMS_AGY_RUN_DIR files untouched and responds over stdio', async (t) => {
   const { spawn } = await import('node:child_process');
-  const callerRunDir = join(root, 'r7');
+  const callerRunDir = join(shortRunRoot, 'r7');
   mkdirSync(callerRunDir, { recursive: true });
   const sentinelPath = join(callerRunDir, 'sentinel.txt');
   writeFileSync(sentinelPath, 'must-stay', 'utf8');
@@ -795,7 +801,7 @@ test('mcp.js leaves caller PI_COMMS_AGY_RUN_DIR files untouched and responds ove
     env: {
       ...process.env,
       PI_COMMS_AGY_RUN_DIR: callerRunDir,
-      PI_COMMS_BROKER_DIR: join(root, `mcp-b-${randomUUID()}`),
+      PI_COMMS_BROKER_DIR: join(shortRunRoot, `mcp-b-${randomUUID()}`),
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -946,12 +952,28 @@ test('runtime robustness: invalid payload does not brick session, oversized batc
 
 test('paths, store, and CLI installer security boundaries', async (t) => {
   // resolveTempRunDir namespaces by pid and rejects >99-byte override socket paths.
-  const validOverride = join(root, 'r9');
+  const validOverride = '/tmp/pc-r9';
   assert.equal(resolveTempRunDir(4242, { PI_COMMS_AGY_RUN_DIR: validOverride }), join(validOverride, 'pc-agy-4242'));
   assert.throws(
     () => resolveTempRunDir(4242, { PI_COMMS_AGY_RUN_DIR: join(root, 'x'.repeat(90)) }),
     /RUN_DIR_PATH_TOO_LONG/,
   );
+
+  // formatBootstrapCommand preserves literal $VAR and spaces via shell single-quoting.
+  const quotedCmd = formatBootstrapCommand('/opt/$HOME/bin/node', '/tmp/a b/bootstrap.mjs', '/tmp/c\'d/cred.fifo');
+  assert.equal(quotedCmd, `'/opt/$HOME/bin/node' '/tmp/a b/bootstrap.mjs' '/tmp/c'\\''d/cred.fifo'`);
+
+  // resolveSystemBin skips directory entries with X bit on PATH.
+  const fakePathDir = join(root, 'bin-shadow');
+  mkdirSync(join(fakePathDir, 'mkfifo'), { recursive: true, mode: 0o755 });
+  const prevPath = process.env.PATH;
+  process.env.PATH = fakePathDir;
+  try {
+    const resolvedMkfifo = resolveSystemBin('mkfifo', ['/usr/bin/mkfifo', '/bin/mkfifo']);
+    assert.notEqual(resolvedMkfifo, join(fakePathDir, 'mkfifo'));
+  } finally {
+    process.env.PATH = prevPath;
+  }
 
   // ensurePrivateDir rejects dangling symlinks cleanly as UNSAFE_RUN_DIR.
   const danglingLink = join(root, 'dangling-run-dir');
@@ -1009,6 +1031,29 @@ test('paths, store, and CLI installer security boundaries', async (t) => {
   // parseLaunchArgs guards & -- end-of-options forwarding.
   await assert.rejects(() => execFileAsync(process.execPath, [builtCliPath, '--name', '--model', 'x'], { env: secEnv }));
   await assert.rejects(() => execFileAsync(process.execPath, [builtCliPath, '--name='], { env: secEnv }));
+  await assert.rejects(() => execFileAsync(process.execPath, [builtCliPath, '-i', '--model', 'x'], { env: secEnv }));
+
+  // install --link-bin over an existing matching symlink (no marker) must NOT claim ownership;
+  // install --link-bin with symlinked ~/.gemini/config must preserve permissions and succeed.
+  const symHome = join(root, `sym-home-${randomUUID()}`);
+  const symConfigReal = join(root, `real-gemini-cfg-${randomUUID()}`);
+  mkdirSync(join(symHome, '.gemini'), { recursive: true });
+  mkdirSync(join(symHome, '.local/bin'), { recursive: true });
+  mkdirSync(symConfigReal, { recursive: true, mode: 0o755 });
+  chmodSync(symConfigReal, 0o755);
+  symlinkSync(symConfigReal, join(symHome, '.gemini/config'));
+  const preExistingBin = join(symHome, '.local/bin/pi-comms-agy');
+  symlinkSync(builtCliPath, preExistingBin);
+  const symEnv = {
+    ...secEnv,
+    HOME: symHome,
+  };
+  await execFileAsync(process.execPath, [builtCliPath, 'install', '--link-bin'], { env: symEnv });
+  assert.equal(existsSync(join(symHome, '.gemini/config/.pi-comms-bin.json')), false, 'must not claim unmanaged matching symlink');
+  assert.equal(lstatSync(symConfigReal).mode & 0o777, 0o755, 'must not chmod shared config directory');
+  await execFileAsync(process.execPath, [builtCliPath, 'uninstall'], { env: symEnv });
+  assert.equal(existsSync(join(symHome, '.gemini/config/plugins/pi-comms')), false);
+  assert.ok(lstatSync(preExistingBin).isSymbolicLink(), 'uninstall must preserve pre-existing unmanaged matching symlink');
 
   const argRecorder = join(root, 'echo-agy.mjs');
   writeFileSync(
@@ -1023,4 +1068,225 @@ test('paths, store, and CLI installer security boundaries', async (t) => {
   });
   const captured = JSON.parse(readFileSync(outArgsPath, 'utf8')) as string[];
   assert.deepEqual(captured, ['-i', '/comms-connect', '--name', 'literal-after-dashdash']);
+});
+
+test('Round 2 fixes: claim reload prevents duplicate resume, non-UUID pair_update ignored, outbound hold quarantines, structured/NUL bounded, backoff preserved, and lost /clear IPC reconciled', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const main = await connectPiPeer('main-r2');
+  t.after(async () => {
+    await main.client.disconnect().catch(() => undefined);
+  });
+
+  // 1. Oversized structured + subject (>128 KiB) + NUL byte stays <= 96 KiB & NUL-free; backoff delay preserved.
+  const stateDir1 = join(root, `r2-s1-${randomUUID()}`);
+  const convId1 = randomUUID();
+  const idleCallTimes: number[] = [];
+  let idleAttempt = 0;
+  const injectedArgs: string[] = [];
+  const a1 = new AgyCommsAdapter({
+    stateDir: stateDir1,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'r2-peer-1', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => {
+      idleAttempt += 1;
+      idleCallTimes.push(Date.now());
+      return idleAttempt >= 2;
+    },
+    injectMessage: async (_creds, _title, content) => {
+      injectedArgs.push(content);
+      return {};
+    },
+  });
+  t.after(async () => {
+    await a1.stop();
+  });
+
+  await a1.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: convId1, cwd: repoRoot, explicitConnect: true });
+  await a1.receiveLiveCredentials({ conversationId: convId1, lsAddress: '127.0.0.1:1', csrfToken: 'tok-r2-1' });
+  const p1 = await main.client.decidePair(convId1, 'remembered', 'r2 test');
+  main.runtime.syncPairStatus(p1, 'r2-peer-1');
+  await waitFor(() => a1.getStatus().approvedPeers.includes(main.id), 4000, 'r2 pair');
+  await a1.handleHookEvent({ hookEventName: 'Stop', conversationId: convId1, cwd: repoRoot });
+
+  // Non-UUID rogue peer pair_update must be ignored without latching RECOVERY_BLOCKED.
+  const rogue = new IntercomClient();
+  t.after(async () => {
+    await rogue.disconnect().catch(() => undefined);
+  });
+  await connect(
+    'rogue-non-uuid-peer',
+    {
+      name: 'rogue',
+      cwd: repoRoot,
+      model: 'pi-test',
+      pid: process.pid,
+      startedAt: Date.now(),
+      lastActivity: Date.now(),
+      runtimeId: randomUUID(),
+      pairConsentV1: true,
+      durableMailboxV1: true,
+      acknowledgesReceipts: true,
+    },
+    rogue,
+    builtBrokerUrl,
+  );
+  await rogue.decidePair(convId1, 'none', '');
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(a1.getStatus().holdReason, null, 'non-UUID pair_update must not quarantine');
+  assert.equal(a1.getStatus().connected, true);
+
+  // Send 140 KiB subject + 140 KiB structured + NUL in text; Stop triggers waitUntilIdle false once -> 600ms backoff.
+  await a1.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: convId1, cwd: repoRoot });
+  const bigStructSent = await main.runtime.send({
+    to: convId1,
+    subject: `S-${'B'.repeat(130 * 1024)}`,
+    text: 'hello\0world',
+    structured: { big: 'Z'.repeat(140 * 1024) },
+  });
+  assert.equal(bigStructSent.state, 'accepted');
+  await waitFor(() => a1.getStatus().pendingWaiting >= 1, 2000, 'big struct waiting');
+  await a1.handleHookEvent({ hookEventName: 'Stop', conversationId: convId1, cwd: repoRoot });
+  await waitFor(() => injectedArgs.length === 1, 5000, 'bounded structured injection');
+  assert.ok(idleCallTimes.length >= 2);
+  assert.ok(idleCallTimes[1] - idleCallTimes[0] >= 500, `expected >=500ms backoff, got ${idleCallTimes[1] - idleCallTimes[0]}ms`);
+  assert.ok(Buffer.byteLength(injectedArgs[0], 'utf8') <= 96 * 1024);
+  assert.equal(injectedArgs[0].includes('\0'), false, 'injected arg must strip NUL bytes');
+  assert.match(injectedArgs[0], /Payload too large for host CLI argument/);
+  assert.equal(a1.getStatus().pendingUncertain, 0);
+
+  // 2. Duplicate resume (E_SESSION_HELD -> owner hands off waiting message & stops -> second wins claim, reloads journal, zero double delivery).
+  const dupStateDir = join(root, `r2-dup-${randomUUID()}`);
+  const dupId = randomUUID();
+  const injOwner: string[] = [];
+  const injSecond: string[] = [];
+  const ownerAdapter = new AgyCommsAdapter({
+    stateDir: dupStateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'dup-peer', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => true,
+    injectMessage: async (_c, _t, body) => {
+      injOwner.push(body);
+      return {};
+    },
+  });
+  await ownerAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: dupId, cwd: repoRoot, explicitConnect: true });
+  await ownerAdapter.receiveLiveCredentials({ conversationId: dupId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-dup-1' });
+  const pDup = await main.client.decidePair(dupId, 'remembered', 'dup resume');
+  main.runtime.syncPairStatus(pDup, 'dup-peer');
+  await waitFor(() => ownerAdapter.getStatus().approvedPeers.includes(main.id), 4000, 'dup pair');
+
+  await ownerAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: dupId, cwd: repoRoot });
+  const msgDup = await main.runtime.send({ to: dupId, subject: 'Single delivery', text: 'DELIVER_EXACTLY_ONCE' });
+  assert.equal(msgDup.state, 'accepted');
+  await waitFor(() => ownerAdapter.getStatus().pendingWaiting === 1, 2000, 'owner has waiting msg');
+
+  // Second process tries to connect while owner still holds UUID -> hits E_SESSION_HELD, holds stale waiting in memory initially.
+  const secondAdapter = new AgyCommsAdapter({
+    stateDir: dupStateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'dup-peer', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => true,
+    injectMessage: async (_c, _t, body) => {
+      injSecond.push(body);
+      return {};
+    },
+  });
+  t.after(async () => {
+    await ownerAdapter.stop().catch(() => undefined);
+    await secondAdapter.stop().catch(() => undefined);
+  });
+  await secondAdapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: dupId, cwd: repoRoot });
+  await assert.rejects(
+    () => secondAdapter.receiveLiveCredentials({ conversationId: dupId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-dup-2' }),
+    (err: { code?: string }) => err.code === 'E_SESSION_HELD',
+  );
+
+  // First owner finishes Turn and delivers + exits.
+  await ownerAdapter.handleHookEvent({ hookEventName: 'Stop', conversationId: dupId, cwd: repoRoot });
+  await waitFor(() => injOwner.length === 1, 4000, 'owner delivers once');
+  await ownerAdapter.stop();
+
+  // Second wins broker claim now -> must reload journal on claim and NOT deliver again.
+  await secondAdapter.receiveLiveCredentials({ conversationId: dupId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-dup-2b' });
+  await secondAdapter.handleHookEvent({ hookEventName: 'Stop', conversationId: dupId, cwd: repoRoot });
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(injSecond.length, 0, 'second resume must reload journal on winning claim and avoid duplicate injection');
+
+  // 3. Outbound journal failure in toolMessage immediately quarantines connection.
+  const errLogPath = join(stateDir1, 'conversations', `${convId1}.jsonl`);
+  chmodSync(errLogPath, 0o444);
+  t.after(() => {
+    try {
+      chmodSync(errLogPath, 0o600);
+    } catch {}
+  });
+  const writeFailRes = await a1.toolMessage({ to: main.id, subject: 'Fail disk', text: 'should quarantine' });
+  assert.equal(writeFailRes.ok, false);
+  assert.ok(a1.getStatus().holdReason, 'failed append must latch holdReason');
+  assert.equal(a1.getStatus().connected, false, 'failed outbound journal write must quarantine connection immediately');
+
+  // 4. Dropped /clear SessionStart IPC is recovered via hook-state.json reconciliation in mcp.js.
+  const recRunParent = join(shortRunRoot, 'rec-r');
+  mkdirSync(recRunParent, { recursive: true });
+  const recEnv = {
+    ...process.env,
+    PI_COMMS_AGY_RUN_DIR: recRunParent,
+    PI_COMMS_BROKER_DIR: join(shortRunRoot, `rec-b-${randomUUID()}`),
+  };
+  const mcpRec = spawn(process.execPath, [builtMcpPath], {
+    cwd: join(repoRoot, 'plugins/antigravity'),
+    env: recEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  t.after(() => {
+    try {
+      mcpRec.kill('SIGKILL');
+    } catch {}
+  });
+
+  const recResponses = new Map<number, any>();
+  let recBuf = '';
+  mcpRec.stdout.on('data', (chunk) => {
+    recBuf += chunk.toString('utf8');
+    let nl;
+    while ((nl = recBuf.indexOf('\n')) !== -1) {
+      const line = recBuf.slice(0, nl).trim();
+      recBuf = recBuf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (typeof msg.id === 'number') recResponses.set(msg.id, msg);
+    }
+  });
+  mcpRec.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }) + '\n');
+  await waitFor(() => recResponses.has(1), 4000, 'rec init');
+  mcpRec.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+
+  const firstConv = randomUUID();
+  const secondConv = randomUUID();
+  await runHook({ hookEventName: 'SessionStart', conversationId: firstConv, cwd: repoRoot }, recEnv);
+  mcpRec.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+  await waitFor(() => recResponses.has(2), 4000, 'rec status 1');
+  assert.equal(JSON.parse(recResponses.get(2).result.content[0].text).conversationId, firstConv);
+
+  // Simulate dropped SessionStart IPC for /clear: write hook-state.json with secondConv ONLY on disk.
+  const recFiles = getTempRunFiles(resolveTempRunDir(process.pid, recEnv));
+  writeAtomicPrivateJson(recFiles.hookStatePath, {
+    hookEventName: 'SessionStart',
+    conversationId: secondConv,
+    cwd: repoRoot,
+    explicitConnect: false,
+    optInAuthorizedConvId: null,
+    updatedAt: new Date(Date.now() + 1000).toISOString(),
+  });
+  mcpRec.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+  await waitFor(() => recResponses.has(3), 4000, 'rec status 2');
+  const stAfterCleared = JSON.parse(recResponses.get(3).result.content[0].text);
+  assert.equal(stAfterCleared.conversationId, secondConv, 'lost /clear SessionStart IPC must reconcile from hook-state.json');
+  assert.equal(stAfterCleared.bootstrapCommand, null);
+
+  mcpRec.stdin.end();
+  await new Promise((resolveExit) => mcpRec.on('exit', resolveExit));
 });

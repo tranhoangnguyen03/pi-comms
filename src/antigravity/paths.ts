@@ -110,6 +110,14 @@ export function resolveBrokerEntryUrl(moduleUrl: string = import.meta.url): URL 
   return new URL('../transport/broker/broker.js', moduleUrl);
 }
 
+export function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export function formatBootstrapCommand(nodeBin: string, bootstrapPath: string, fifoPath: string): string {
+  return `${shellSingleQuote(nodeBin)} ${shellSingleQuote(bootstrapPath)} ${shellSingleQuote(fifoPath)}`;
+}
+
 export function resolveNodeBin(): string {
   const base = basename(process.execPath).toLowerCase();
   return base === 'node' || base === 'node.exe' ? process.execPath : 'node';

@@ -45,10 +45,25 @@ export type HookNotification = {
   terminationReason?: string | null;
   explicitConnect?: boolean;
   optInAuthorizedConvId?: string | null;
+  fromHostSnapshot?: boolean;
 };
 
 const MAX_HOST_ARG_BYTES = 96 * 1024;
+const MAX_HOST_TITLE_BYTES = 256;
 const MAX_IDLE_POLL_RETRIES = 8;
+
+function sanitizeArgText(value: string): string {
+  return value.replace(/\0/g, '\uFFFD');
+}
+
+function isValidUuid(value: string): boolean {
+  try {
+    validate(Id, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function truncateUtf8(value: string, maxBytes: number): string {
   if (maxBytes <= 0 || !value) return '';
@@ -139,8 +154,10 @@ export class AgyCommsAdapter {
   private readonly onStateChange?: (status: AdapterStatus) => void;
 
   private boundConvId: string | null = null;
+  private generation = 0;
   private fencedConvIds = new Set<string>();
   private authorizedConvIds = new Set<string>();
+  private claimedConvIds = new Set<string>();
   private fencedHandles = new Map<string, string>();
   private liveCreds: LiveCreds | null = null;
   private currentName: string | null = null;
@@ -158,7 +175,7 @@ export class AgyCommsAdapter {
   private flushTimer: NodeJS.Timeout | null = null;
   private titleTimer: NodeJS.Timeout | null = null;
   private flushing = false;
-  private flushRescheduleRequested = false;
+  private pendingFlushDelayMs: number | null = null;
   private idleRetryCount = 0;
   private reconnectDelayMs = 1000;
   private lastPresenceAt = 0;
@@ -238,13 +255,14 @@ export class AgyCommsAdapter {
         return;
       }
       if (convId !== this.boundConvId) {
-        if (name === 'SessionStart') {
+        if (name === 'SessionStart' || ev.fromHostSnapshot) {
           if (ev.cwd?.trim()) {
             this.defaultCwd = ev.cwd.trim();
           }
           await this.fenceAndSwitch(this.boundConvId, convId);
+        } else {
+          return;
         }
-        return;
       }
     }
 
@@ -342,14 +360,14 @@ export class AgyCommsAdapter {
     return { ok: true, conversationId: convId };
   }
 
-  private loadLocalConversation(convId: string) {
-    if (this.store?.conversationId === convId && this.runtime && this.asks) return;
+  private loadLocalConversation(convId: string, forceReload = false) {
+    if (!forceReload && this.store?.conversationId === convId && this.runtime && this.asks) return;
     const store = new AgySessionStore(this.stateDir, convId);
     const restored = store.load();
     const runtime = new Runtime(
       convId,
       async (id, envelope, policy = 'async') => {
-        if (this.stopped || this.boundConvId !== convId) {
+        if (this.stopped || this.boundConvId !== convId || this.runtime !== runtime) {
           return { outcome: 'rejected', code: 'CONTEXT_LOST' };
         }
         try {
@@ -357,7 +375,7 @@ export class AgyCommsAdapter {
         } catch (error) {
           return { outcome: 'rejected', code: errorCode(error) };
         }
-        if (this.stopped || this.boundConvId !== convId || !this.client) {
+        if (this.stopped || this.boundConvId !== convId || this.runtime !== runtime || !this.client) {
           return { outcome: 'rejected', code: 'CONTEXT_LOST' };
         }
         return sendExactSession(this.client, runtime.isApproved, id, envelope, policy);
@@ -384,7 +402,9 @@ export class AgyCommsAdapter {
 
   async fenceAndSwitch(oldConvId: string, newConvId: string): Promise<void> {
     if (this.boundConvId === newConvId) return;
+    this.generation += 1;
     this.fencedConvIds.add(oldConvId);
+    this.claimedConvIds.delete(oldConvId);
     const records = (this.runtime as unknown as { records?: Map<string, Entry> }).records;
     if (records) {
       for (const entry of records.values()) {
@@ -404,7 +424,7 @@ export class AgyCommsAdapter {
     this.asks?.end('context-lost');
     this.busy = false;
     this.pairSnapshotReady = false;
-    this.flushRescheduleRequested = false;
+    this.pendingFlushDelayMs = null;
     this.idleRetryCount = 0;
     this.liveCreds = null;
     this.currentName = null;
@@ -429,36 +449,41 @@ export class AgyCommsAdapter {
   }
 
   private quarantineHeldConnection(owner: Runtime, candidate = this.client): void {
-    if (this.stopped || this.runtime !== owner || !owner.holdReason() || !candidate) return;
+    if (this.stopped || this.runtime !== owner || !owner.holdReason()) return;
+    this.asks?.end('interrupted');
+    if (!candidate) return;
     if (this.client === candidate) {
       this.client = null;
       this.pairSnapshotReady = false;
     }
-    this.asks?.end('interrupted');
     candidate.suspendForRecoveryHold();
   }
 
   async ensureConnection(): Promise<void> {
     const convId = this.boundConvId;
-    if (!convId || this.stopped || this.fencedConvIds.has(convId)) {
-      throw new Error('TARGET_UNAVAILABLE');
+    if (!convId || this.stopped) {
+      throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+    }
+    if (this.fencedConvIds.has(convId)) {
+      throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
     }
     if (!this.registry.isEnabled(convId)) {
-      throw new Error('TARGET_UNAVAILABLE: run /comms-connect first to opt this conversation into pi-comms');
+      throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
     }
     this.loadLocalConversation(convId);
-    const currentRuntime = this.runtime!;
-    currentRuntime.assertOperational();
-    if (this.client?.isConnected() && this.client.sessionId === convId) return;
+    this.runtime!.assertOperational();
+    if (this.client?.isConnected() && this.client.sessionId === convId && this.claimedConvIds.has(convId)) return;
     if (this.connecting) return this.connecting;
 
+    const startGen = this.generation;
     const attempt = (async () => {
       const candidate = new IntercomClient();
+      let currentRuntime: Runtime | null = null;
       let snapshotApplied = false;
       const bufferedMessages: Array<{ from: SessionInfo; wire: WireMessage }> = [];
 
       const handleIncoming = (from: SessionInfo, wire: WireMessage) => {
-        if (this.stopped || this.runtime !== currentRuntime || this.boundConvId !== convId) return;
+        if (!currentRuntime || this.stopped || this.runtime !== currentRuntime || this.boundConvId !== convId) return;
         try {
           const envelope = JSON.parse(wire.content.text ?? '') as unknown;
           validate(EnvelopeSchema, envelope);
@@ -493,6 +518,7 @@ export class AgyCommsAdapter {
 
       candidate.on('error', () => undefined);
       candidate.on('disconnected', () => {
+        this.claimedConvIds.delete(convId);
         if (this.client === candidate) {
           this.client = null;
           this.pairSnapshotReady = false;
@@ -502,31 +528,50 @@ export class AgyCommsAdapter {
         }
       });
       candidate.on('presence_update', (peer: SessionInfo) => {
-        if (this.runtime === currentRuntime && !this.stopped) {
+        if (currentRuntime && this.runtime === currentRuntime && !this.stopped) {
           this.peerNames.set(peer.id, peer.name ?? peer.id);
         }
       });
       candidate.on('pair_snapshot', (items: PairStatus[]) => {
-        if (this.runtime !== currentRuntime || this.stopped) return;
+        if (!currentRuntime || this.runtime !== currentRuntime || this.stopped) return;
+        const validItems = items.filter((item) => {
+          const ok = isValidUuid(item.peer);
+          if (!ok) {
+            process.stderr.write(`pi-comms ignored non-UUID peer in pair_snapshot: ${item.peer}\n`);
+          }
+          return ok;
+        });
         try {
-          currentRuntime.replacePairs(items, (id) => this.displayName(id));
+          currentRuntime.replacePairs(validItems, (id) => this.displayName(id));
           snapshotApplied = true;
           if (this.client === candidate) {
             this.pairSnapshotReady = true;
           }
+          const pending = bufferedMessages.splice(0);
+          for (const item of pending) {
+            handleIncoming(item.from, item.wire);
+          }
         } catch (error) {
-          currentRuntime.holdRecovery(error instanceof Error ? error.message : String(error));
+          process.stderr.write(
+            `pi-comms pair_snapshot error: ${error instanceof Error ? error.message : String(error)}\n`,
+          );
           this.quarantineHeldConnection(currentRuntime, candidate);
           this.emitState();
         }
       });
       candidate.on('pair_update', (status: PairStatus) => {
-        if (this.runtime !== currentRuntime || this.stopped) return;
+        if (!currentRuntime || this.runtime !== currentRuntime || this.stopped) return;
+        if (!isValidUuid(status.peer)) {
+          process.stderr.write(`pi-comms ignored non-UUID peer in pair_update: ${status.peer}\n`);
+          return;
+        }
         const wasApproved = currentRuntime.isApproved(status.peer);
         try {
           currentRuntime.syncPairStatus(status, this.displayName(status.peer));
         } catch (error) {
-          currentRuntime.holdRecovery(error instanceof Error ? error.message : String(error));
+          process.stderr.write(
+            `pi-comms pair_update error: ${error instanceof Error ? error.message : String(error)}\n`,
+          );
           this.quarantineHeldConnection(currentRuntime, candidate);
           this.emitState();
           return;
@@ -571,8 +616,24 @@ export class AgyCommsAdapter {
           const localVer = readBrokerArtifactVersion(this.brokerUrl) ?? INTERCOM_PACKAGE_VERSION;
           throw new Error(`BROKER_OUTDATED: broker=${brokerVer} adapter=${localVer}`);
         }
+        if (this.stopped || this.generation !== startGen || this.boundConvId !== convId) {
+          await candidate.disconnect().catch(() => undefined);
+          throw new Error('CONTEXT_LOST');
+        }
+        // Reload local journal after acquiring the exclusive broker slot so an earlier
+        // E_SESSION_HELD retry never injects messages already handed off by the prior owner.
+        if (!this.claimedConvIds.has(convId)) {
+          this.loadLocalConversation(convId, true);
+          this.claimedConvIds.add(convId);
+        }
+        currentRuntime = this.runtime!;
+        if (currentRuntime.holdReason()) {
+          candidate.suspendForRecoveryHold();
+          throw new Error(`RECOVERY_BLOCKED: ${currentRuntime.holdReason()}`);
+        }
+
         await candidate.listPairs();
-        if (this.stopped || this.runtime !== currentRuntime || this.boundConvId !== convId) {
+        if (this.stopped || this.generation !== startGen || this.runtime !== currentRuntime || this.boundConvId !== convId) {
           await candidate.disconnect().catch(() => undefined);
           throw new Error('CONTEXT_LOST');
         }
@@ -591,8 +652,11 @@ export class AgyCommsAdapter {
         this.lastPresenceAt = Date.now();
         this.startMaintenanceTimer();
 
-        for (const item of bufferedMessages) {
-          handleIncoming(item.from, item.wire);
+        if (snapshotApplied && bufferedMessages.length) {
+          const pending = bufferedMessages.splice(0);
+          for (const item of pending) {
+            handleIncoming(item.from, item.wire);
+          }
         }
         this.asks?.admit();
         if (!this.busy && currentRuntime.eligible().length) {
@@ -601,7 +665,8 @@ export class AgyCommsAdapter {
         this.emitState();
       } catch (error) {
         await candidate.disconnect().catch(() => undefined);
-        if (this.boundConvId === convId && this.registry.isEnabled(convId) && !currentRuntime.holdReason()) {
+        const holdSet = Boolean(currentRuntime?.holdReason() ?? this.runtime?.holdReason());
+        if (this.boundConvId === convId && this.registry.isEnabled(convId) && !holdSet) {
           this.scheduleReconnect(convId);
         }
         throw error;
@@ -685,7 +750,8 @@ export class AgyCommsAdapter {
   private scheduleFlush(delayMs = 180) {
     if (this.stopped) return;
     if (this.flushing) {
-      this.flushRescheduleRequested = true;
+      this.pendingFlushDelayMs =
+        this.pendingFlushDelayMs === null ? delayMs : Math.min(this.pendingFlushDelayMs, delayMs);
       return;
     }
     if (this.flushTimer) clearTimeout(this.flushTimer);
@@ -702,33 +768,59 @@ export class AgyCommsAdapter {
 
   private renderEntryForInjection(owner: Runtime, entry: Entry, maxBytes: number): string {
     const m = entry.message;
-    const formatWithText = (text: string) =>
-      `From ${this.displayName(m.from)} · ${m.subject}\n` +
-      `${messageContextLines(m).map((line) => `${line}\n`).join('')}` +
+    const fromName = sanitizeArgText(this.displayName(m.from));
+    const subject = sanitizeArgText(m.subject);
+    const contextHeader = messageContextLines(m)
+      .map((line) => `${sanitizeArgText(line)}\n`)
+      .join('');
+    const flagsHeader =
       `${entry.linkage ? 'Context lost: referenced request unavailable.\n' : ''}` +
       `${entry.reportLinkage ? 'Reported request is unavailable; work report link unverified.\n' : ''}` +
       `${m.corrects ? `Correction to message ${m.corrects}\n` : ''}` +
-      `${owner.reportNote(entry)}` +
-      `${text}` +
-      `${m.refs.map((r) => `\n${r.label}: ${r.uri}`).join('')}\n\n` +
-      `Message ID: ${m.id} (use as report.request when reporting on this request)\n` +
+      `${sanitizeArgText(owner.reportNote(entry))}`;
+    const refsFooter = m.refs
+      .map((r) => `\n${sanitizeArgText(r.label)}: ${sanitizeArgText(r.uri)}`)
+      .join('');
+    const mcpFooter =
+      `\n\nMessage ID: ${m.id} (use as report.request when reporting on this request)\n` +
       `Reply with respondTo: "${entry.returnHandle}" (reusable)\n` +
       `When finished or reporting progress/input needed, call comms_message via call_mcp_tool (ServerName: "pi-comms_pi-comms", ToolName: "comms_message", Arguments: { respondTo: "${entry.returnHandle}", text: "...", report: { request: "${m.id}", state: "complete" } }) (or call comms_message directly if eager-loaded); skip courtesy acknowledgements.`;
 
-    const full = formatWithText(m.text);
-    if (Buffer.byteLength(full, 'utf8') <= maxBytes) return full;
+    const full =
+      `From ${fromName} · ${subject}\n` +
+      `${contextHeader}` +
+      `${flagsHeader}` +
+      `${sanitizeArgText(m.text)}` +
+      `${refsFooter}` +
+      `${mcpFooter}`;
+    const fullBytes = Buffer.byteLength(full, 'utf8');
+    if (fullBytes <= maxBytes) return full;
 
-    const rawBytes = Buffer.byteLength(m.text, 'utf8');
-    const note = `\n\n[Truncated for host CLI arg limit (${rawBytes} bytes); call comms_inspect({ message: "${m.id}" }) to read the full saved message body.]`;
-    const skeletonBytes = Buffer.byteLength(formatWithText(note), 'utf8');
-    const budget = Math.max(0, maxBytes - skeletonBytes);
-    return formatWithText(`${truncateUtf8(m.text, budget)}${note}`);
+    const rawTextBytes = Buffer.byteLength(m.text, 'utf8');
+    const truncNote = `\n\n[Truncated for host CLI arg limit (${rawTextBytes} bytes); call comms_inspect({ message: "${m.id}" }) to read the full saved message body.]`;
+    const tier2Prefix = `From ${fromName} · ${subject}\n${contextHeader}${flagsHeader}`;
+    const tier2Suffix = `${refsFooter}${mcpFooter}`;
+    const tier2Overhead = Buffer.byteLength(`${tier2Prefix}${truncNote}${tier2Suffix}`, 'utf8');
+    if (tier2Overhead <= maxBytes) {
+      const budget = maxBytes - tier2Overhead;
+      return `${tier2Prefix}${truncateUtf8(sanitizeArgText(m.text), budget)}${truncNote}${tier2Suffix}`;
+    }
+
+    const shortSubject = truncateUtf8(subject, 200);
+    const compactBody = `[Payload too large for host CLI argument (${fullBytes} bytes); call comms_inspect({ message: "${m.id}" }) to read the full saved message.]`;
+    const tier3Shell = `From ${fromName} · ${shortSubject}\n${compactBody}${mcpFooter}`;
+    if (Buffer.byteLength(tier3Shell, 'utf8') <= maxBytes) {
+      return tier3Shell;
+    }
+    const shortFrom = truncateUtf8(fromName, 120);
+    return truncateUtf8(`From ${shortFrom} · ${shortSubject}\n${compactBody}${mcpFooter}`, maxBytes);
   }
 
   async flushPendingInjections(): Promise<void> {
     if (this.stopped) return;
     if (this.flushing) {
-      this.flushRescheduleRequested = true;
+      this.pendingFlushDelayMs =
+        this.pendingFlushDelayMs === null ? 150 : Math.min(this.pendingFlushDelayMs, 150);
       return;
     }
     this.flushing = true;
@@ -850,10 +942,21 @@ export class AgyCommsAdapter {
           .map((e) => this.renderEntryForInjection(currentRuntime, e, MAX_HOST_ARG_BYTES))
           .join('\n\n---\n\n');
 
-        const title =
+        const rawTitle =
           entries.length === 1
             ? `pi-comms: ${this.displayName(entries[0].message.from)}`
             : `pi-comms: ${entries.length} messages`;
+        const title = truncateUtf8(sanitizeArgText(rawTitle), MAX_HOST_TITLE_BYTES);
+
+        if (
+          Buffer.byteLength(content, 'utf8') > MAX_HOST_ARG_BYTES ||
+          content.includes('\0') ||
+          title.includes('\0')
+        ) {
+          process.stderr.write('pi-comms refused host injection: invalid or oversized host CLI argument\n');
+          this.emitState();
+          break;
+        }
 
         // Record offer before crossing the host process boundary so a crash leaves an
         // honest uncertain-admission state rather than silently re-injecting work.
@@ -894,14 +997,19 @@ export class AgyCommsAdapter {
     } finally {
       this.flushing = false;
       this.emitState();
-      if (this.flushRescheduleRequested && !this.stopped) {
-        this.flushRescheduleRequested = false;
-        this.scheduleFlush(150);
+      if (this.pendingFlushDelayMs !== null && !this.stopped) {
+        const nextDelay = this.pendingFlushDelayMs;
+        this.pendingFlushDelayMs = null;
+        this.scheduleFlush(nextDelay);
       }
     }
   }
 
-  private async resolvePeer(target: string, owner = this.runtime): Promise<string> {
+  private async resolvePeer(
+    target: string,
+    convId = this.boundConvId,
+    startGen = this.generation,
+  ): Promise<string> {
     try {
       validate(Id, target);
       return target;
@@ -909,11 +1017,11 @@ export class AgyCommsAdapter {
       // Fall back to exact unique online peer name resolution.
     }
     await this.ensureConnection();
-    if (this.stopped || this.runtime !== owner || !this.client?.isConnected()) {
+    if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !this.client?.isConnected()) {
       throw new Error('CONTEXT_LOST');
     }
     const sessions = await this.client.listSessions();
-    if (this.stopped || this.runtime !== owner) {
+    if (this.stopped || this.generation !== startGen || this.boundConvId !== convId) {
       throw new Error('CONTEXT_LOST');
     }
     const matches = sessions.filter((p) => p.id !== this.boundConvId && p.name === target);
@@ -975,36 +1083,42 @@ export class AgyCommsAdapter {
     }
   }
 
-  private async prepareSend(input: MessageInputType, item?: AskItem): Promise<MessageInputType> {
-    const owner = this.runtime;
-    if (!owner || !this.boundConvId) {
-      throw new Error('TARGET_UNAVAILABLE: run /comms-connect first to bind this session');
+  private async prepareSend(
+    input: MessageInputType,
+    item?: AskItem,
+    startGen = this.generation,
+  ): Promise<MessageInputType> {
+    const convId = this.boundConvId;
+    if (!this.runtime || !convId) {
+      throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
     }
-    if (this.fencedConvIds.has(this.boundConvId)) {
-      throw new Error(`E_CONVERSATION_FENCED: conversation ${this.boundConvId} was fenced after /clear`);
+    if (this.fencedConvIds.has(convId)) {
+      throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
     }
     this.checkRespondToFencing(input);
-    if (!this.registry.isEnabled(this.boundConvId)) {
-      throw new Error('TARGET_UNAVAILABLE: run /comms-connect first to opt this conversation into pi-comms');
+    if (!this.registry.isEnabled(convId)) {
+      throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
     }
-    owner.assertOperational();
+    this.runtime.assertOperational();
     validate(MessageInput, input);
-    const resolved = input.to ? { ...input, to: await this.resolvePeer(input.to, owner) } : input;
-    if (this.stopped || this.runtime !== owner) {
+    const resolved = input.to
+      ? { ...input, to: await this.resolvePeer(input.to, convId, startGen) }
+      : input;
+    if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !this.runtime) {
       throw new Error('CONTEXT_LOST');
     }
-    const { to, source } = owner.contactFor(resolved);
+    const { to, source } = this.runtime.contactFor(resolved);
     if (item) {
       item.peer = to;
       item.subject = source?.subject ?? input.subject;
       item.workRef = source?.workRef ?? input.workRef;
     }
-    if (!owner.isApproved(to)) {
+    if (!this.runtime.isApproved(to)) {
       await this.ensureConnection();
-      if (this.stopped || this.runtime !== owner) {
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !this.runtime) {
         throw new Error('CONTEXT_LOST');
       }
-      if (!owner.isApproved(to)) {
+      if (!this.runtime.isApproved(to)) {
         throw new Error(`CONTACT_NOT_APPROVED: peer ${this.displayName(to)} (${to}) is not approved`);
       }
     }
@@ -1015,16 +1129,24 @@ export class AgyCommsAdapter {
     return this.wrapResult(async () => {
       validate(PeersInput, rawInput);
       const input = rawInput as { view?: 'known' | 'all'; cursor?: string };
-      const owner = this.runtime;
-      if (!owner || !this.boundConvId) {
-        throw new Error('TARGET_UNAVAILABLE: run /comms-connect first to bind this session');
+      const convId = this.boundConvId;
+      const startGen = this.generation;
+      if (!this.runtime || !convId) {
+        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
       }
       await this.ensureConnection();
-      if (this.stopped || this.runtime !== owner || !this.client?.isConnected()) {
+      const owner = this.runtime;
+      if (
+        this.stopped ||
+        this.generation !== startGen ||
+        this.boundConvId !== convId ||
+        !owner ||
+        !this.client?.isConnected()
+      ) {
         throw new Error('CONTEXT_LOST');
       }
       const live = (await this.client.listSessions()).filter((p) => p.id !== owner.self);
-      if (this.stopped || this.runtime !== owner) {
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
         throw new Error('CONTEXT_LOST');
       }
       for (const peer of live) {
@@ -1068,18 +1190,30 @@ export class AgyCommsAdapter {
 
   async toolMessage(rawInput: Record<string, unknown>): Promise<ToolResultEnvelope> {
     return this.wrapResult(async () => {
-      const owner = this.runtime;
-      if (!owner || !this.boundConvId) {
+      const convId = this.boundConvId;
+      const startGen = this.generation;
+      if (!this.runtime || !convId) {
         if (rawInput && typeof rawInput === 'object' && 'respondTo' in rawInput) {
           this.checkRespondToFencing(rawInput as MessageInputType);
         }
-        throw new Error('TARGET_UNAVAILABLE: run /comms-connect first');
+        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
       }
-      if (this.fencedConvIds.has(this.boundConvId)) {
-        throw new Error(`E_CONVERSATION_FENCED: conversation ${this.boundConvId} was fenced after /clear`);
+      if (this.fencedConvIds.has(convId)) {
+        throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
       }
-      const resolved = await this.prepareSend(rawInput as MessageInputType);
-      const sent = await owner.send(resolved);
+      const resolved = await this.prepareSend(rawInput as MessageInputType, undefined, startGen);
+      const owner = this.runtime;
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !owner) {
+        throw new Error('CONTEXT_LOST');
+      }
+      let sent;
+      try {
+        sent = await owner.send(resolved);
+      } finally {
+        if (owner.holdReason()) {
+          this.quarantineHeldConnection(owner);
+        }
+      }
       if (sent.state !== 'accepted') {
         throw new Error(
           `${sent.code ?? (sent.state === 'unknown' ? 'OUTCOME_UNKNOWN' : 'TARGET_UNAVAILABLE')}: message ${sent.message.id}; inspect outbox for evidence`,
@@ -1094,13 +1228,24 @@ export class AgyCommsAdapter {
     return this.wrapResult(async () => {
       validate(AskInput, rawInput);
       const input = rawInput as { requests: MessageInputType[]; timeoutSeconds?: number };
+      const convId = this.boundConvId;
+      const startGen = this.generation;
+      if (!this.runtime || !this.asks || !convId) {
+        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+      }
+      if (this.fencedConvIds.has(convId)) {
+        throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
+      }
+      if (!this.registry.isEnabled(convId)) {
+        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+      }
+      if (!this.client?.isConnected()) {
+        await this.ensureConnection().catch(() => undefined);
+      }
       const owner = this.runtime;
       const pending = this.asks;
-      if (!owner || !pending || !this.boundConvId) {
-        throw new Error('TARGET_UNAVAILABLE: run /comms-connect first');
-      }
-      if (this.fencedConvIds.has(this.boundConvId)) {
-        throw new Error(`E_CONVERSATION_FENCED: conversation ${this.boundConvId} was fenced after /clear`);
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !owner || !pending) {
+        throw new Error('CONTEXT_LOST');
       }
       const seconds = input.timeoutSeconds ?? 60;
       const callId = randomUUID();
@@ -1111,7 +1256,7 @@ export class AgyCommsAdapter {
         input.requests.map(async (req, index) => {
           const item = items[index];
           try {
-            const resolved = await this.prepareSend(req, item);
+            const resolved = await this.prepareSend(req, item, startGen);
             if (pending.ended(callId)) {
               item.outcome = pending.ended(callId);
               return;
@@ -1129,6 +1274,9 @@ export class AgyCommsAdapter {
               'live_only',
             );
             const dispatched = sending.then((sent) => {
+              if (owner.holdReason()) {
+                this.quarantineHeldConnection(owner);
+              }
               pending.sent(sent.message.id, sent.state, sent.code);
               if (this.runtime === owner) pending.admit();
             });
@@ -1139,6 +1287,9 @@ export class AgyCommsAdapter {
               await dispatched;
             }
           } catch (error) {
+            if (owner.holdReason()) {
+              this.quarantineHeldConnection(owner);
+            }
             item.outcome = pending.ended(callId) ?? 'not-sent';
             item.code = errorCode(error);
           }
@@ -1151,7 +1302,10 @@ export class AgyCommsAdapter {
         process.stderr.write(
           `pi-comms ask admission persistence error: ${error instanceof Error ? error.message : String(error)}\n`,
         );
+        pending.end('interrupted', callId);
         this.quarantineHeldConnection(owner);
+        this.emitState();
+        throw error;
       }
       const projected = pending.project(callId, seconds);
       this.emitState();
@@ -1163,15 +1317,20 @@ export class AgyCommsAdapter {
     return this.wrapResult(async () => {
       validate(InspectInput, rawInput);
       const input = { ...rawInput } as InspectInputType;
-      const owner = this.runtime;
-      if (!owner || !this.boundConvId) {
-        throw new Error('TARGET_UNAVAILABLE: run /comms-connect first to bind this session');
+      const convId = this.boundConvId;
+      const startGen = this.generation;
+      if (!this.runtime || !convId) {
+        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+      }
+      if (!this.registry.isEnabled(convId)) {
+        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
       }
       if (input.peer) {
-        input.peer = await this.resolvePeer(input.peer, owner);
-        if (this.stopped || this.runtime !== owner) {
-          throw new Error('CONTEXT_LOST');
-        }
+        input.peer = await this.resolvePeer(input.peer, convId, startGen);
+      }
+      const owner = this.runtime;
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !owner) {
+        throw new Error('CONTEXT_LOST');
       }
       const projected = owner.inspect(input);
       const ids = new Set<string>();
@@ -1197,7 +1356,7 @@ export class AgyCommsAdapter {
       };
       visit(projected);
       await this.refreshMailEvidence([...ids].slice(0, 30));
-      if (this.stopped || this.runtime !== owner) {
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
         throw new Error('CONTEXT_LOST');
       }
       const holdReason = owner.holdReason();
@@ -1227,6 +1386,8 @@ export class AgyCommsAdapter {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.generation += 1;
+    this.pendingFlushDelayMs = null;
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;

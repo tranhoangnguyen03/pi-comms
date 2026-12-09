@@ -16,6 +16,7 @@ function walkJsFiles(dir) {
 }
 
 const root = mkdtempSync(join(tmpdir(), 'pc-package-'));
+const shortArtRoot = mkdtempSync('/tmp/pc-art-');
 try {
   execFileSync('npm', ['run', 'build'], { stdio: 'inherit' });
   const [pack] = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', root], { encoding: 'utf8' }));
@@ -61,6 +62,7 @@ try {
   assert.equal(manifest.dependencies, undefined, 'no runtime dependencies bundled; host supplies Pi/typebox/TUI');
   assert.equal(existsSync(join(prefix, 'node_modules/@earendil-works')), false, 'optional peerDependencies must not auto-install');
   assert.equal(existsSync(join(prefix, 'node_modules/typebox')), false, 'optional typebox peer must not auto-install');
+  assert.equal(readFileSync(join(installed, 'dist/antigravity/cli.js'), 'utf8').includes('sourceMappingURL'), false, 'cli.js must not include sourceMappingURL');
   for (const jsFile of walkJsFiles(join(installed, 'plugins/antigravity/dist'))) {
     assert.equal(readFileSync(jsFile, 'utf8').includes('sourceMappingURL'), false, `unexpected sourceMappingURL in ${jsFile}`);
   }
@@ -72,7 +74,7 @@ try {
     ...process.env,
     HOME: home1,
     PI_CODING_AGENT_DIR: join(root, 'a1'),
-    PI_COMMS_BROKER_DIR: join(root, 'b1'),
+    PI_COMMS_BROKER_DIR: join(shortArtRoot, 'b1'),
     PI_COMMS_AGY_BIN: '/nonexistent/agy',
   };
   execFileSync(binExe, ['install', '--link-bin'], { env: env1, stdio: 'inherit' });
@@ -81,6 +83,7 @@ try {
   execFileSync(binExe, ['list'], { env: env1, stdio: 'inherit' });
   execFileSync(binExe, ['uninstall'], { env: env1, stdio: 'inherit' });
   assert.equal(existsSync(join(home1, '.gemini/config/plugins/pi-comms')), false);
+  assert.equal(existsSync(join(home1, '.local/bin/pi-comms-agy')), false, 'managed uninstall must remove shortcut binary');
 
   const copyPrefix = join(root, 'copy-install'); mkdirSync(copyPrefix);
   writeFileSync(join(copyPrefix, 'package.json'), '{"private":true,"type":"module"}');
@@ -88,11 +91,12 @@ try {
   assert.equal(existsSync(join(copyPrefix, 'node_modules/@earendil-works')), false, 'copy install must not pull Pi peerDependencies');
   assert.equal(existsSync(join(copyPrefix, 'node_modules/typebox')), false, 'copy install must not pull typebox peerDependency');
   const copyHome = join(root, 'h2'); mkdirSync(copyHome, { recursive: true });
+  const copyBrokerDir = join(shortArtRoot, 'b2');
   const copyEnv = {
     ...process.env,
     HOME: copyHome,
     PI_CODING_AGENT_DIR: join(root, 'a2'),
-    PI_COMMS_BROKER_DIR: join(root, 'b2'),
+    PI_COMMS_BROKER_DIR: copyBrokerDir,
     PI_COMMS_AGY_BIN: '/nonexistent/agy',
   };
   execFileSync(join(copyPrefix, 'node_modules/.bin/pi-comms-agy'), ['install', '--copy'], { env: copyEnv, stdio: 'inherit' });
@@ -102,7 +106,7 @@ try {
   for (const jsFile of walkJsFiles(join(copiedPluginDir, 'dist'))) {
     assert.equal(readFileSync(jsFile, 'utf8').includes('sourceMappingURL'), false, `unexpected sourceMappingURL in ${jsFile}`);
   }
-  const copyRunParent = join(root, 'r');
+  const copyRunParent = join(shortArtRoot, 'r');
   mkdirSync(copyRunParent, { recursive: true });
   const standaloneEnv = { ...copyEnv, PI_COMMS_AGY_RUN_DIR: copyRunParent };
 
@@ -119,10 +123,13 @@ try {
     const mcpProc = spawn(process.execPath, ['./dist/mcp.js'], { cwd: copiedPluginDir, env: standaloneEnv, stdio: ['pipe', 'pipe', 'pipe'] });
     const responses = new Map();
     let buf = '';
+    let nextId = 10;
+    let connectPollDeadline = 0;
+    let bootstrapRan = false;
     const timer = setTimeout(() => {
       mcpProc.kill('SIGKILL');
       rejectMcp(new Error('Copied standalone MCP probe timed out'));
-    }, 8000);
+    }, 10_000);
     mcpProc.stdout.on('data', (chunk) => {
       buf += chunk.toString('utf8');
       let nl;
@@ -149,26 +156,51 @@ try {
             encoding: 'utf8',
           });
           assert.equal(JSON.parse(hookConnect).injectSteps.length, 1);
-          setTimeout(() => {
-            mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
-          }, 80);
-        } else if (msg.id === 4) {
+          connectPollDeadline = Date.now() + 2000;
+          mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+        } else if (msg.id >= 4 && !bootstrapRan) {
           assert.equal(msg.result.isError, false);
           const afterOptIn = JSON.parse(msg.result.content[0].text);
           if (afterOptIn.bootstrapCommand === null) {
-            setTimeout(() => {
-              mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
-            }, 80);
-            return;
+            if (Date.now() < connectPollDeadline) {
+              setTimeout(() => {
+                mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++nextId, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+              }, 50);
+              return;
+            }
+            throw new Error('Timed out waiting for opt-in bootstrapCommand');
           }
           assert.equal(afterOptIn.conversationId, convId);
-          assert.match(afterOptIn.bootstrapCommand, /bootstrap\.mjs/);
-          mcpProc.stdin.end();
-        } else if (msg.id === 5) {
+          assert.match(afterOptIn.bootstrapCommand, /^'[^']+'/);
+          bootstrapRan = true;
+          connectPollDeadline = Date.now() + 4000;
+          const bootOut = execFileSync('/bin/sh', ['-c', afterOptIn.bootstrapCommand], {
+            env: {
+              ...standaloneEnv,
+              ANTIGRAVITY_CONVERSATION_ID: convId,
+              ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
+              ANTIGRAVITY_CSRF_TOKEN: 'standalone-tok',
+            },
+            encoding: 'utf8',
+          });
+          assert.equal(JSON.parse(bootOut).ok, true);
+          setTimeout(() => {
+            mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++nextId, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+          }, 80);
+        } else if (bootstrapRan) {
           assert.equal(msg.result.isError, false);
-          const afterOptIn = JSON.parse(msg.result.content[0].text);
-          assert.equal(afterOptIn.conversationId, convId);
-          assert.match(afterOptIn.bootstrapCommand ?? '', /bootstrap\.mjs/);
+          const connectedStatus = JSON.parse(msg.result.content[0].text);
+          if (!connectedStatus.connected) {
+            if (Date.now() < connectPollDeadline) {
+              setTimeout(() => {
+                mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++nextId, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
+              }, 80);
+              return;
+            }
+            throw new Error(`Copied standalone MCP did not connect to broker: ${JSON.stringify(connectedStatus)}`);
+          }
+          assert.equal(connectedStatus.enabled, true);
+          assert.equal(connectedStatus.hasLiveCreds, true);
           mcpProc.stdin.end();
         }
       }
@@ -178,7 +210,7 @@ try {
       clearTimeout(timer);
       try {
         assert.equal(code, 0);
-        assert.equal(responses.has(4), true);
+        assert.equal(bootstrapRan, true);
         assert.equal(existsSync(join(copyRunParent, `pc-agy-${process.pid}`)), false);
         resolveMcp();
       } catch (e) {
@@ -218,4 +250,11 @@ console.log('Installed package advertises pi-comms skill through Pi resource loa
   execFileSync(process.execPath, [file], { env: { ...process.env, PI_CODING_AGENT_DIR: join(root, 'agent') }, stdio: 'inherit' });
   execFileSync(process.execPath, ['--import', 'tsx', '--test', '--test-concurrency=1', 'test/base-integration.test.ts', 'test/base-shutdown.test.ts', 'test/base-recovery-native.test.ts', 'test/base-recovery-records.test.ts', 'test/shared-broker-process.test.ts'], { env: { ...process.env, PI_COMMS_TEST_EXTENSION: join(installed, 'dist/extension.js'), PI_COMMS_TEST_BROKER: join(installed, 'dist/transport/broker/broker.js') }, stdio: 'inherit' });
   console.log(`Verified ${pack.filename}: ${pack.size} packed bytes; ${pack.unpackedSize} unpacked bytes`);
-} finally { rmSync(root, { recursive: true, force: true }); }
+} finally {
+  try {
+    const pid = Number(readFileSync(join(shortArtRoot, 'b2', 'broker.pid'), 'utf8').trim());
+    if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGTERM');
+  } catch {}
+  rmSync(root, { recursive: true, force: true });
+  rmSync(shortArtRoot, { recursive: true, force: true });
+}
