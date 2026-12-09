@@ -261,16 +261,16 @@ export class AgyCommsAdapter {
         convId = null;
       }
     }
+    if (!convId) {
+      return;
+    }
     const incomingFenced = Array.isArray(ev.fencedConversationIds)
       ? ev.fencedConversationIds.filter((id): id is string => typeof id === 'string' && isValidUuid(id))
       : [];
-    if (convId && (this.fencedConvIds.has(convId) || incomingFenced.includes(convId))) {
+    if (this.fencedConvIds.has(convId) || incomingFenced.includes(convId)) {
       return;
     }
     if (this.boundConvId !== null) {
-      if (!convId) {
-        return;
-      }
       if (convId !== this.boundConvId) {
         if (name === 'SessionStart' || ev.fromHostSnapshot || incomingFenced.includes(this.boundConvId)) {
           for (const id of incomingFenced) {

@@ -140,10 +140,13 @@ function recordAppliedHookEvent(ev: HookEventWithStamp): void {
   }
   if (convId) {
     const prev = lastAppliedByConv.get(convId);
+    const advancesEvent =
+      !prev ||
+      (seq !== null ? prev.seq === null || seq >= prev.seq : Boolean(updatedAt && (!prev.updatedAt || updatedAt >= prev.updatedAt)));
     lastAppliedByConv.set(convId, {
       updatedAt: updatedAt && (!prev?.updatedAt || updatedAt > prev.updatedAt) ? updatedAt : (prev?.updatedAt ?? ''),
       seq: seq !== null && (prev?.seq === null || prev?.seq === undefined || seq > prev.seq) ? seq : (prev?.seq ?? null),
-      eventName: ev.hookEventName,
+      eventName: advancesEvent ? ev.hookEventName : prev.eventName,
     });
   }
 }

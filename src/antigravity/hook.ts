@@ -1,9 +1,24 @@
-import { chmodSync, closeSync, existsSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import net from 'node:net';
 import { Id, validate } from '../schema.ts';
 import {
   BOOTSTRAP_SCRIPT_SOURCE,
   PRIVATE_FILE_MODE,
+  TEMP_DIR_MODE,
   ensurePrivateDir,
   formatBootstrapCommand,
   getTempRunFiles,
@@ -34,64 +49,130 @@ interface HookStateSnapshot {
   updatedAt?: string;
 }
 
-async function acquireHookStateLock(lockPath: string, timeoutMs = 1500): Promise<number | null> {
+function writeHookLockFile(lockPath: string, token: string): number {
+  const fd = openSync(lockPath, 'wx', PRIVATE_FILE_MODE);
+  try {
+    writeSync(fd, `${process.pid}\n${Date.now()}\n${token}\n`);
+  } catch (err) {
+    try {
+      closeSync(fd);
+    } catch {}
+    throw err;
+  }
+  return fd;
+}
+
+function isHookLockStale(lockPath: string): boolean {
+  let st;
+  try {
+    st = lstatSync(lockPath);
+  } catch {
+    return false;
+  }
+  if (st.isSymbolicLink()) return true;
+  let raw = '';
+  try {
+    raw = readFileSync(lockPath, 'utf8').trim();
+  } catch {
+    return false;
+  }
+  const [pidLine = ''] = raw.split('\n');
+  if (/^\d+$/.test(pidLine)) {
+    const holderPid = Number(pidLine);
+    if (Number.isSafeInteger(holderPid) && holderPid > 0) {
+      if (holderPid === process.pid) return false;
+      try {
+        process.kill(holderPid, 0);
+        return false;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException)?.code === 'ESRCH';
+      }
+    }
+  }
+  return Date.now() - st.mtimeMs > 5_000;
+}
+
+function reclaimStaleHookLock(lockPath: string, reclaimDir: string, token: string): number | null {
+  let acquiredReclaimDir = false;
+  try {
+    mkdirSync(reclaimDir, { mode: TEMP_DIR_MODE });
+    acquiredReclaimDir = true;
+  } catch {
+    try {
+      if (Date.now() - lstatSync(reclaimDir).mtimeMs > 5_000) {
+        rmdirSync(reclaimDir);
+      }
+    } catch {}
+    return null;
+  }
+  try {
+    if (!isHookLockStale(lockPath)) {
+      return null;
+    }
+    try {
+      unlinkSync(lockPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        return null;
+      }
+    }
+    try {
+      return writeHookLockFile(lockPath, token);
+    } catch {
+      return null;
+    }
+  } finally {
+    if (acquiredReclaimDir) {
+      try {
+        rmdirSync(reclaimDir);
+      } catch {}
+    }
+  }
+}
+
+async function acquireHookStateLock(
+  lockPath: string,
+  reclaimDir: string,
+  timeoutMs = 1500,
+): Promise<{ fd: number; token: string } | null> {
+  const token = randomUUID();
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      const fd = openSync(lockPath, 'wx', PRIVATE_FILE_MODE);
-      try {
-        writeSync(fd, `${process.pid}\n`);
-      } catch {}
-      return fd;
+      return { fd: writeHookLockFile(lockPath, token), token };
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
         return null;
       }
-      let removedStale = false;
-      try {
-        const st = lstatSync(lockPath);
-        const ageMs = Date.now() - st.mtimeMs;
-        let pidDead = false;
-        try {
-          const raw = readFileSync(lockPath, 'utf8').trim();
-          if (/^\d+$/.test(raw)) {
-            const holderPid = Number(raw);
-            if (holderPid > 0 && holderPid !== process.pid) {
-              try {
-                process.kill(holderPid, 0);
-              } catch (killErr) {
-                if ((killErr as NodeJS.ErrnoException)?.code === 'ESRCH') {
-                  pidDead = true;
-                }
-              }
-            }
-          }
-        } catch {}
-        if (pidDead || ageMs > 5000) {
-          try {
-            unlinkSync(lockPath);
-            removedStale = true;
-          } catch {}
+      if (isHookLockStale(lockPath)) {
+        const reclaimedFd = reclaimStaleHookLock(lockPath, reclaimDir, token);
+        if (reclaimedFd !== null) {
+          return { fd: reclaimedFd, token };
         }
-      } catch {
-        // Lock may have just been released; retry shortly.
       }
-      if (!removedStale) {
-        await new Promise((r) => setTimeout(r, 8));
-      }
+      await new Promise((r) => setTimeout(r, 8));
     }
   }
   return null;
 }
 
-function releaseHookStateLock(lockPath: string, fd: number | null) {
-  if (fd === null) return;
+function releaseHookStateLock(lockPath: string, lock: { fd: number; token: string } | null) {
+  if (!lock) return;
   try {
-    closeSync(fd);
-  } catch {}
-  try {
-    unlinkSync(lockPath);
-  } catch {}
+    const fdStat = fstatSync(lock.fd);
+    const pathStat = lstatSync(lockPath);
+    if (fdStat.dev === pathStat.dev && fdStat.ino === pathStat.ino) {
+      const [, , currentToken = ''] = readFileSync(lockPath, 'utf8').trim().split('\n');
+      if (currentToken === lock.token) {
+        unlinkSync(lockPath);
+      }
+    }
+  } catch {
+  } finally {
+    try {
+      closeSync(lock.fd);
+    } catch {}
+  }
 }
 
 function validUuid(value: unknown): string | null {
@@ -203,6 +284,10 @@ async function main() {
       conversationId = null;
     }
   }
+  if (!conversationId) {
+    process.stdout.write('{}\n');
+    return;
+  }
   const cwd = input.cwd?.trim() || process.cwd();
   const terminationReason = input.terminationReason?.trim() || null;
   const lastUserInput = typeof input.lastUserInput === 'string' ? input.lastUserInput : '';
@@ -216,8 +301,8 @@ async function main() {
     Boolean(conversationId) &&
     isExplicitConnectInput(lastUserInput);
 
-  const lockFd = await acquireHookStateLock(files.hookLockPath);
-  if (lockFd === null) {
+  const lock = await acquireHookStateLock(files.hookLockPath, files.hookReclaimLockDir);
+  if (!lock) {
     process.stdout.write('{}\n');
     return;
   }
@@ -233,6 +318,7 @@ async function main() {
     seq: number;
     updatedAt: string;
   };
+  let wroteSnapshot = false;
   try {
     const priorHookState = readHookState(files.hookStatePath);
     const priorFenced = Array.isArray(priorHookState?.fencedConversationIds)
@@ -241,20 +327,16 @@ async function main() {
           .filter((id): id is string => id !== null)
       : [];
     const priorConvId = validUuid(priorHookState?.conversationId);
-    if (!conversationId && (priorConvId !== null || priorHookState !== null)) {
-      process.stdout.write('{}\n');
-      return;
-    }
     if (
-      (conversationId && priorFenced.includes(conversationId)) ||
-      (hookEventName === 'Stop' && priorConvId && conversationId && priorConvId !== conversationId)
+      priorFenced.includes(conversationId) ||
+      (hookEventName === 'Stop' && priorConvId && priorConvId !== conversationId)
     ) {
       process.stdout.write('{}\n');
       return;
     }
 
     const fencedSet = new Set(priorFenced);
-    if (hookEventName === 'SessionStart' && priorConvId && conversationId && priorConvId !== conversationId) {
+    if (hookEventName === 'SessionStart' && priorConvId && priorConvId !== conversationId) {
       fencedSet.add(priorConvId);
     }
     const fencedConversationIds = [...fencedSet].slice(-32);
@@ -263,7 +345,7 @@ async function main() {
 
     const optInAuthorizedConvId = explicitConnect
       ? conversationId
-      : conversationId && priorHookState?.optInAuthorizedConvId === conversationId
+      : priorHookState?.optInAuthorizedConvId === conversationId
         ? conversationId
         : null;
 
@@ -281,12 +363,14 @@ async function main() {
 
     try {
       writeAtomicPrivateJson(files.hookStatePath, hookState);
+      wroteSnapshot = true;
     } catch {}
   } finally {
-    releaseHookStateLock(files.hookLockPath, lockFd);
+    releaseHookStateLock(files.hookLockPath, lock);
   }
 
-  await sendIpcNotification(files.ipcSockPath, hookState);
+  const { seq: _uncommittedSeq, ...withoutSeq } = hookState;
+  await sendIpcNotification(files.ipcSockPath, wroteSnapshot ? hookState : withoutSeq);
 
   if (hookEventName !== 'PreInvocation') {
     process.stdout.write('{}\n');
