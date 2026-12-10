@@ -280,7 +280,7 @@ function setupCredFifo() {
       if (!line) continue;
       try {
         const msg = JSON.parse(line) as Partial<LiveCreds> & { type?: string };
-        if (msg.type === 'credentials' && msg.conversationId && msg.lsAddress && msg.csrfToken) {
+        if (msg.type === 'credentials' && msg.conversationId && msg.lsAddress && typeof msg.csrfToken === 'string') {
           void enqueueHookTask(() => reconcileHookStateFromDisk())
             .then(() =>
               adapter.receiveLiveCredentials({

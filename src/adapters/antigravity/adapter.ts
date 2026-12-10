@@ -70,6 +70,10 @@ function isValidUuid(value: string): boolean {
   }
 }
 
+function isNamedPeer(name: string, id: string): boolean {
+  return Boolean(name) && name !== id && !isValidUuid(name);
+}
+
 function truncateUtf8(value: string, maxBytes: number): string {
   if (maxBytes <= 0 || !value) return '';
   const buf = Buffer.from(value, 'utf8');
@@ -1330,7 +1334,10 @@ export class AgyCommsAdapter {
       ranked.sort(
         (a, b) =>
           (a.presence === 'offline' ? 2 : a.approved ? 0 : 1) -
-          (b.presence === 'offline' ? 2 : b.approved ? 0 : 1),
+            (b.presence === 'offline' ? 2 : b.approved ? 0 : 1) ||
+          (isNamedPeer(a.name, a.id) ? 0 : 1) - (isNamedPeer(b.name, b.id) ? 0 : 1) ||
+          a.name.localeCompare(b.name) ||
+          a.id.localeCompare(b.id),
       );
       const start = input.cursor ? ranked.findIndex((p) => p.id === input.cursor) + 1 : 0;
       if (input.cursor && !start) throw new Error('CONTEXT_LOST');
@@ -1711,7 +1718,9 @@ export class AgyCommsAdapter {
     peers.sort((a, b) => {
       const rankA = a.presence === 'offline' ? 2 : a.approved ? 0 : 1;
       const rankB = b.presence === 'offline' ? 2 : b.approved ? 0 : 1;
-      return rankA - rankB || a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+      const namedA = isNamedPeer(a.name, a.id) ? 0 : 1;
+      const namedB = isNamedPeer(b.name, b.id) ? 0 : 1;
+      return rankA - rankB || namedA - namedB || a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
     });
 
     const selfName = this.currentName ?? this.registry.get(convId)?.name ?? undefined;
@@ -1741,7 +1750,19 @@ export class AgyCommsAdapter {
       throw new Error(`PAIR_INVALID_DECISION: topic exceeds ${MAX_PAIR_CONTEXT_CHARS} characters`);
     }
 
-    const peerId = await this.resolvePeer(rawTarget, convId, startGen);
+    let peerId: string;
+    try {
+      peerId = await this.resolvePeer(rawTarget, convId, startGen);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const selfName = this.currentName ?? this.registry.get(convId)?.name;
+      if (msg.startsWith('TARGET_UNAVAILABLE:') && selfName && rawTarget === selfName) {
+        throw new Error(
+          `PAIR_INVALID_DECISION: "${rawTarget}" is this session (cannot approve contact with yourself). Run /comms-approve to list other peers.`,
+        );
+      }
+      throw error;
+    }
     if (peerId === convId) {
       throw new Error('PAIR_INVALID_DECISION: cannot approve contact with your own session ID');
     }
@@ -1825,6 +1846,12 @@ export class AgyCommsAdapter {
         );
       }
       if (!matches.length) {
+        const selfName = this.currentName ?? this.registry.get(convId)?.name;
+        if (selfName && rawTarget === selfName) {
+          throw new Error(
+            `PAIR_INVALID_DECISION: "${rawTarget}" is this session (cannot revoke contact with yourself). Run /comms-revoke to list approved peers.`,
+          );
+        }
         throw new Error(
           `TARGET_UNAVAILABLE: no approved peer named "${rawTarget}". Run /comms-revoke to list approved peer IDs.`,
         );
