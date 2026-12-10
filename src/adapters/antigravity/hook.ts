@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import net from 'node:net';
 import { Id, validate } from '../../core/schema.ts';
+import { formatControlErrorNotice, parseHumanPairCommand } from './commands.ts';
 import {
   BOOTSTRAP_SCRIPT_SOURCE,
   PRIVATE_FILE_MODE,
@@ -67,6 +68,83 @@ function sendIpcNotification(sockPath: string, payload: unknown): Promise<void> 
     });
     client.on('error', finish);
   });
+}
+
+interface IpcControlResponse {
+  kind?: string;
+  requestId?: string;
+  ok?: boolean;
+  notice?: string;
+}
+
+type IpcControlOutcome =
+  | { status: 'response'; resp: IpcControlResponse }
+  | { status: 'unavailable' }
+  | { status: 'timeout' }
+  | { status: 'closed' };
+
+function sendIpcControlRequest(
+  sockPath: string,
+  payload: unknown,
+  timeoutMs = 10000,
+): Promise<IpcControlOutcome> {
+  if (!existsSync(sockPath)) return Promise.resolve({ status: 'unavailable' });
+  return new Promise((resolve) => {
+    const client = net.createConnection(sockPath);
+    let settled = false;
+    let wroteRequest = false;
+    let buf = '';
+    const done = (result: IpcControlOutcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      client.destroy();
+      resolve(result);
+    };
+    const timer = setTimeout(() => done(wroteRequest ? { status: 'timeout' } : { status: 'unavailable' }), timeoutMs);
+
+    client.on('connect', () => {
+      wroteRequest = true;
+      client.write(JSON.stringify(payload) + '\n');
+    });
+    client.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl === -1) return;
+      const line = buf.slice(0, nl).trim();
+      try {
+        done({ status: 'response', resp: JSON.parse(line) as IpcControlResponse });
+      } catch {
+        done({ status: 'closed' });
+      }
+    });
+    client.on('end', () => {
+      const line = buf.trim();
+      if (!line) {
+        done(wroteRequest ? { status: 'closed' } : { status: 'unavailable' });
+        return;
+      }
+      try {
+        done({ status: 'response', resp: JSON.parse(line) as IpcControlResponse });
+      } catch {
+        done({ status: 'closed' });
+      }
+    });
+    client.on('close', () => done(wroteRequest ? { status: 'closed' } : { status: 'unavailable' }));
+    client.on('error', () => done(wroteRequest ? { status: 'closed' } : { status: 'unavailable' }));
+  });
+}
+
+// Empirically verified on agy 1.5.27: systemMessage without metadata is hidden in TUI
+// and systemMessage.metadata string maps panic in proto_utils.go scrubMessage;
+// errorMessage.userMessage + terminationBehavior:"terminate" renders inline cleanly with 0 LLM calls.
+function formatPreInvocationNotice(text: string): string {
+  return (
+    JSON.stringify({
+      injectSteps: [{ errorMessage: { userMessage: text } }],
+      terminationBehavior: 'terminate',
+    }) + '\n'
+  );
 }
 
 function readMcpState(mcpStatePath: string): McpStateSnapshot | null {
@@ -134,6 +212,82 @@ async function main() {
   const runDir = resolveTempRunDir(process.ppid);
   ensurePrivateDir(runDir);
   const files = getTempRunFiles(runDir);
+
+  if (hookEventName === 'PreInvocation') {
+    const cmd = parseHumanPairCommand(lastUserInput, input.invocationNum);
+    if (cmd) {
+      if (cmd.kind === 'error') {
+        process.stdout.write(formatPreInvocationNotice(formatControlErrorNotice(cmd.message)));
+        return;
+      }
+      const controlReq =
+        cmd.kind === 'approve_list'
+          ? {
+              kind: 'control_request',
+              requestId: randomUUID(),
+              conversationId,
+              cwd,
+              action: 'list_peers',
+              onlyApproved: false,
+            }
+          : cmd.kind === 'revoke_list'
+            ? {
+                kind: 'control_request',
+                requestId: randomUUID(),
+                conversationId,
+                cwd,
+                action: 'list_peers',
+                onlyApproved: true,
+              }
+            : cmd.kind === 'approve'
+              ? {
+                  kind: 'control_request',
+                  requestId: randomUUID(),
+                  conversationId,
+                  cwd,
+                  action: 'approve',
+                  target: cmd.target,
+                  mode: cmd.mode,
+                  context: cmd.context,
+                }
+              : {
+                  kind: 'control_request',
+                  requestId: randomUUID(),
+                  conversationId,
+                  cwd,
+                  action: 'revoke',
+                  target: cmd.target,
+                };
+      const outcome = await sendIpcControlRequest(files.ipcSockPath, controlReq);
+      if (
+        outcome.status === 'response' &&
+        outcome.resp.kind === 'control_response' &&
+        outcome.resp.requestId === controlReq.requestId &&
+        typeof outcome.resp.notice === 'string'
+      ) {
+        process.stdout.write(formatPreInvocationNotice(outcome.resp.notice));
+        return;
+      }
+      if (outcome.status === 'unavailable') {
+        process.stdout.write(
+          formatPreInvocationNotice(
+            formatControlErrorNotice(
+              'pi-comms MCP server is not running for this session yet. Run /comms-connect first (or retry on the next turn).',
+            ),
+          ),
+        );
+        return;
+      }
+      process.stdout.write(
+        formatPreInvocationNotice(
+          formatControlErrorNotice(
+            'Timed out or lost connection waiting for pi-comms MCP server after sending the request. Run /comms-approve or /comms-revoke to check current approvals before retrying.',
+          ),
+        ),
+      );
+      return;
+    }
+  }
 
   const explicitConnect = hookEventName === 'PreInvocation' && isExplicitConnectInput(lastUserInput);
   const hookEvent = {

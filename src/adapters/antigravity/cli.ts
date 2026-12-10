@@ -307,7 +307,9 @@ function cmdInstall(args: string[]) {
     join(targets.pluginSource, 'dist/hook.js'),
     join(targets.pluginSource, 'dist/VERSION'),
     join(targets.pluginSource, 'dist/transport/broker/broker.js'),
+    join(targets.pluginSource, 'skills/comms-approve/SKILL.md'),
     join(targets.pluginSource, 'skills/comms-connect/SKILL.md'),
+    join(targets.pluginSource, 'skills/comms-revoke/SKILL.md'),
     join(targets.pluginSource, 'skills/pi-comms/SKILL.md'),
     ...(opts.linkBin ? [targets.cliSource] : []),
   ];
@@ -647,21 +649,28 @@ function printHelp() {
 Usage:
   pi-comms-agy install [--copy] [--link-bin] [--force]
       Install ~/.gemini/config/plugins/pi-comms (symlink by default; --copy copies standalone).
-      Add --link-bin to also symlink ~/.local/bin/pi-comms-agy (e.g. after "pi install npm:pi-comms").
+      Add --link-bin to also symlink ~/.local/bin/pi-comms-agy (ensure ~/.local/bin is in PATH).
   pi-comms-agy uninstall [--force]       Remove installed plugin and shortcut symlink
   pi-comms-agy list [--all]              List registered pi-comms Antigravity peers
   pi-comms-agy [--name <label>] [agy...] Launch new agy session with /comms-connect
-  pi-comms-agy --resume [name|uuid]      Resume registered peer (or pick interactively)
+  pi-comms-agy --resume | -r [name|uuid] Resume registered peer (or pick interactively)
+  pi-comms-agy -i <prompt>               Start or resume with a custom initial prompt
 
 Setup routes:
-  - Pi users:   pi install npm:pi-comms && ~/.pi/agent/npm/node_modules/.bin/pi-comms-agy install --link-bin
-  - Global npm: npm install -g pi-comms && pi-comms-agy install
-  - One-shot:   npx -y -p pi-comms pi-comms-agy install --copy
+  - Both Pi + agy:   pi install npm:pi-comms && ~/.pi/agent/npm/node_modules/.bin/pi-comms-agy install --link-bin
+  - agy only (npm):  npm install -g pi-comms && pi-comms-agy install   (no Pi required)
+  - agy only (copy): npx -y -p pi-comms pi-comms-agy install --copy  (bare agy + /comms-connect only)
+
+In Antigravity TUI:
+  /comms-connect                           Opt this conversation in
+  /comms-approve                           List visible peers and approval status
+  /comms-approve <peer> [--session] [why]  Approve pair (remembered by default; --session temporary)
+  /comms-revoke [peer]                     List approved peers or revoke in both directions
 
 Notes:
-  - Extra flags (e.g. --model gemini-4-hydrogen-low, --mode auto, --dangerously-skip-permissions)
-    are forwarded to agy.
-  - Once the plugin is installed, regular "agy" + "/comms-connect" also works directly.`);
+  - Extra flags (e.g. --model <model>, --mode auto, --dangerously-skip-permissions) forward to agy.
+  - Default broker & state directory is ~/.pi/agent/comms (even without Pi installed); export the same
+    absolute PI_COMMS_BROKER_DIR across Pi and agy shells to isolate or override.`);
 }
 
 async function main() {

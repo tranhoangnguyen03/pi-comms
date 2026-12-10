@@ -1,6 +1,6 @@
 {
   "name": "pi-comms",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": "Tran Hoang Nguyen",
   "repository": {
     "type": "git",
@@ -60,7 +60,7 @@
     }
   },
   "type": "module",
-  "description": "User-approved, exact-session Pi communication with human-first batching",
+  "description": "User-approved, exact-session communication across Pi and Antigravity sessions",
   "scripts": {
     "build": "node scripts/build.mjs",
     "verify": "node .github/scripts/release-utils.mjs selftest && npm run prepare:fixture && npm run build && npm run check && npm run check:agy && npm run check:boundaries && npm test && npm run test:original && npm run test:artifact",

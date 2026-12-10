@@ -29,6 +29,13 @@ import {
   type SessionRegistration,
 } from '../../transport/types.ts';
 import {
+  formatApproveNotice,
+  formatControlErrorNotice,
+  formatPeerListNotice,
+  formatRevokeNotice,
+  type HumanPeerSummary,
+} from './commands.ts';
+import {
   getConversationMetadata,
   injectAgentMessage,
   waitUntilConversationIdle,
@@ -112,6 +119,31 @@ export interface ToolResultEnvelope {
   text: string;
 }
 
+export interface HumanControlRequest {
+  kind: 'control_request';
+  requestId: string;
+  conversationId: string;
+  cwd?: string | null;
+  action: 'list_peers' | 'approve' | 'revoke';
+  onlyApproved?: boolean;
+  target?: string;
+  mode?: 'remembered' | 'session';
+  context?: string;
+}
+
+export interface HumanControlResponse {
+  ok: boolean;
+  notice: string;
+  peerId?: string;
+  peerName?: string;
+  mode?: 'remembered' | 'session' | 'none';
+  context?: string;
+  errorCode?: string;
+}
+
+const MAX_PAIR_CONTEXT_CHARS = 300;
+const DEFAULT_PAIR_CONTEXT = 'Approved via /comms-approve';
+
 function errorCode(error: unknown, fallback = 'TARGET_UNAVAILABLE'): string {
   const raw = error instanceof Error ? error.message : String(error);
   const match = /^([A-Z0-9_]+)(?::|$)/.exec(raw.trim());
@@ -126,7 +158,7 @@ function nextActionFor(code: string, convId: string | null): string {
       return 'Run /comms-connect first to opt this Antigravity conversation into pi-comms.';
     case 'CONTACT_NOT_APPROVED':
     case 'E_PAIR_NOT_APPROVED':
-      return `Open the target Pi session and run: /comms approve ${convId ?? '<this-session-id>'} (choose Allow & remember), then retry.`;
+      return `Run /comms-approve <peer-id|name> here in Antigravity (or /comms approve ${convId ?? '<this-session-id>'} in Pi), then retry.`;
     case 'E_CONVERSATION_FENCED':
       return 'This return handle belongs to an earlier cleared conversation; do not reuse old handles.';
     case 'BROKER_OUTDATED':
@@ -243,7 +275,7 @@ export class AgyCommsAdapter {
     if (id === this.boundConvId) {
       return this.currentName ?? id;
     }
-    return this.peerNames.get(id) ?? this.runtime?.approval(id)?.name ?? id;
+    return this.peerNames.get(id) ?? this.runtime?.approval(id)?.name ?? this.registry.get(id)?.name ?? id;
   }
 
   async handleHookEvent(ev: HookNotification): Promise<boolean> {
@@ -551,6 +583,11 @@ export class AgyCommsAdapter {
           this.asks?.end('disconnected');
           this.scheduleReconnect(convId);
           this.emitState();
+        }
+      });
+      candidate.on('session_joined', (peer: SessionInfo) => {
+        if (currentRuntime && this.runtime === currentRuntime && !this.stopped && peer.name) {
+          this.peerNames.set(peer.id, peer.name);
         }
       });
       candidate.on('presence_update', (peer: SessionInfo) => {
@@ -1235,7 +1272,9 @@ export class AgyCommsAdapter {
         throw new Error('CONTEXT_LOST');
       }
       if (!this.runtime.isApproved(to)) {
-        throw new Error(`CONTACT_NOT_APPROVED: peer ${this.displayName(to)} (${to}) is not approved`);
+        throw new Error(
+          `CONTACT_NOT_APPROVED: peer ${this.displayName(to)} (${to}) is not approved; ask the user to run /comms-approve ${to} (or /comms approve in Pi)`,
+        );
       }
     }
     return resolved;
@@ -1281,7 +1320,9 @@ export class AgyCommsAdapter {
           peerLabels: owner.peerLabels(id),
           presence: session ? 'online' : 'offline',
           ...peerActivity(session),
-          reason: approval ? 'approved exact-session contact' : 'approval required in Pi',
+          reason: approval
+            ? 'approved exact-session contact'
+            : 'approval required (/comms-approve <id> in Antigravity or /comms approve in Pi)',
           cwd: session?.cwd,
           lastActivity: session?.lastActivity,
         };
@@ -1491,6 +1532,354 @@ export class AgyCommsAdapter {
         },
       };
     });
+  }
+
+  async handleHumanControl(
+    req: HumanControlRequest,
+    shouldAbort?: () => boolean,
+  ): Promise<HumanControlResponse> {
+    if (this.stopped) {
+      return {
+        ok: false,
+        errorCode: 'CONTEXT_LOST',
+        notice: formatControlErrorNotice('Adapter stopped before handling command.'),
+      };
+    }
+    if (shouldAbort?.()) {
+      return {
+        ok: false,
+        errorCode: 'CONTROL_ABORTED',
+        notice: formatControlErrorNotice('Caller disconnected before handling command.'),
+      };
+    }
+
+    let convId: string;
+    try {
+      convId = assertConversationId(req.conversationId);
+    } catch {
+      return {
+        ok: false,
+        errorCode: 'INVALID_INPUT',
+        notice: formatControlErrorNotice('Invalid Antigravity conversation ID.'),
+      };
+    }
+
+    if (this.fencedConvIds.has(convId)) {
+      return {
+        ok: false,
+        errorCode: 'E_CONVERSATION_FENCED',
+        notice: formatControlErrorNotice(`Conversation ${convId} was fenced after /clear; run /comms-connect first.`),
+      };
+    }
+
+    if (this.boundConvId !== null && this.boundConvId !== convId) {
+      return {
+        ok: false,
+        errorCode: 'E_CONVERSATION_MISMATCH',
+        notice: formatControlErrorNotice(
+          `Active conversation mismatch (active=${this.boundConvId}, request=${convId}).`,
+        ),
+      };
+    }
+
+    if (!this.registry.isEnabled(convId)) {
+      return {
+        ok: false,
+        errorCode: 'OPT_IN_REQUIRED',
+        notice: formatControlErrorNotice('This conversation is not connected to pi-comms yet. Run /comms-connect first.'),
+      };
+    }
+
+    if (this.boundConvId === null) {
+      if (req.cwd?.trim()) {
+        this.defaultCwd = req.cwd.trim();
+      }
+      this.boundConvId = convId;
+      this.loadLocalConversation(convId);
+    }
+
+    const startGen = this.generation;
+    if (this.runtime?.holdReason()) {
+      return {
+        ok: false,
+        errorCode: 'RECOVERY_BLOCKED',
+        notice: formatControlErrorNotice(
+          `Local pi-comms store is held (${this.runtime.holdReason()}); resolve recovery before modifying contacts.`,
+        ),
+      };
+    }
+
+    try {
+      await this.ensureConnection();
+      if (shouldAbort?.()) {
+        throw new Error('CONTROL_ABORTED: caller disconnected before decision dispatch');
+      }
+      const owner = this.runtime;
+      if (
+        this.stopped ||
+        this.generation !== startGen ||
+        this.boundConvId !== convId ||
+        !owner ||
+        !this.client?.isConnected() ||
+        this.client.sessionId !== convId
+      ) {
+        throw new Error('CONTEXT_LOST: conversation state changed while connecting');
+      }
+
+      if (req.action === 'list_peers') {
+        return await this.humanListPeers(convId, owner, startGen, Boolean(req.onlyApproved), shouldAbort);
+      }
+      if (req.action === 'approve') {
+        return await this.humanApprovePair(convId, owner, startGen, req, shouldAbort);
+      }
+      if (req.action === 'revoke') {
+        return await this.humanRevokePair(convId, owner, startGen, req, shouldAbort);
+      }
+      throw new Error(`INVALID_INPUT: unsupported control action ${String(req.action)}`);
+    } catch (error) {
+      const code = errorCode(error, 'CONTROL_FAILED');
+      const raw = error instanceof Error ? error.message : String(error);
+      if (code === 'TARGET_UNAVAILABLE' && req.action === 'approve' && raw.includes('not connected')) {
+        return {
+          ok: false,
+          errorCode: code,
+          notice: formatControlErrorNotice(
+            `Peer ${req.target ?? ''} is not online on this broker. Connect it first (e.g. /comms-connect in Antigravity or start the Pi session), then retry /comms-approve.`,
+          ),
+        };
+      }
+      return {
+        ok: false,
+        errorCode: code,
+        notice: formatControlErrorNotice(raw),
+      };
+    }
+  }
+
+  private assertControlSessionActive(
+    convId: string,
+    owner: Runtime,
+    startGen: number,
+    shouldAbort?: () => boolean,
+  ): IntercomClient {
+    if (shouldAbort?.()) {
+      throw new Error('CONTROL_ABORTED: caller disconnected before decision dispatch');
+    }
+    if (
+      this.stopped ||
+      this.generation !== startGen ||
+      this.boundConvId !== convId ||
+      this.runtime !== owner ||
+      !this.client?.isConnected() ||
+      this.client.sessionId !== convId
+    ) {
+      throw new Error('CONTEXT_LOST: conversation state changed');
+    }
+    return this.client;
+  }
+
+  private async humanListPeers(
+    convId: string,
+    owner: Runtime,
+    startGen: number,
+    onlyApproved: boolean,
+    shouldAbort?: () => boolean,
+  ): Promise<HumanControlResponse> {
+    const client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
+    const live = (await client.listSessions()).filter((p) => p.id !== convId && isValidUuid(p.id));
+    this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
+    for (const peer of live) {
+      if (peer.name) this.peerNames.set(peer.id, peer.name);
+    }
+
+    const known = owner.known();
+    const ids = [...new Set([...known.map((p) => p.id), ...live.map((p) => p.id)])];
+    const peers: HumanPeerSummary[] = [];
+    for (const id of ids) {
+      const approval = known.find((p) => p.id === id);
+      if (onlyApproved && !approval) continue;
+      const session = live.find((p) => p.id === id);
+      peers.push({
+        id,
+        name: session?.name ?? this.displayName(id),
+        presence: session ? 'online' : 'offline',
+        approved: Boolean(approval),
+        remembered: approval?.remembered,
+        context: approval?.context ?? null,
+      });
+    }
+    peers.sort((a, b) => {
+      const rankA = a.presence === 'offline' ? 2 : a.approved ? 0 : 1;
+      const rankB = b.presence === 'offline' ? 2 : b.approved ? 0 : 1;
+      return rankA - rankB || a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+    });
+
+    const selfName = this.currentName ?? this.registry.get(convId)?.name ?? undefined;
+    return {
+      ok: true,
+      notice: formatPeerListNotice(peers, onlyApproved ? 'revoke' : 'approve', convId, selfName),
+    };
+  }
+
+  private async humanApprovePair(
+    convId: string,
+    owner: Runtime,
+    startGen: number,
+    req: HumanControlRequest,
+    shouldAbort?: () => boolean,
+  ): Promise<HumanControlResponse> {
+    const rawTarget = req.target?.trim() || '';
+    if (!rawTarget) {
+      throw new Error('PAIR_INVALID_DECISION: missing target peer ID or name');
+    }
+    const mode = req.mode ?? 'remembered';
+    if (mode !== 'remembered' && mode !== 'session') {
+      throw new Error(`PAIR_INVALID_DECISION: unsupported approval mode ${String(mode)}`);
+    }
+    const context = req.context?.trim() || DEFAULT_PAIR_CONTEXT;
+    if (context.length > MAX_PAIR_CONTEXT_CHARS) {
+      throw new Error(`PAIR_INVALID_DECISION: topic exceeds ${MAX_PAIR_CONTEXT_CHARS} characters`);
+    }
+
+    const peerId = await this.resolvePeer(rawTarget, convId, startGen);
+    if (peerId === convId) {
+      throw new Error('PAIR_INVALID_DECISION: cannot approve contact with your own session ID');
+    }
+
+    let client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
+    const live = (await client.listSessions()).filter((p) => p.id !== convId && isValidUuid(p.id));
+    client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
+    for (const peer of live) {
+      if (peer.name) this.peerNames.set(peer.id, peer.name);
+    }
+    const livePeer = live.find((p) => p.id === peerId);
+    const peerName = livePeer?.name ?? this.displayName(peerId);
+    if (peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
+
+    client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
+    const status = await this.dispatchPairDecision(client, peerId, mode, context);
+    this.assertControlSessionActive(convId, owner, startGen);
+
+    try {
+      owner.syncPairStatus(status, peerName);
+    } catch (error) {
+      this.quarantineHeldConnection(owner);
+      this.emitState();
+      throw error;
+    }
+
+    this.asks?.admit();
+    if (!this.busy && owner.eligible().length) {
+      this.scheduleFlush(150, 'immediate');
+    }
+    this.emitState();
+
+    const effectiveMode = status.mode === 'session' ? 'session' : 'remembered';
+    const effectiveContext = status.context ?? context;
+    return {
+      ok: true,
+      peerId,
+      peerName,
+      mode: effectiveMode,
+      context: effectiveContext,
+      notice: formatApproveNotice(peerName, peerId, effectiveMode, effectiveContext),
+    };
+  }
+
+  private async humanRevokePair(
+    convId: string,
+    owner: Runtime,
+    startGen: number,
+    req: HumanControlRequest,
+    shouldAbort?: () => boolean,
+  ): Promise<HumanControlResponse> {
+    const rawTarget = req.target?.trim() || '';
+    if (!rawTarget) {
+      throw new Error('PAIR_INVALID_DECISION: missing target peer ID or name');
+    }
+
+    let client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
+    const live = (await client.listSessions()).filter((p) => p.id !== convId && isValidUuid(p.id));
+    client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
+    for (const peer of live) {
+      if (peer.name) this.peerNames.set(peer.id, peer.name);
+    }
+
+    let peerId: string;
+    if (isValidUuid(rawTarget)) {
+      if (rawTarget === convId) {
+        throw new Error('PAIR_INVALID_DECISION: cannot revoke your own session ID');
+      }
+      peerId = rawTarget;
+    } else {
+      const candidates = new Map<string, string>();
+      for (const knownPeer of owner.known()) {
+        if (knownPeer.id !== convId) {
+          candidates.set(knownPeer.id, this.displayName(knownPeer.id));
+        }
+      }
+      const matches = [...candidates.entries()].filter(([, name]) => name === rawTarget);
+      if (matches.length > 1) {
+        throw new Error(
+          `AMBIGUOUS_PEER: ${matches.map(([id, name]) => `${name} · ${id}`).join('; ')}`,
+        );
+      }
+      if (!matches.length) {
+        throw new Error(
+          `TARGET_UNAVAILABLE: no approved peer named "${rawTarget}". Run /comms-revoke to list approved peer IDs.`,
+        );
+      }
+      peerId = matches[0]![0];
+    }
+
+    const liveMatch = live.find((p) => p.id === peerId);
+    const peerName = liveMatch?.name ?? this.displayName(peerId);
+    if (peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
+
+    client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
+    const status = await this.dispatchPairDecision(client, peerId, 'none', '');
+    this.assertControlSessionActive(convId, owner, startGen);
+
+    try {
+      owner.syncPairStatus(status, peerName);
+    } catch (error) {
+      this.quarantineHeldConnection(owner);
+      this.emitState();
+      throw error;
+    }
+
+    this.asks?.end('revoked', undefined, peerId);
+    this.emitState();
+
+    return {
+      ok: true,
+      peerId,
+      peerName,
+      mode: 'none',
+      notice: formatRevokeNotice(peerName, peerId),
+    };
+  }
+
+  private async dispatchPairDecision(
+    client: IntercomClient,
+    peerId: string,
+    mode: 'remembered' | 'session' | 'none',
+    context: string,
+  ): Promise<PairStatus> {
+    try {
+      return await client.decidePair(peerId, mode, context);
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      if (
+        raw === 'PAIR_DECISION_TIMEOUT' ||
+        /disconnect|closed|ended|EPIPE|ECONNRESET|socket/i.test(raw)
+      ) {
+        throw new Error(
+          `OUTCOME_UNKNOWN: lost broker acknowledgement after sending pair decision (${raw}). Run /comms-approve or /comms-revoke to check current approvals before retrying.`,
+        );
+      }
+      throw error;
+    }
   }
 
   async toolStatus(): Promise<ToolResultEnvelope> {

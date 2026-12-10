@@ -1,6 +1,6 @@
 ---
 name: comms-connect
-description: Connect this Antigravity session to pi-comms for bidirectional messaging with Pi sessions (and peer discovery across Pi and Antigravity sessions).
+description: Connect this Antigravity session to pi-comms for bidirectional messaging and discovery with Antigravity and Pi sessions.
 ---
 
 # Connect to pi-comms
@@ -20,4 +20,4 @@ In Antigravity CLI, `pi-comms` MCP tools live under server `"pi-comms_pi-comms"`
 3. Briefly tell the user:
    - Your bound `conversationId`
    - Exact observed status (`connected: true` only when verified via `comms_status`, otherwise FIFO bootstrap status only) and friendly peer name (mention `/rename <label>` if unnamed)
-   - Available peers if queried (without initiating any unsolicited messages unless asked).
+   - Available peers if queried, and that `/comms-approve <peer>` (or `/comms approve` in Pi) approves new contacts (without initiating any unsolicited messages unless asked).

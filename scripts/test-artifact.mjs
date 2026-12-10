@@ -35,7 +35,9 @@ try {
     'plugins/antigravity/dist/hook.js',
     'plugins/antigravity/dist/VERSION',
     'plugins/antigravity/dist/transport/broker/broker.js',
+    'plugins/antigravity/skills/comms-approve/SKILL.md',
     'plugins/antigravity/skills/comms-connect/SKILL.md',
+    'plugins/antigravity/skills/comms-revoke/SKILL.md',
     'plugins/antigravity/skills/pi-comms/SKILL.md',
     'THIRD-PARTY-NOTICES.md',
     'skills/pi-comms/SKILL.md',
@@ -151,6 +153,24 @@ try {
             assert.equal(msg.result.isError, false);
             const beforeOptIn = JSON.parse(msg.result.content[0].text);
             assert.equal(beforeOptIn.bootstrapCommand, null, 'bootstrapCommand must stay hidden before opt-in');
+            const hookApproveBeforeOptIn = JSON.parse(
+              execFileSync(process.execPath, ['./dist/hook.js'], {
+                cwd: copiedPluginDir,
+                env: standaloneEnv,
+                input: JSON.stringify({
+                  hookEventName: 'PreInvocation',
+                  conversationId: convId,
+                  invocationNum: 0,
+                  lastUserInput: '/comms-approve',
+                }),
+                encoding: 'utf8',
+              }),
+            );
+            assert.equal(hookApproveBeforeOptIn.terminationBehavior, 'terminate');
+            assert.match(
+              String(hookApproveBeforeOptIn.injectSteps?.[0]?.errorMessage?.userMessage ?? ''),
+              /Run \/comms-connect first/,
+            );
             const hookConnect = execFileSync(process.execPath, ['./dist/hook.js'], {
               cwd: copiedPluginDir,
               env: standaloneEnv,
@@ -203,6 +223,24 @@ try {
             }
             assert.equal(connectedStatus.enabled, true);
             assert.equal(connectedStatus.hasLiveCreds, true);
+            const hookApproveList = JSON.parse(
+              execFileSync(process.execPath, ['./dist/hook.js'], {
+                cwd: copiedPluginDir,
+                env: standaloneEnv,
+                input: JSON.stringify({
+                  hookEventName: 'PreInvocation',
+                  conversationId: convId,
+                  invocationNum: 0,
+                  lastUserInput: '/comms-approve',
+                }),
+                encoding: 'utf8',
+              }),
+            );
+            assert.equal(hookApproveList.terminationBehavior, 'terminate');
+            assert.match(
+              String(hookApproveList.injectSteps?.[0]?.errorMessage?.userMessage ?? ''),
+              /No other peers connected or known/,
+            );
             connectedObserved = true;
             mcpProc.stdin.end();
           }
@@ -253,7 +291,7 @@ assert.equal(packageResult.extensions.length, 1, 'package root must expose the e
 const discovered = packageLoader.getSkills();
 assert.deepEqual(discovered.diagnostics.filter(d => d.type === 'error'), [], 'skill discovery must have no errors');
 assert.deepEqual(discovered.skills.map(s => s.filePath), [${JSON.stringify(join(installed, 'skills/pi-comms/SKILL.md'))}], 'installed package must expose only skills/pi-comms/SKILL.md to Pi');
-assert.match(readFileSync(discovered.skills[0].filePath, 'utf8'), /# Communicate with Pi colleagues/);
+assert.match(readFileSync(discovered.skills[0].filePath, 'utf8'), /# Communicate with colleagues/);
 console.log('Installed package advertises pi-comms skill through Pi resource loader');`;
   const file = join(root, 'probe.mjs'); writeFileSync(file, probe);
   execFileSync(process.execPath, [file], { env: { ...process.env, PI_CODING_AGENT_DIR: join(root, 'agent') }, stdio: 'inherit' });
