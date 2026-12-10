@@ -137,10 +137,10 @@ export const BOOTSTRAP_SCRIPT_SOURCE = `import fs from "node:fs";
 const fifoPath = process.argv[2] || "";
 const conversationId = process.env.ANTIGRAVITY_CONVERSATION_ID || "";
 const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || "";
-const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || "";
+const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN ?? "";
 const agentapiExe = process.env.ANTIGRAVITY_AGENTAPI_EXE || "";
 
-if (!fifoPath || !conversationId || !lsAddress || !csrfToken) {
+if (!fifoPath || !conversationId || !lsAddress) {
   console.error(JSON.stringify({
     ok: false,
     error: "MISSING_BOOTSTRAP_CONTEXT",

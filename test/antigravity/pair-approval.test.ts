@@ -215,7 +215,11 @@ function createMcpNode(agentDir: string, brokerDir: string, runParent: string): 
     status,
     runHook,
     getStderr: () => stderrText,
-    bootConversation: async (convId: string, lsAddress: string, opts: { name?: string } = {}) => {
+    bootConversation: async (
+      convId: string,
+      lsAddress: string,
+      opts: { name?: string; csrfToken?: string } = {},
+    ) => {
       await init();
       await runHook({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot });
       await runHook({
@@ -233,7 +237,7 @@ function createMcpNode(agentDir: string, brokerDir: string, runParent: string): 
           ...(opts.name ? { PI_COMMS_AGY_NAME: opts.name } : {}),
           ANTIGRAVITY_CONVERSATION_ID: convId,
           ANTIGRAVITY_LS_ADDRESS: lsAddress,
-          ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
+          ANTIGRAVITY_CSRF_TOKEN: opts.csrfToken ?? 'test-csrf',
         },
         encoding: 'utf8',
       });
@@ -440,18 +444,41 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   assert.match(unapprovedSend.text, /CONTACT_NOT_APPROVED/);
   assert.match(unapprovedSend.text, /\/comms-approve/);
 
-  // 3. Bare /comms-approve lists AGY B without setting busy=true or writing hook-events.jsonl.
-  const listApproveHook = await nodeA.runHook({
-    hookEventName: 'PreInvocation',
-    conversationId: convA,
-    invocationNum: 0,
-    lastUserInput: '/pi-comms:comms-approve',
-    cwd: repoRoot,
-  });
-  assert.equal(listApproveHook.parsed.terminationBehavior, 'terminate');
-  const listText = String(listApproveHook.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? '');
-  assert.match(listText, /AGY Peer B/);
-  assert.match(listText, /not approved/);
+  // 3. Bare /comms-approve lists AGY B without setting busy=true or writing hook-events.jsonl,
+  //    and sorts named peers ahead of unnamed UUID peers (also verifying empty ANTIGRAVITY_CSRF_TOKEN for Orca).
+  const unnamedId = '00000000-0000-4000-8000-000000000001';
+  const lsUnnamed = await startFakeLs(() => ({ title: '', runState: 'RUN_STATE_IDLE' }));
+  const unnamedNode = createMcpNode(agentDir, brokerDir, join(shortRunRoot, 'runUnnamed'));
+  try {
+    await unnamedNode.bootConversation(unnamedId, lsUnnamed.lsAddress, { csrfToken: '' });
+    assert.equal((await unnamedNode.status()).hasLiveCreds, true);
+
+    const listApproveHook = await nodeA.runHook({
+      hookEventName: 'PreInvocation',
+      conversationId: convA,
+      invocationNum: 0,
+      lastUserInput: '/pi-comms:comms-approve',
+      cwd: repoRoot,
+    });
+    assert.equal(listApproveHook.parsed.terminationBehavior, 'terminate');
+    const listText = String(listApproveHook.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? '');
+    assert.match(listText, /AGY Peer B/);
+    assert.match(listText, /not approved/);
+    assert.ok(
+      listText.indexOf('AGY Peer B') < listText.indexOf(unnamedId),
+      `named peer should sort before unnamed UUID in /comms-approve listing:\n${listText}`,
+    );
+
+    const peersOut = await nodeA.callTool('comms_peers', {});
+    assert.equal(peersOut.isError, false);
+    assert.ok(
+      peersOut.text.indexOf('AGY Peer B') < peersOut.text.indexOf(unnamedId),
+      `named peer should sort before unnamed UUID in comms_peers:\n${peersOut.text}`,
+    );
+  } finally {
+    await unnamedNode.stop();
+    await lsUnnamed.close();
+  }
   assert.equal((await nodeA.status()).busy, false);
 
   // Hook-events log must never persist control_request records.
@@ -565,7 +592,7 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   assert.equal(abortedResp.errorCode, 'CONTROL_ABORTED');
   await abortAdapter.stop();
 
-  // Self-approval fails cleanly.
+  // Self-approval (by UUID or own friendly name) and self-revoke fail cleanly.
   const selfApprove = await nodeA.runHook({
     hookEventName: 'PreInvocation',
     conversationId: convA,
@@ -575,6 +602,26 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   });
   assert.equal(selfApprove.parsed.terminationBehavior, 'terminate');
   assert.match(selfApprove.parsed.injectSteps[0].errorMessage.userMessage, /PAIR_INVALID_DECISION|own session/i);
+
+  const selfNameApprove = await nodeA.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convA,
+    invocationNum: 0,
+    lastUserInput: '/comms-approve "AGY Lead"',
+    cwd: repoRoot,
+  });
+  assert.equal(selfNameApprove.parsed.terminationBehavior, 'terminate');
+  assert.match(selfNameApprove.parsed.injectSteps[0].errorMessage.userMessage, /is this session/);
+
+  const selfNameRevoke = await nodeA.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convA,
+    invocationNum: 0,
+    lastUserInput: '/comms-revoke "AGY Lead"',
+    cwd: repoRoot,
+  });
+  assert.equal(selfNameRevoke.parsed.terminationBehavior, 'terminate');
+  assert.match(selfNameRevoke.parsed.injectSteps[0].errorMessage.userMessage, /is this session/);
 
   // 5. Real /comms-approve from AGY A defaults to remembered and unlocks BOTH sides!
   const approveHook = await nodeA.runHook({

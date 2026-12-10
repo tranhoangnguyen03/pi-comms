@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.1] - 2026-12-10
+
+- Allow empty `ANTIGRAVITY_CSRF_TOKEN` in Antigravity `bootstrap.mjs` and `mcp.js` credential validation so Orca GUI sessions can `/comms-connect` alongside terminal `agy`.
+- Sort named peers ahead of unnamed UUID sessions in `/comms-approve`, `/comms-revoke`, and `comms_peers` listings.
+- Return clear `PAIR_INVALID_DECISION` errors when `/comms-approve` or `/comms-revoke` targets this session's own friendly name.
+
 ## [0.4.0] - 2026-12-10
 
 - Add human-only `/comms-approve` and `/comms-revoke` slash commands in the Antigravity plugin so `agy ↔ agy` (standalone with no Pi required) and `agy ↔ pi` sessions can approve and revoke exact pairs directly without adding any model-callable approval/revocation MCP tool.
