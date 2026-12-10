@@ -169,7 +169,7 @@ try {
             assert.equal(hookApproveBeforeOptIn.terminationBehavior, 'terminate');
             assert.match(
               String(hookApproveBeforeOptIn.injectSteps?.[0]?.errorMessage?.userMessage ?? ''),
-              /Run \/comms-connect first/,
+              /Run \/pi-comms:comms-connect first/,
             );
             const hookConnect = execFileSync(process.execPath, ['./dist/hook.js'], {
               cwd: copiedPluginDir,

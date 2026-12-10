@@ -1092,13 +1092,13 @@ test('paths, store, and CLI installer security boundaries', async (t) => {
     env: { ...secEnv, PI_COMMS_AGY_BIN: argRecorder, OUT_ARGS: outArgsPath },
   });
   const captured = JSON.parse(readFileSync(outArgsPath, 'utf8')) as string[];
-  assert.deepEqual(captured, ['-i', '/comms-connect', '--name', 'literal-after-dashdash']);
+  assert.deepEqual(captured, ['-i', '/pi-comms:comms-connect', '--name', 'literal-after-dashdash']);
 
   await execFileAsync(process.execPath, [builtCliPath, '--initial-prompt=-bullet'], {
     env: { ...secEnv, PI_COMMS_AGY_BIN: argRecorder, OUT_ARGS: outArgsPath },
   });
   const capturedDashPrompt = JSON.parse(readFileSync(outArgsPath, 'utf8')) as string[];
-  assert.deepEqual(capturedDashPrompt, ['-i', '/comms-connect\n\n-bullet']);
+  assert.deepEqual(capturedDashPrompt, ['-i', '/pi-comms:comms-connect\n\n-bullet']);
 });
 
 test('Round 2 fixes: claim reload prevents duplicate resume, non-UUID pair_update ignored, outbound hold quarantines, structured/NUL bounded, backoff preserved, and lost /clear IPC reconciled', async (t) => {

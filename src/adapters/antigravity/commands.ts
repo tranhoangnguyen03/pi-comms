@@ -14,9 +14,9 @@ export interface HumanPeerSummary {
   context?: string | null;
 }
 
-const APPROVE_USAGE = 'Usage: /comms-approve <peer-id|name> [--session|--remember] [topic]';
-const REVOKE_USAGE = 'Usage: /comms-revoke <peer-id|name>';
-const DEFAULT_APPROVE_CONTEXT = 'Approved via /comms-approve';
+const APPROVE_USAGE = 'Usage: /pi-comms:comms-approve <peer-id|name> [--session|--remember] [topic]';
+const REVOKE_USAGE = 'Usage: /pi-comms:comms-revoke <peer-id|name>';
+const DEFAULT_APPROVE_CONTEXT = 'Approved via /pi-comms:comms-approve';
 const MAX_PAIR_CONTEXT_CHARS = 300;
 
 const APPROVE_CMD_RE = /^\/(?:pi-comms:)?comms-approve(?:\s+([\s\S]*))?$/i;
@@ -242,7 +242,7 @@ export function formatPeerListNotice(
   const selfLabel = selfName && selfName !== selfId ? `${selfName} (${selfId})` : selfId;
   if (mode === 'approve') {
     if (!peers.length) {
-      return `[pi-comms] No other peers connected or known for ${selfLabel}. Start another Pi or Antigravity session on the same broker, then run /comms-approve <peer-id|name> [--session] [topic].`;
+      return `[pi-comms] No other peers connected or known for ${selfLabel}. Start another Pi or Antigravity session on the same broker, then run /pi-comms:comms-approve <peer-id|name> [--session] [topic].`;
     }
     const lines = [
       `[pi-comms] Peers visible to ${selfLabel}:`,
@@ -254,7 +254,7 @@ export function formatPeerListNotice(
         const topic = peer.approved && peer.context ? ` · topic="${peer.context}"` : '';
         return `${idx + 1}. ${display} · ${peer.presence} · ${consent}${topic}`;
       }),
-      `Run: /comms-approve <peer-id|name> [--session] [topic] (default persists across restarts; e.g. /comms-approve ${peerArgToken(peers[0]!)})`,
+      `Run: /pi-comms:comms-approve <peer-id|name> [--session] [topic] (default persists across restarts; e.g. /pi-comms:comms-approve ${peerArgToken(peers[0]!)})`,
     ];
     return lines.join('\n');
   }
@@ -269,7 +269,7 @@ export function formatPeerListNotice(
       const scope = peer.remembered ? 'remembered' : 'session';
       return `${idx + 1}. ${display} · ${peer.presence} · ${scope}`;
     }),
-    `Run: /comms-revoke <peer-id|name> (e.g. /comms-revoke ${peerArgToken(peers[0]!)})`,
+    `Run: /pi-comms:comms-revoke <peer-id|name> (e.g. /pi-comms:comms-revoke ${peerArgToken(peers[0]!)})`,
   ];
   return lines.join('\n');
 }

@@ -402,7 +402,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'comms_peers',
     description:
-      'Discover exact pi-comms colleagues (Pi and Antigravity sessions; approve via /comms-approve in Antigravity or /comms approve in Pi). Approved online peers first; discovery sends nothing.',
+      'Discover exact pi-comms colleagues (Pi and Antigravity sessions; approve via /pi-comms:comms-approve in Antigravity or /comms approve in Pi). Approved online peers first; discovery sends nothing.',
     inputSchema: PeersInput,
   },
   {

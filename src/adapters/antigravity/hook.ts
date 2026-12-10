@@ -5,8 +5,10 @@ import {
   constants,
   existsSync,
   fchmodSync,
+  fstatSync,
   openSync,
   readFileSync,
+  readSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -29,10 +31,14 @@ interface HookInput {
   hookEventName?: string;
   conversationId?: string;
   invocationNum?: number;
+  initialNumSteps?: number;
   lastUserInput?: string;
+  transcriptPath?: string;
   cwd?: string;
   terminationReason?: string;
 }
+
+type NoticeTone = 'success' | 'info' | 'error';
 
 interface McpStateSnapshot {
   conversationId?: string | null;
@@ -135,16 +141,133 @@ function sendIpcControlRequest(
   });
 }
 
-// Empirically verified on agy 1.5.27: systemMessage without metadata is hidden in TUI
-// and systemMessage.metadata string maps panic in proto_utils.go scrubMessage;
+const TRANSCRIPT_TAIL_WINDOWS = [64 * 1024, 512 * 1024, 4 * 1024 * 1024] as const;
+
+function shouldUseCliAnsi(transcriptPath?: string): boolean {
+  return (
+    typeof transcriptPath === 'string' &&
+    /(?:^|[/\\])antigravity-cli[/\\]/.test(transcriptPath) &&
+    !process.env.NO_COLOR
+  );
+}
+
+function styleCliNotice(text: string, tone: NoticeTone): string {
+  if (tone === 'success') {
+    return text
+      .split('\n')
+      .map((line, i) => `\x1b[32m${i === 0 ? '✓ ' : ''}${line}\x1b[0m`)
+      .join('\n');
+  }
+  if (tone === 'info') {
+    return text
+      .split('\n')
+      .map((line) => `\x1b[0m${line.replace(/\bapproved \([^)]+\)/, (m) => `\x1b[32m${m}\x1b[0m`)}\x1b[0m`)
+      .join('\n');
+  }
+  return text;
+}
+
+// Empirically verified on agy 1.5.27-1.5.28: systemMessage without metadata is hidden in TUI
+// and systemMessage.metadata still panics in Go proto unmarshaling (including string values);
 // errorMessage.userMessage + terminationBehavior:"terminate" renders inline cleanly with 0 LLM calls.
-function formatPreInvocationNotice(text: string): string {
+// In antigravity-cli, ANSI escapes pass through cleanly across wrapped lines.
+function formatPreInvocationNotice(text: string, tone: NoticeTone, transcriptPath?: string): string {
+  const userMessage = shouldUseCliAnsi(transcriptPath) ? styleCliNotice(text, tone) : text;
   return (
     JSON.stringify({
-      injectSteps: [{ errorMessage: { userMessage: text } }],
+      injectSteps: [{ errorMessage: { userMessage } }],
       terminationBehavior: 'terminate',
     }) + '\n'
   );
+}
+
+interface TranscriptStepSummary {
+  step_index?: unknown;
+  type?: unknown;
+  source?: unknown;
+}
+
+/**
+ * Antigravity wakes via `agentapi send-message` leave `lastUserInput` pointing at
+ * the earlier human prompt with `invocationNum === 0`. Confirm the step right before
+ * this invocation is an explicit human input so stale slash commands never loop.
+ */
+function isFreshHumanCommandTurn(input: HookInput): boolean {
+  if (typeof input.transcriptPath !== 'string' || !input.transcriptPath.trim()) {
+    return true;
+  }
+  const transcriptPath = input.transcriptPath.trim();
+  const targetStepIdx =
+    typeof input.initialNumSteps === 'number' &&
+    Number.isInteger(input.initialNumSteps) &&
+    input.initialNumSteps > 0
+      ? input.initialNumSteps - 1
+      : null;
+
+  let fd: number | null = null;
+  try {
+    fd = openSync(transcriptPath, constants.O_RDONLY);
+    const stat = fstatSync(fd);
+    const fileSize = stat.size;
+    if (fileSize <= 0) return false;
+
+    for (const winSize of TRANSCRIPT_TAIL_WINDOWS) {
+      const readLen = Math.min(fileSize, winSize);
+      const offset = fileSize - readLen;
+      const buf = Buffer.allocUnsafe(readLen);
+      let filled = 0;
+      while (filled < readLen) {
+        const n = readSync(fd, buf, filled, readLen - filled, offset + filled);
+        if (n <= 0) break;
+        filled += n;
+      }
+      if (filled <= 0) return false;
+
+      let slice = buf.subarray(0, filled);
+      if (offset > 0) {
+        const firstNl = slice.indexOf(0x0a);
+        slice = firstNl === -1 ? Buffer.alloc(0) : slice.subarray(firstNl + 1);
+      }
+
+      const lines = slice.toString('utf8').split(/\r?\n/);
+      let sawOlderStep = false;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i]!.trim();
+        if (!line) continue;
+        let parsed: TranscriptStepSummary;
+        try {
+          parsed = JSON.parse(line) as TranscriptStepSummary;
+        } catch {
+          continue;
+        }
+        if (targetStepIdx === null) {
+          return parsed.type === 'USER_INPUT' && parsed.source === 'USER_EXPLICIT';
+        }
+        if (typeof parsed.step_index === 'number') {
+          if (parsed.step_index === targetStepIdx) {
+            return parsed.type === 'USER_INPUT' && parsed.source === 'USER_EXPLICIT';
+          }
+          if (parsed.step_index < targetStepIdx) {
+            sawOlderStep = true;
+            break;
+          }
+        }
+      }
+
+      if (sawOlderStep || offset === 0) {
+        return false;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
 }
 
 function readMcpState(mcpStatePath: string): McpStateSnapshot | null {
@@ -215,9 +338,11 @@ async function main() {
 
   if (hookEventName === 'PreInvocation') {
     const cmd = parseHumanPairCommand(lastUserInput, input.invocationNum);
-    if (cmd) {
+    if (cmd && isFreshHumanCommandTurn(input)) {
       if (cmd.kind === 'error') {
-        process.stdout.write(formatPreInvocationNotice(formatControlErrorNotice(cmd.message)));
+        process.stdout.write(
+          formatPreInvocationNotice(formatControlErrorNotice(cmd.message), 'error', input.transcriptPath),
+        );
         return;
       }
       const controlReq =
@@ -265,15 +390,23 @@ async function main() {
         outcome.resp.requestId === controlReq.requestId &&
         typeof outcome.resp.notice === 'string'
       ) {
-        process.stdout.write(formatPreInvocationNotice(outcome.resp.notice));
+        const tone: NoticeTone =
+          outcome.resp.ok === true
+            ? cmd.kind === 'approve_list' || cmd.kind === 'revoke_list'
+              ? 'info'
+              : 'success'
+            : 'error';
+        process.stdout.write(formatPreInvocationNotice(outcome.resp.notice, tone, input.transcriptPath));
         return;
       }
       if (outcome.status === 'unavailable') {
         process.stdout.write(
           formatPreInvocationNotice(
             formatControlErrorNotice(
-              'pi-comms MCP server is not running for this session yet. Run /comms-connect first (or retry on the next turn).',
+              'pi-comms MCP server is not running for this session yet. Run /pi-comms:comms-connect first (or retry on the next turn).',
             ),
+            'error',
+            input.transcriptPath,
           ),
         );
         return;
@@ -281,8 +414,10 @@ async function main() {
       process.stdout.write(
         formatPreInvocationNotice(
           formatControlErrorNotice(
-            'Timed out or lost connection waiting for pi-comms MCP server after sending the request. Run /comms-approve or /comms-revoke to check current approvals before retrying.',
+            'Timed out or lost connection waiting for pi-comms MCP server after sending the request. Run /pi-comms:comms-approve or /pi-comms:comms-revoke to check current approvals before retrying.',
           ),
+          'error',
+          input.transcriptPath,
         ),
       );
       return;

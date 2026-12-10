@@ -99,7 +99,7 @@ interface McpNodeHandle {
   listTools: () => Promise<string[]>;
   callTool: (name: string, args?: Record<string, unknown>) => Promise<{ isError: boolean; text: string }>;
   status: () => Promise<any>;
-  runHook: (stdinObj: unknown) => Promise<{ stdout: string; stderr: string; code: number | null; parsed: any }>;
+  runHook: (stdinObj: unknown, extraEnv?: Record<string, string>) => Promise<{ stdout: string; stderr: string; code: number | null; parsed: any }>;
   bootConversation: (convId: string, lsAddress: string, opts?: { name?: string }) => Promise<void>;
   getStderr: () => string;
   stop: () => Promise<void>;
@@ -160,10 +160,10 @@ function createMcpNode(agentDir: string, brokerDir: string, runParent: string): 
     return responses.get(id);
   };
 
-  const runHook = (stdinObj: unknown) =>
+  const runHook = (stdinObj: unknown, extraEnv?: Record<string, string>) =>
     new Promise<{ stdout: string; stderr: string; code: number | null; parsed: any }>((resolveHook, rejectHook) => {
       const child = spawn(process.execPath, [builtHookPath], {
-        env,
+        env: extraEnv ? { ...env, ...extraEnv } : env,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       let stdout = '';
@@ -288,7 +288,7 @@ test('parseHumanPairCommand: flags, quoting, limits, invocationNum gate, and inj
     kind: 'approve',
     target: 'worker-1',
     mode: 'remembered',
-    context: 'Approved via /comms-approve',
+    context: 'Approved via /pi-comms:comms-approve',
   });
   assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1 check auth retries', 0), {
     kind: 'approve',
@@ -428,7 +428,7 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   });
   assert.equal(preOptInApprove.code, 0);
   assert.equal(preOptInApprove.parsed.terminationBehavior, 'terminate');
-  assert.match(preOptInApprove.parsed.injectSteps[0].errorMessage.userMessage, /Run \/comms-connect first/);
+  assert.match(preOptInApprove.parsed.injectSteps[0].errorMessage.userMessage, /Run \/pi-comms:comms-connect first/);
 
   // Boot both AGY A and AGY B via real /comms-connect bootstrap flow.
   await nodeA.bootConversation(convA, ls.lsAddress);
@@ -442,7 +442,7 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   });
   assert.equal(unapprovedSend.isError, true);
   assert.match(unapprovedSend.text, /CONTACT_NOT_APPROVED/);
-  assert.match(unapprovedSend.text, /\/comms-approve/);
+  assert.match(unapprovedSend.text, /\/pi-comms:comms-approve/);
 
   // 3. Bare /comms-approve lists AGY B without setting busy=true or writing hook-events.jsonl,
   //    and sorts named peers ahead of unnamed UUID peers (also verifying empty ANTIGRAVITY_CSRF_TOKEN for Orca).
@@ -881,4 +881,224 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   });
   assert.equal(fencedApprove.parsed.terminationBehavior, 'terminate');
   assert.match(String(fencedApprove.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''), /E_CONVERSATION_FENCED|fenced/i);
+});
+
+test('PreInvocation stale lastUserInput wake-loop prevention, antigravity-cli ANSI styling, and Orca/NO_COLOR gating', async (t) => {
+  const agentDir = join(root, `agent-loop-${randomUUID()}`);
+  const brokerDir = join(shortRunRoot, `bl-${randomUUID().slice(0, 8)}`);
+  mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+  mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
+
+  t.after(() => {
+    try {
+      const pid = Number(readFileSync(join(brokerDir, 'broker.pid'), 'utf8').trim());
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGTERM');
+    } catch {}
+  });
+
+  const convLead = randomUUID();
+  const convPeer = randomUUID();
+  const ls = await startFakeLs((convId) =>
+    convId === convLead ? { title: 'Loop Lead', runState: 'RUN_STATE_IDLE' } : { title: 'Loop Peer', runState: 'RUN_STATE_IDLE' },
+  );
+  t.after(async () => {
+    await ls.close();
+  });
+
+  const nodeLead = createMcpNode(agentDir, brokerDir, join(shortRunRoot, 'runLoopLead'));
+  const nodePeer = createMcpNode(agentDir, brokerDir, join(shortRunRoot, 'runLoopPeer'));
+  t.after(async () => {
+    await nodeLead.stop();
+    await nodePeer.stop();
+  });
+
+  await nodeLead.bootConversation(convLead, ls.lsAddress);
+  await nodePeer.bootConversation(convPeer, ls.lsAddress);
+
+  const cliTranscriptDir = join(root, 'antigravity-cli', 'brain', convLead);
+  mkdirSync(cliTranscriptDir, { recursive: true });
+  const cliTranscriptPath = join(cliTranscriptDir, 'transcript_full.jsonl');
+
+  // Step 0: fresh explicit human turn runs /pi-comms:comms-approve <convPeer>
+  writeFileSync(
+    cliTranscriptPath,
+    JSON.stringify({
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      content: `/pi-comms:comms-approve ${convPeer}`,
+    }) + '\n',
+  );
+
+  const approveCli = await nodeLead.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convLead,
+    invocationNum: 0,
+    initialNumSteps: 1,
+    lastUserInput: `/pi-comms:comms-approve ${convPeer}`,
+    transcriptPath: cliTranscriptPath,
+    cwd: repoRoot,
+  });
+  assert.equal(approveCli.parsed.terminationBehavior, 'terminate');
+  const approveText = String(approveCli.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? '');
+  assert.ok(approveText.startsWith('\x1b[32m✓ [pi-comms] Approved contact: Loop Peer'), `unexpected approve ANSI: ${JSON.stringify(approveText)}`);
+  assert.ok(approveText.endsWith('\x1b[0m'));
+  await nodeLead.runHook({ hookEventName: 'Stop', conversationId: convLead, terminationReason: 'TERMINAL_CUSTOM_HOOK', cwd: repoRoot });
+  await waitFor(async () => (await nodeLead.status()).busy === false, 3000, 'idle after approve');
+
+  // Step 1: injected error step recorded; simulated incoming agentapi send-message wake arrives with stale lastUserInput
+  writeFileSync(
+    cliTranscriptPath,
+    JSON.stringify({ step_index: 1, source: 'SYSTEM_SDK', type: 'ERROR_MESSAGE', error: approveText }) + '\n',
+    { flag: 'a' },
+  );
+  const wakeAfterApprove = await nodeLead.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convLead,
+    invocationNum: 0,
+    initialNumSteps: 2,
+    lastUserInput: `/pi-comms:comms-approve ${convPeer}`,
+    transcriptPath: cliTranscriptPath,
+    cwd: repoRoot,
+  });
+  assert.deepEqual(wakeAfterApprove.parsed, {}, 'stale lastUserInput on incoming send-message wake must pass through without terminating');
+  await waitFor(async () => (await nodeLead.status()).busy === true, 3000, 'adapter marks busy=true on wake');
+  await nodeLead.runHook({ hookEventName: 'Stop', conversationId: convLead, terminationReason: 'NO_TOOL_CALL', cwd: repoRoot });
+  await waitFor(async () => (await nodeLead.status()).busy === false, 3000, 'idle after wake Stop');
+
+  // Step 2: subsequent fresh USER_EXPLICIT USER_INPUT intercepts cleanly again
+  writeFileSync(
+    cliTranscriptPath,
+    JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: `/pi-comms:comms-approve ${convPeer}` }) + '\n',
+    { flag: 'a' },
+  );
+  const freshFollowUp = await nodeLead.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convLead,
+    invocationNum: 0,
+    initialNumSteps: 3,
+    lastUserInput: `/pi-comms:comms-approve ${convPeer}`,
+    transcriptPath: cliTranscriptPath,
+    cwd: repoRoot,
+  });
+  assert.equal(freshFollowUp.parsed.terminationBehavior, 'terminate');
+
+  // Progressive >64 KiB tail window still finds a large fresh human step at initialNumSteps - 1
+  writeFileSync(
+    cliTranscriptPath,
+    JSON.stringify({
+      step_index: 3,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      content: `/pi-comms:comms-approve ${convPeer} ${'t'.repeat(280)}`,
+      pad: 'x'.repeat(72 * 1024),
+    }) + '\n',
+    { flag: 'a' },
+  );
+  const largeStepHook = await nodeLead.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convLead,
+    invocationNum: 0,
+    initialNumSteps: 4,
+    lastUserInput: `/pi-comms:comms-approve ${convPeer} check`,
+    transcriptPath: cliTranscriptPath,
+    cwd: repoRoot,
+  });
+  assert.equal(largeStepHook.parsed.terminationBehavior, 'terminate');
+
+  // Nonexistent transcriptPath fails safe by letting PreInvocation pass through ({})
+  const missingTranscript = await nodeLead.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convLead,
+    invocationNum: 0,
+    initialNumSteps: 1,
+    lastUserInput: `/pi-comms:comms-approve ${convPeer}`,
+    transcriptPath: join(cliTranscriptDir, 'missing-transcript.jsonl'),
+    cwd: repoRoot,
+  });
+  assert.deepEqual(missingTranscript.parsed, {});
+  await nodeLead.runHook({ hookEventName: 'Stop', conversationId: convLead, terminationReason: 'NO_TOOL_CALL', cwd: repoRoot });
+
+  // ANSI list formatting: neutral \x1b[0m lines with green highlight on approved status
+  const listCli = await nodeLead.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convLead,
+    invocationNum: 0,
+    initialNumSteps: 4,
+    lastUserInput: '/pi-comms:comms-approve',
+    transcriptPath: cliTranscriptPath,
+    cwd: repoRoot,
+  });
+  assert.equal(listCli.parsed.terminationBehavior, 'terminate');
+  const listCliText = String(listCli.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? '');
+  for (const line of listCliText.split('\n')) {
+    assert.ok(line.startsWith('\x1b[0m'), `expected neutral line start in ${JSON.stringify(line)}`);
+    assert.ok(line.endsWith('\x1b[0m'), `expected reset line end in ${JSON.stringify(line)}`);
+  }
+  assert.ok(listCliText.includes('\x1b[32mapproved (remembered)\x1b[0m'), `expected green approved highlight in ${JSON.stringify(listCliText)}`);
+
+  // Errors (syntax, unknown target, self-name) must stay plain red (no ANSI escapes)
+  for (const errCmd of ['/pi-comms:comms-approve --bogus', '/pi-comms:comms-approve nonexistent-peer', '/pi-comms:comms-approve "Loop Lead"']) {
+    const errRes = await nodeLead.runHook({
+      hookEventName: 'PreInvocation',
+      conversationId: convLead,
+      invocationNum: 0,
+      initialNumSteps: 4,
+      lastUserInput: errCmd,
+      transcriptPath: cliTranscriptPath,
+      cwd: repoRoot,
+    });
+    assert.equal(errRes.parsed.terminationBehavior, 'terminate');
+    const errMsg = String(errRes.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? '');
+    assert.equal(errMsg.includes('\x1b['), false, `error notice should not contain ANSI codes: ${JSON.stringify(errMsg)}`);
+  }
+
+  // NO_COLOR=1 disables ANSI escapes even under antigravity-cli
+  const noColorRes = await nodeLead.runHook(
+    {
+      hookEventName: 'PreInvocation',
+      conversationId: convLead,
+      invocationNum: 0,
+      initialNumSteps: 4,
+      lastUserInput: `/pi-comms:comms-approve ${convPeer}`,
+      transcriptPath: cliTranscriptPath,
+      cwd: repoRoot,
+    },
+    { NO_COLOR: '1' },
+  );
+  assert.equal(noColorRes.parsed.terminationBehavior, 'terminate');
+  const noColorText = String(noColorRes.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? '');
+  assert.equal(noColorText.includes('\x1b['), false, `NO_COLOR=1 must strip ANSI: ${JSON.stringify(noColorText)}`);
+
+  // Orca GUI transcriptPath emits plain text without ANSI escapes for both approve and peer list
+  const orcaDir = join(root, 'orca', 'agy-sessions', convLead);
+  mkdirSync(orcaDir, { recursive: true });
+  const orcaTranscriptPath = join(orcaDir, 'transcript_full.jsonl');
+  writeFileSync(
+    orcaTranscriptPath,
+    JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '/comms-approve' }) + '\n',
+  );
+  const orcaApprove = await nodeLead.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convLead,
+    invocationNum: 0,
+    initialNumSteps: 1,
+    lastUserInput: `/pi-comms:comms-approve ${convPeer}`,
+    transcriptPath: orcaTranscriptPath,
+    cwd: repoRoot,
+  });
+  const orcaApproveText = String(orcaApprove.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? '');
+  assert.equal(orcaApproveText.includes('\x1b['), false, `Orca approve must be plain text: ${JSON.stringify(orcaApproveText)}`);
+
+  const orcaList = await nodeLead.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convLead,
+    invocationNum: 0,
+    initialNumSteps: 1,
+    lastUserInput: '/pi-comms:comms-approve',
+    transcriptPath: orcaTranscriptPath,
+    cwd: repoRoot,
+  });
+  const orcaListText = String(orcaList.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? '');
+  assert.equal(orcaListText.includes('\x1b['), false, `Orca list must be plain text: ${JSON.stringify(orcaListText)}`);
 });

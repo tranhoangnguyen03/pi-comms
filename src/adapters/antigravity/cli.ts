@@ -449,7 +449,7 @@ function cmdList(args: string[]) {
 
   if (peers.length === 0) {
     console.log('No registered pi-comms Antigravity peers yet.');
-    console.log('Run "pi-comms-agy" (or start "agy" and send "/comms-connect") to register a peer.');
+    console.log('Run "pi-comms-agy" (or start "agy" and send "/pi-comms:comms-connect") to register a peer.');
   } else {
     console.log('Registered pi-comms Antigravity peers:');
     console.log('CONVERSATION_ID                       STATUS    UPDATED_AT                NAME');
@@ -652,20 +652,20 @@ Usage:
       Add --link-bin to also symlink ~/.local/bin/pi-comms-agy (ensure ~/.local/bin is in PATH).
   pi-comms-agy uninstall [--force]       Remove installed plugin and shortcut symlink
   pi-comms-agy list [--all]              List registered pi-comms Antigravity peers
-  pi-comms-agy [--name <label>] [agy...] Launch new agy session with /comms-connect
+  pi-comms-agy [--name <label>] [agy...] Launch new agy session with /pi-comms:comms-connect
   pi-comms-agy --resume | -r [name|uuid] Resume registered peer (or pick interactively)
   pi-comms-agy -i <prompt>               Start or resume with a custom initial prompt
 
 Setup routes:
   - Both Pi + agy:   pi install npm:pi-comms && ~/.pi/agent/npm/node_modules/.bin/pi-comms-agy install --link-bin
   - agy only (npm):  npm install -g pi-comms && pi-comms-agy install   (no Pi required)
-  - agy only (copy): npx -y -p pi-comms pi-comms-agy install --copy  (bare agy + /comms-connect only)
+  - agy only (copy): npx -y -p pi-comms pi-comms-agy install --copy  (bare agy + /pi-comms:comms-connect only)
 
 In Antigravity TUI:
-  /comms-connect                           Opt this conversation in
-  /comms-approve                           List visible peers and approval status
-  /comms-approve <peer> [--session] [why]  Approve pair (remembered by default; --session temporary)
-  /comms-revoke [peer]                     List approved peers or revoke in both directions
+  /pi-comms:comms-connect                           Opt this conversation in
+  /pi-comms:comms-approve                           List visible peers and approval status
+  /pi-comms:comms-approve <peer> [--session] [why]  Approve pair (remembered by default; --session temporary)
+  /pi-comms:comms-revoke [peer]                     List approved peers or revoke in both directions
 
 Notes:
   - Extra flags (e.g. --model <model>, --mode auto, --dangerously-skip-permissions) forward to agy.
@@ -705,8 +705,8 @@ async function main() {
   }
 
   const connectPrompt = parsed.initialPrompt
-    ? `/comms-connect\n\n${parsed.initialPrompt}`
-    : '/comms-connect';
+    ? `/pi-comms:comms-connect\n\n${parsed.initialPrompt}`
+    : '/pi-comms:comms-connect';
   agyArgs.push('-i', connectPrompt, ...parsed.passArgs);
 
   const extraEnv: Record<string, string> = {};
