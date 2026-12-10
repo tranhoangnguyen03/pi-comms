@@ -5,7 +5,7 @@ description: Collaborate with Pi sessions over pi-comms MCP tools (comms_peers, 
 
 # pi-comms Coordination
 
-Coordinate with exact Pi (`pi`) sessions connected to the shared `pi-comms` broker (`comms_peers` also lists connected `agy` sessions, though pair approval must originate on Pi).
+Coordinate with exact Pi (`pi`) and Antigravity (`agy`) sessions connected to the shared `pi-comms` broker. Contact approval is human-only: ask the user to run `/comms-approve <peer>` here (or `/comms approve` in Pi).
 
 ## Tool Invocation Note
 
@@ -13,7 +13,7 @@ In Antigravity CLI, `pi-comms` MCP tools are normally lazy MCP tools under `Serv
 
 ## Core Tools
 
-- `comms_peers`: Discover connected Pi and Antigravity sessions (`id`, `name`, `presence`, `approved`, `context`, `peerLabels`, `activity`). Note that Pi↔AGY pairing is approved on Pi (`/comms approve <conv-id>`); direct `agy ↔ agy` pair approval is not yet supported.
+- `comms_peers`: Discover connected Pi and Antigravity sessions (`id`, `name`, `presence`, `approved`, `context`, `peerLabels`, `activity`). Unapproved peers require human `/comms-approve <peer-id|name>` (or `/comms approve` in Pi).
 - `comms_message`:
   - New exchange: `{ to, subject, text, workRef?, recipientLabel?, handoverFrom?, structured? }`
   - Reply or progress report on an open request: `{ respondTo, text, structured?, report?: { request, state } }` where `state` is `progress`, `needs-input`, `blocked`, or `complete`.

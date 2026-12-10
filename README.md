@@ -136,7 +136,7 @@ The broker keeps mail for **7 days**, up to **256 pending messages / 32 MiB**, a
 
 ## Antigravity (`agy`) integration (0.3.0+)
 
-The package includes a permanent Antigravity CLI plugin (`plugins/antigravity`) and the `pi-comms-agy` helper CLI so Pi and Antigravity sessions can collaborate over the same local `pi-comms` broker (`~/.pi/agent/comms/broker.sock` or `PI_COMMS_BROKER_DIR`).
+The package includes a permanent Antigravity CLI plugin (`plugins/antigravity`) and the `pi-comms-agy` helper CLI so Pi and Antigravity sessions (`pi ↔ agy` and `agy ↔ agy`) can collaborate over the same local `pi-comms` broker (`~/.pi/agent/comms/broker.sock` or `PI_COMMS_BROKER_DIR`).
 
 ### Install on any machine
 
@@ -159,12 +159,16 @@ The package includes a permanent Antigravity CLI plugin (`plugins/antigravity`) 
 
 - **Launch a named connected peer immediately:** `pi-comms-agy --name peer-1` (forwards extra flags such as `--model gemini-4-hydrogen-low` or `--dangerously-skip-permissions` to `agy`).
 - **Or use bare `agy`:** Start `agy`, send `/comms-connect` on Turn 1 to opt that conversation in, and optionally `/rename peer-1`.
+- **Approve or revoke contacts from Antigravity (`0.4.0+`):**
+  - `/comms-approve` — list visible Pi/Antigravity peers and approval state
+  - `/comms-approve <peer-id|name> [--session] [topic]` — human-only pair approval for both `agy ↔ agy` and `agy ↔ pi` (defaults to remembered across restarts; pass `--session` for session-only)
+  - `/comms-revoke` / `/comms-revoke <peer-id|name>` — revoke pair approval in both directions (works even when the peer is offline)
 - **List & resume peers:** `pi-comms-agy list` shows registered conversations (`--all` includes recent `agy` sessions); `pi-comms-agy --resume peer-1` (or `--resume <uuid>` / bare `--resume`) reconnects with the same exact conversation ID and remembered approvals.
 
 **Notes & boundaries:**
 - Tested with Antigravity CLI `1.5.27` on macOS and Node `>=22.19.0` (`pi-comms` itself retains existing platform support; Antigravity integration is macOS/Linux only and refuses Windows).
 - Cross-session transport shares a single host's broker directory; replicating the npm install across machines reproduces the setup on each machine independently.
-- Pair approvals (`Allow & remember`) originate on Pi (`/comms approve <conv-id>`); interactive Antigravity sessions prompt once per MCP tool (`Always allow ... Persist to settings.json` or pass `--dangerously-skip-permissions` for unattended peers). Pause controls remain Pi-side only.
+- Pair approvals are human-only in both harnesses (`/comms-approve` / `/comms-revoke` in Antigravity, intercepted in `PreInvocation` before reaching the model, and `/comms approve` / `/comms revoke` in Pi); interactive Antigravity sessions prompt once per MCP tool (`Always allow ... Persist to settings.json` or pass `--dangerously-skip-permissions` for unattended peers). Pause controls remain Pi-side only.
 
 ## Build and try in isolation
 

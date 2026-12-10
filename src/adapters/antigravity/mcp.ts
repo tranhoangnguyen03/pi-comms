@@ -14,7 +14,12 @@ import {
 import net from 'node:net';
 import { AskInput, InspectInput, MessageInput, PeersInput } from '../../core/schema.ts';
 import { INTERCOM_PACKAGE_VERSION } from '../../transport/broker/runtime-claim.ts';
-import { AgyCommsAdapter, type HookNotification } from './adapter.ts';
+import {
+  AgyCommsAdapter,
+  type HookNotification,
+  type HumanControlRequest,
+  type HumanControlResponse,
+} from './adapter.ts';
 import type { LiveCreds } from './ls.ts';
 import {
   BOOTSTRAP_SCRIPT_SOURCE,
@@ -54,8 +59,11 @@ let credCatProc: ChildProcess | null = null;
 let ipcServer: net.Server | null = null;
 let startupReady = false;
 type HookEventRecord = HookNotification & { eventId?: string; updatedAt?: string };
+type QueuedIpcItem =
+  | { kind: 'event'; ev: HookEventRecord }
+  | { kind: 'control'; req: HumanControlRequest; sock: net.Socket };
 
-const queuedIpcEvents: HookEventRecord[] = [];
+const queuedIpcItems: QueuedIpcItem[] = [];
 let hookLogDev: number | null = null;
 let hookLogIno: number | null = null;
 let hookLogOffset = 0;
@@ -198,6 +206,36 @@ async function processIpcEvent(ev: HookEventRecord): Promise<void> {
   await applyHookEventOnce(ev);
 }
 
+function isHumanControlRequest(value: unknown): value is HumanControlRequest {
+  if (!value || typeof value !== 'object') return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    rec.kind === 'control_request' &&
+    typeof rec.requestId === 'string' &&
+    typeof rec.conversationId === 'string' &&
+    (rec.action === 'list_peers' || rec.action === 'approve' || rec.action === 'revoke')
+  );
+}
+
+function sendControlSocketResponse(sock: net.Socket, requestId: string, resp: HumanControlResponse): void {
+  if (sock.destroyed || !sock.writable) return;
+  try {
+    sock.end(JSON.stringify({ kind: 'control_response', requestId, ...resp }) + '\n');
+  } catch {}
+}
+
+async function processControlRequest(req: HumanControlRequest, sock: net.Socket): Promise<void> {
+  await reconcileHookStateFromDisk();
+  let resp: HumanControlResponse;
+  try {
+    resp = await adapter.handleHumanControl(req);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    resp = { ok: false, errorCode: 'CONTROL_FAILED', notice: `[pi-comms] ${msg}` };
+  }
+  sendControlSocketResponse(sock, req.requestId, resp);
+}
+
 function writeMcpState(state: unknown) {
   try {
     writeAtomicPrivateJson(files.mcpStatePath, {
@@ -275,15 +313,33 @@ function setupIpcSocket(): Promise<void> {
         buf = buf.slice(nl + 1);
         if (!line) continue;
         try {
-          const ev = JSON.parse(line) as HookEventRecord;
-          if (!startupReady) {
-            queuedIpcEvents.push(ev);
+          const parsed = JSON.parse(line) as unknown;
+          if (isHumanControlRequest(parsed)) {
+            if (!startupReady) {
+              queuedIpcItems.push({ kind: 'control', req: parsed, sock });
+            } else {
+              void enqueueHookTask(() => processControlRequest(parsed, sock)).catch((err) => {
+                process.stderr.write(
+                  `pi-comms controlRequest error: ${err instanceof Error ? err.message : String(err)}\n`,
+                );
+                sendControlSocketResponse(sock, parsed.requestId, {
+                  ok: false,
+                  errorCode: 'CONTROL_FAILED',
+                  notice: `[pi-comms] Control error: ${err instanceof Error ? err.message : String(err)}`,
+                });
+              });
+            }
           } else {
-            void enqueueHookTask(() => processIpcEvent(ev)).catch((err) => {
-              process.stderr.write(
-                `pi-comms handleHookEvent error: ${err instanceof Error ? err.message : String(err)}\n`,
-              );
-            });
+            const ev = parsed as HookEventRecord;
+            if (!startupReady) {
+              queuedIpcItems.push({ kind: 'event', ev });
+            } else {
+              void enqueueHookTask(() => processIpcEvent(ev)).catch((err) => {
+                process.stderr.write(
+                  `pi-comms handleHookEvent error: ${err instanceof Error ? err.message : String(err)}\n`,
+                );
+              });
+            }
           }
         } catch {}
       }
@@ -316,9 +372,20 @@ await enqueueHookTask(() => reconcileHookStateFromDisk()).catch((err) => {
     `pi-comms initial handleHookEvent error: ${err instanceof Error ? err.message : String(err)}\n`,
   );
 });
-while (queuedIpcEvents.length > 0) {
-  const ev = queuedIpcEvents.shift()!;
-  await enqueueHookTask(() => processIpcEvent(ev)).catch(() => undefined);
+while (queuedIpcItems.length > 0) {
+  const item = queuedIpcItems.shift()!;
+  if (item.kind === 'event') {
+    await enqueueHookTask(() => processIpcEvent(item.ev)).catch(() => undefined);
+  } else {
+    if (item.sock.destroyed) continue;
+    await enqueueHookTask(() => processControlRequest(item.req, item.sock)).catch((err) => {
+      sendControlSocketResponse(item.sock, item.req.requestId, {
+        ok: false,
+        errorCode: 'CONTROL_FAILED',
+        notice: `[pi-comms] Control error: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    });
+  }
 }
 startupReady = true;
 setupCredFifo();
@@ -332,7 +399,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'comms_peers',
     description:
-      'Discover exact pi-comms colleagues (Pi and Antigravity sessions; pair approval originates on Pi). Approved online peers first; discovery sends nothing.',
+      'Discover exact pi-comms colleagues (Pi and Antigravity sessions; approve via /comms-approve in Antigravity or /comms approve in Pi). Approved online peers first; discovery sends nothing.',
     inputSchema: PeersInput,
   },
   {
