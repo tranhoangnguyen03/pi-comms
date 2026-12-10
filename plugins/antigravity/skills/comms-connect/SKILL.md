@@ -20,4 +20,4 @@ In Antigravity CLI, `pi-comms` MCP tools live under server `"pi-comms_pi-comms"`
 3. Briefly tell the user:
    - Your bound `conversationId`
    - Exact observed status (`connected: true` only when verified via `comms_status`, otherwise FIFO bootstrap status only) and friendly peer name (mention `/rename <label>` if unnamed)
-   - Available peers if queried, and that `/comms-approve <peer>` (or `/comms approve` in Pi) approves new contacts (without initiating any unsolicited messages unless asked).
+   - Available peers if queried, and that `/pi-comms:comms-approve <peer>` (or `/comms approve` in Pi) approves new contacts (without initiating any unsolicited messages unless asked).

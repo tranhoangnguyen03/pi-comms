@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.2] - 2026-12-10
+
+- Prevent incoming `agy agentapi send-message` wakes with stale `lastUserInput` from re-triggering `/pi-comms:comms-approve` or `/pi-comms:comms-revoke` in a loop by verifying against `transcriptPath` (`initialNumSteps - 1`) that the current invocation was triggered by a fresh `USER_EXPLICIT` `USER_INPUT` step.
+- Render Antigravity CLI (`antigravity-cli`) approve/revoke success notices with green ANSI text (`\x1b[32m✓ ...`) and peer list notices with neutral terminal styling (highlighting approved peers in green), while keeping plain text for Orca/IDE and `NO_COLOR`.
+- Update all user-facing Antigravity slash command hints, skills, `pi-comms-agy`, and `README.md` to use namespaced `/pi-comms:comms-connect`, `/pi-comms:comms-approve`, and `/pi-comms:comms-revoke` (keeping parsers accepting both namespaced and unprefixed forms).
+
 ## [0.4.1] - 2026-12-10
 
 - Allow empty `ANTIGRAVITY_CSRF_TOKEN` in Antigravity `bootstrap.mjs` and `mcp.js` credential validation so Orca GUI sessions can `/comms-connect` alongside terminal `agy`.

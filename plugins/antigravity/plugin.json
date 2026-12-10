@@ -1,7 +1,7 @@
 {
   "name": "pi-comms",
   "displayName": "Pi Comms",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Bidirectional exact-session communication between Antigravity and Pi sessions via pi-comms",
   "repository": "https://github.com/tranhoangnguyen03/pi-comms",
   "license": "MIT",

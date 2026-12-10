@@ -146,7 +146,7 @@ export interface HumanControlResponse {
 }
 
 const MAX_PAIR_CONTEXT_CHARS = 300;
-const DEFAULT_PAIR_CONTEXT = 'Approved via /comms-approve';
+const DEFAULT_PAIR_CONTEXT = 'Approved via /pi-comms:comms-approve';
 
 function errorCode(error: unknown, fallback = 'TARGET_UNAVAILABLE'): string {
   const raw = error instanceof Error ? error.message : String(error);
@@ -159,10 +159,10 @@ function errorCode(error: unknown, fallback = 'TARGET_UNAVAILABLE'): string {
 function nextActionFor(code: string, convId: string | null): string {
   switch (code) {
     case 'OPT_IN_REQUIRED':
-      return 'Run /comms-connect first to opt this Antigravity conversation into pi-comms.';
+      return 'Run /pi-comms:comms-connect first to opt this Antigravity conversation into pi-comms.';
     case 'CONTACT_NOT_APPROVED':
     case 'E_PAIR_NOT_APPROVED':
-      return `Run /comms-approve <peer-id|name> here in Antigravity (or /comms approve ${convId ?? '<this-session-id>'} in Pi), then retry.`;
+      return `Run /pi-comms:comms-approve <peer-id|name> here in Antigravity (or /comms approve ${convId ?? '<this-session-id>'} in Pi), then retry.`;
     case 'E_CONVERSATION_FENCED':
       return 'This return handle belongs to an earlier cleared conversation; do not reuse old handles.';
     case 'BROKER_OUTDATED':
@@ -356,7 +356,7 @@ export class AgyCommsAdapter {
       throw new Error(`E_CONVERSATION_FENCED: ${convId} was fenced after /clear`);
     }
     if (!this.authorizedConvIds.has(convId) && !this.registry.isEnabled(convId)) {
-      throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+      throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
     }
 
     if (this.boundConvId === null) {
@@ -521,13 +521,13 @@ export class AgyCommsAdapter {
   async ensureConnection(): Promise<void> {
     const convId = this.boundConvId;
     if (!convId || this.stopped) {
-      throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+      throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
     }
     if (this.fencedConvIds.has(convId)) {
       throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
     }
     if (!this.registry.isEnabled(convId)) {
-      throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+      throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
     }
     this.loadLocalConversation(convId);
     this.runtime!.assertOperational();
@@ -1241,14 +1241,14 @@ export class AgyCommsAdapter {
   ): Promise<MessageInputType> {
     const convId = this.boundConvId;
     if (!this.runtime || !convId) {
-      throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+      throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
     }
     if (this.fencedConvIds.has(convId)) {
       throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
     }
     this.checkRespondToFencing(input);
     if (!this.registry.isEnabled(convId)) {
-      throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+      throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
     }
     this.runtime.assertOperational();
     validate(MessageInput, input);
@@ -1277,7 +1277,7 @@ export class AgyCommsAdapter {
       }
       if (!this.runtime.isApproved(to)) {
         throw new Error(
-          `CONTACT_NOT_APPROVED: peer ${this.displayName(to)} (${to}) is not approved; ask the user to run /comms-approve ${to} (or /comms approve in Pi)`,
+          `CONTACT_NOT_APPROVED: peer ${this.displayName(to)} (${to}) is not approved; ask the user to run /pi-comms:comms-approve ${to} (or /comms approve in Pi)`,
         );
       }
     }
@@ -1291,7 +1291,7 @@ export class AgyCommsAdapter {
       const convId = this.boundConvId;
       const startGen = this.generation;
       if (!this.runtime || !convId) {
-        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+        throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
       }
       await this.ensureConnection();
       const owner = this.runtime;
@@ -1326,7 +1326,7 @@ export class AgyCommsAdapter {
           ...peerActivity(session),
           reason: approval
             ? 'approved exact-session contact'
-            : 'approval required (/comms-approve <id> in Antigravity or /comms approve in Pi)',
+            : 'approval required (/pi-comms:comms-approve <id> in Antigravity or /comms approve in Pi)',
           cwd: session?.cwd,
           lastActivity: session?.lastActivity,
         };
@@ -1360,7 +1360,7 @@ export class AgyCommsAdapter {
         if (rawInput && typeof rawInput === 'object' && 'respondTo' in rawInput) {
           this.checkRespondToFencing(rawInput as MessageInputType);
         }
-        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+        throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
       }
       if (this.fencedConvIds.has(convId)) {
         throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
@@ -1395,13 +1395,13 @@ export class AgyCommsAdapter {
       const convId = this.boundConvId;
       const startGen = this.generation;
       if (!this.runtime || !this.asks || !convId) {
-        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+        throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
       }
       if (this.fencedConvIds.has(convId)) {
         throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
       }
       if (!this.registry.isEnabled(convId)) {
-        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+        throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
       }
       if (!this.client?.isConnected() || this.client.sessionId !== convId || !this.claimedConvIds.has(convId)) {
         await this.ensureConnection();
@@ -1487,10 +1487,10 @@ export class AgyCommsAdapter {
       const convId = this.boundConvId;
       const startGen = this.generation;
       if (!this.runtime || !convId) {
-        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+        throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
       }
       if (!this.registry.isEnabled(convId)) {
-        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+        throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
       }
       if (input.peer) {
         input.peer = await this.resolvePeer(input.peer, convId, startGen);
@@ -1575,7 +1575,7 @@ export class AgyCommsAdapter {
       return {
         ok: false,
         errorCode: 'E_CONVERSATION_FENCED',
-        notice: formatControlErrorNotice(`Conversation ${convId} was fenced after /clear; run /comms-connect first.`),
+        notice: formatControlErrorNotice(`Conversation ${convId} was fenced after /clear; run /pi-comms:comms-connect first.`),
       };
     }
 
@@ -1593,7 +1593,7 @@ export class AgyCommsAdapter {
       return {
         ok: false,
         errorCode: 'OPT_IN_REQUIRED',
-        notice: formatControlErrorNotice('This conversation is not connected to pi-comms yet. Run /comms-connect first.'),
+        notice: formatControlErrorNotice('This conversation is not connected to pi-comms yet. Run /pi-comms:comms-connect first.'),
       };
     }
 
@@ -1651,7 +1651,7 @@ export class AgyCommsAdapter {
           ok: false,
           errorCode: code,
           notice: formatControlErrorNotice(
-            `Peer ${req.target ?? ''} is not online on this broker. Connect it first (e.g. /comms-connect in Antigravity or start the Pi session), then retry /comms-approve.`,
+            `Peer ${req.target ?? ''} is not online on this broker. Connect it first (e.g. /pi-comms:comms-connect in Antigravity or start the Pi session), then retry /pi-comms:comms-approve.`,
           ),
         };
       }
@@ -1758,7 +1758,7 @@ export class AgyCommsAdapter {
       const selfName = this.currentName ?? this.registry.get(convId)?.name;
       if (msg.startsWith('TARGET_UNAVAILABLE:') && selfName && rawTarget === selfName) {
         throw new Error(
-          `PAIR_INVALID_DECISION: "${rawTarget}" is this session (cannot approve contact with yourself). Run /comms-approve to list other peers.`,
+          `PAIR_INVALID_DECISION: "${rawTarget}" is this session (cannot approve contact with yourself). Run /pi-comms:comms-approve to list other peers.`,
         );
       }
       throw error;
@@ -1849,11 +1849,11 @@ export class AgyCommsAdapter {
         const selfName = this.currentName ?? this.registry.get(convId)?.name;
         if (selfName && rawTarget === selfName) {
           throw new Error(
-            `PAIR_INVALID_DECISION: "${rawTarget}" is this session (cannot revoke contact with yourself). Run /comms-revoke to list approved peers.`,
+            `PAIR_INVALID_DECISION: "${rawTarget}" is this session (cannot revoke contact with yourself). Run /pi-comms:comms-revoke to list approved peers.`,
           );
         }
         throw new Error(
-          `TARGET_UNAVAILABLE: no approved peer named "${rawTarget}". Run /comms-revoke to list approved peer IDs.`,
+          `TARGET_UNAVAILABLE: no approved peer named "${rawTarget}". Run /pi-comms:comms-revoke to list approved peer IDs.`,
         );
       }
       peerId = matches[0]![0];
@@ -1902,7 +1902,7 @@ export class AgyCommsAdapter {
         /disconnect|closed|ended|EPIPE|ECONNRESET|socket/i.test(raw)
       ) {
         throw new Error(
-          `OUTCOME_UNKNOWN: lost broker acknowledgement after sending pair decision (${raw}). Run /comms-approve or /comms-revoke to check current approvals before retrying.`,
+          `OUTCOME_UNKNOWN: lost broker acknowledgement after sending pair decision (${raw}). Run /pi-comms:comms-approve or /pi-comms:comms-revoke to check current approvals before retrying.`,
         );
       }
       throw error;
