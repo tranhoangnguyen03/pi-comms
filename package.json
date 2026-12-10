@@ -63,14 +63,15 @@
   "description": "User-approved, exact-session Pi communication with human-first batching",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "verify": "node .github/scripts/release-utils.mjs selftest && npm run prepare:fixture && npm run build && npm run check && npm run check:agy && npm test && npm run test:original && npm run test:artifact",
-    "check": "tsc --noEmit --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck --allowImportingTsExtensions src/extension.ts",
-    "check:agy": "tsc --noEmit --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck --allowImportingTsExtensions src/antigravity/*.ts",
+    "verify": "node .github/scripts/release-utils.mjs selftest && npm run prepare:fixture && npm run build && npm run check && npm run check:agy && npm run check:boundaries && npm test && npm run test:original && npm run test:artifact",
+    "check": "tsc --noEmit --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck --allowImportingTsExtensions src/adapters/pi/extension.ts",
+    "check:agy": "tsc --noEmit --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck --allowImportingTsExtensions src/adapters/antigravity/*.ts",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
     "test:artifact": "node scripts/test-artifact.mjs",
     "prepack": "npm run build",
-    "test:base": "npm run build && node --import tsx --test --test-concurrency=1 test/base-*.test.ts",
+    "test:base": "npm run build && node --import tsx --test --test-concurrency=1 'test/**/base-*.test.ts'",
     "prepare:fixture": "node scripts/prepare-upstream.mjs",
-    "test": "node --import tsx --test --test-concurrency=1 test/*.test.ts",
+    "test": "node --import tsx --test --test-concurrency=1 'test/**/*.test.ts'",
     "test:original": "cd .scratch/upstream && node --import tsx --test human-priority.pi.test.ts reply-tracker.test.ts"
   },
   "overrides": {

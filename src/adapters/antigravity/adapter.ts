@@ -1,0 +1,1531 @@
+import { randomUUID } from 'node:crypto';
+import { Asks, type AskItem } from '../../core/ask.ts';
+import { messageContextLines, peerActivity } from '../../core/communication-view.ts';
+import { modelView } from '../../core/model-view.ts';
+import { NESTED_HANDOFF, Runtime, type Entry } from '../../core/runtime.ts';
+import {
+  AskInput,
+  EnvelopeSchema,
+  Id,
+  InspectInput,
+  MessageInput,
+  PeersInput,
+  validate,
+  type Envelope,
+  type InspectInput as InspectInputType,
+  type MessageInput as MessageInputType,
+} from '../../core/schema.ts';
+import { IntercomClient } from '../../transport/broker/client.ts';
+import { INTERCOM_PACKAGE_VERSION, readBrokerArtifactVersion } from '../../transport/broker/runtime-claim.ts';
+import { sendExactSession } from '../../transport/send.ts';
+import { connect } from '../../transport/start.ts';
+import {
+  DURABLE_MAILBOX_FEATURE,
+  PAIR_APPROVAL_FEATURE,
+  type BrokerMailEvidence,
+  type Message as WireMessage,
+  type PairStatus,
+  type SessionInfo,
+  type SessionRegistration,
+} from '../../transport/types.ts';
+import {
+  getConversationMetadata,
+  injectAgentMessage,
+  waitUntilConversationIdle,
+  type ConversationMetadata,
+  type LiveCreds,
+} from './ls.ts';
+import { resolveAgyBin, resolveAgyStateDir, resolveBrokerEntryUrl } from './paths.ts';
+import { AgySessionStore, PeerRegistry, assertConversationId } from './store.ts';
+
+export type HookNotification = {
+  hookEventName: string;
+  conversationId?: string | null;
+  cwd?: string | null;
+  terminationReason?: string | null;
+  explicitConnect?: boolean;
+};
+
+const MAX_HOST_ARG_BYTES = 96 * 1024;
+const MAX_HOST_TITLE_BYTES = 256;
+const MAX_IDLE_POLL_RETRIES = 8;
+
+function sanitizeArgText(value: string): string {
+  return value.replace(/\0/g, '\uFFFD');
+}
+
+function isValidUuid(value: string): boolean {
+  try {
+    validate(Id, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function truncateUtf8(value: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !value) return '';
+  const buf = Buffer.from(value, 'utf8');
+  if (buf.length <= maxBytes) return value;
+  let end = maxBytes;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end--;
+  }
+  return buf.subarray(0, end).toString('utf8');
+}
+
+export interface AdapterOptions {
+  stateDir?: string;
+  brokerUrl?: URL;
+  agyBin?: string;
+  cwd?: string;
+  bootstrapCommandProvider?: () => string | null;
+  getConvMeta?: (creds: LiveCreds) => Promise<ConversationMetadata | null>;
+  waitUntilIdle?: (creds: LiveCreds, shouldAbort: () => boolean, maxWaitMs?: number) => Promise<boolean>;
+  injectMessage?: (creds: LiveCreds, title: string, content: string, agyBin: string) => Promise<unknown>;
+  beforeFlush?: () => Promise<void>;
+  busyReconcileIntervalMs?: number;
+  onStateChange?: (status: AdapterStatus) => void;
+}
+
+export interface AdapterStatus {
+  conversationId: string | null;
+  name: string | null;
+  enabled: boolean;
+  connected: boolean;
+  hasLiveCreds: boolean;
+  busy: boolean;
+  paused: boolean;
+  holdReason: string | null;
+  fencedConversations: string[];
+  approvedPeers: string[];
+  pendingWaiting: number;
+  pendingUncertain: number;
+  bootstrapCommand: string | null;
+}
+
+export interface ToolResultEnvelope {
+  ok: boolean;
+  data?: unknown;
+  error?: { code: string; message: string; nextAction: string };
+  observedAt: string;
+  text: string;
+}
+
+function errorCode(error: unknown, fallback = 'TARGET_UNAVAILABLE'): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const match = /^([A-Z0-9_]+)(?::|$)/.exec(raw.trim());
+  if (match) return match[1];
+  const code = (error as { code?: unknown } | undefined)?.code;
+  return typeof code === 'string' && code.length > 0 ? code : fallback;
+}
+
+function nextActionFor(code: string, convId: string | null): string {
+  switch (code) {
+    case 'OPT_IN_REQUIRED':
+      return 'Run /comms-connect first to opt this Antigravity conversation into pi-comms.';
+    case 'CONTACT_NOT_APPROVED':
+    case 'E_PAIR_NOT_APPROVED':
+      return `Open the target Pi session and run: /comms approve ${convId ?? '<this-session-id>'} (choose Allow & remember), then retry.`;
+    case 'E_CONVERSATION_FENCED':
+      return 'This return handle belongs to an earlier cleared conversation; do not reuse old handles.';
+    case 'BROKER_OUTDATED':
+    case 'PEER_OUTDATED':
+      return 'Restart pi-comms sessions so all participants run matching versions.';
+    case 'TARGET_UNAVAILABLE':
+      return 'Ensure the colleague is connected to the same pi-comms broker directory or use its exact session ID.';
+    case 'RECOVERY_BLOCKED':
+      return 'Inspect the local pi-comms Antigravity store for corruption before resuming communication.';
+    default:
+      return 'Inspect communication status via comms_inspect before retrying.';
+  }
+}
+
+export class AgyCommsAdapter {
+  readonly stateDir: string;
+  readonly registry: PeerRegistry;
+  private readonly brokerUrl: URL;
+  private readonly agyBin: string;
+  private defaultCwd: string;
+  private readonly bootstrapCommandProvider?: () => string | null;
+  private readonly getConvMeta: (creds: LiveCreds) => Promise<ConversationMetadata | null>;
+  private readonly waitUntilIdleFn: (creds: LiveCreds, shouldAbort: () => boolean, maxWaitMs?: number) => Promise<boolean>;
+  private readonly injectFn: (creds: LiveCreds, title: string, content: string, agyBin: string) => Promise<unknown>;
+  private readonly beforeFlush?: () => Promise<void>;
+  private readonly busyReconcileIntervalMs: number;
+  private readonly onStateChange?: (status: AdapterStatus) => void;
+
+  private boundConvId: string | null = null;
+  private generation = 0;
+  private fencedConvIds = new Set<string>();
+  private authorizedConvIds = new Set<string>();
+  private claimedConvIds = new Set<string>();
+  private fencedHandles = new Map<string, string>();
+  private liveCreds: LiveCreds | null = null;
+  private currentName: string | null = null;
+  private lastSeenLsTitle: string | null = null;
+  private busy = false;
+  private stopped = false;
+
+  private runtime: Runtime | null = null;
+  private asks: Asks | null = null;
+  private store: AgySessionStore | null = null;
+  private client: IntercomClient | null = null;
+  private connecting: Promise<void> | null = null;
+  private pairSnapshotReady = false;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private flushTimer: NodeJS.Timeout | null = null;
+  private titleTimer: NodeJS.Timeout | null = null;
+  private busyReconcileTimer: NodeJS.Timeout | null = null;
+  private flushing = false;
+  private pendingFlushDelayMs: number | null = null;
+  private flushDueAt = 0;
+  private flushWakeEpoch = 0;
+  private idleRetryCount = 0;
+  private idleBackoffUntil = 0;
+  private reconnectDelayMs = 1000;
+  private lastPresenceAt = 0;
+
+  private readonly runtimeIdByConv = new Map<string, string>();
+  private readonly peerNames = new Map<string, string>();
+
+  constructor(options: AdapterOptions = {}) {
+    this.stateDir = options.stateDir ?? resolveAgyStateDir();
+    this.registry = new PeerRegistry(this.stateDir);
+    this.brokerUrl = options.brokerUrl ?? resolveBrokerEntryUrl();
+    this.agyBin = options.agyBin ?? resolveAgyBin();
+    this.defaultCwd = options.cwd ?? process.cwd();
+    this.bootstrapCommandProvider = options.bootstrapCommandProvider;
+    this.getConvMeta = options.getConvMeta ?? getConversationMetadata;
+    this.waitUntilIdleFn = options.waitUntilIdle ?? waitUntilConversationIdle;
+    this.injectFn = options.injectMessage ?? injectAgentMessage;
+    this.beforeFlush = options.beforeFlush;
+    this.busyReconcileIntervalMs = options.busyReconcileIntervalMs ?? 2000;
+    this.onStateChange = options.onStateChange;
+  }
+
+  getStatus(): AdapterStatus {
+    const convId = this.boundConvId;
+    const enabled = convId ? this.registry.isEnabled(convId) : false;
+    const authorized = Boolean(convId && (enabled || this.authorizedConvIds.has(convId)));
+    const counts = this.runtime?.pendingCounts() ?? { waiting: 0, uncertain: 0 };
+    return {
+      conversationId: convId,
+      name: this.currentName ?? (convId ? this.registry.get(convId)?.name ?? null : null),
+      enabled,
+      connected: Boolean(this.client?.isConnected() && convId && this.client.sessionId === convId),
+      hasLiveCreds: Boolean(this.liveCreds && convId && this.liveCreds.conversationId === convId),
+      busy: this.busy,
+      paused: Boolean(this.runtime?.paused),
+      holdReason: this.runtime?.holdReason() ?? null,
+      fencedConversations: [...this.fencedConvIds],
+      approvedPeers: this.runtime?.known().map((p) => p.id) ?? [],
+      pendingWaiting: counts.waiting,
+      pendingUncertain: counts.uncertain,
+      bootstrapCommand: authorized ? (this.bootstrapCommandProvider?.() ?? null) : null,
+    };
+  }
+
+  private emitState() {
+    this.onStateChange?.(this.getStatus());
+  }
+
+  private getRuntimeId(convId: string): string {
+    let rid = this.runtimeIdByConv.get(convId);
+    if (!rid) {
+      rid = randomUUID();
+      this.runtimeIdByConv.set(convId, rid);
+    }
+    return rid;
+  }
+
+  private displayName(id: string): string {
+    if (id === this.boundConvId) {
+      return this.currentName ?? id;
+    }
+    return this.peerNames.get(id) ?? this.runtime?.approval(id)?.name ?? id;
+  }
+
+  async handleHookEvent(ev: HookNotification): Promise<boolean> {
+    if (this.stopped) return true;
+    const name = ev.hookEventName || 'unknown';
+    const rawConvId = ev.conversationId?.trim() || '';
+    let convId: string | null = null;
+    if (rawConvId) {
+      try {
+        convId = assertConversationId(rawConvId);
+      } catch {
+        convId = null;
+      }
+    }
+    if (!convId) {
+      return true;
+    }
+    if (this.fencedConvIds.has(convId)) {
+      return true;
+    }
+    if (this.boundConvId !== null) {
+      if (convId !== this.boundConvId) {
+        if (name === 'SessionStart') {
+          if (ev.cwd?.trim()) {
+            this.defaultCwd = ev.cwd.trim();
+          }
+          await this.fenceAndSwitch(this.boundConvId, convId);
+        } else {
+          return false;
+        }
+      }
+    }
+
+    if (ev.cwd?.trim()) {
+      this.defaultCwd = ev.cwd.trim();
+    }
+
+    if (ev.explicitConnect === true) {
+      this.authorizedConvIds.add(convId);
+    }
+
+    if (convId && this.boundConvId === null) {
+      this.boundConvId = convId;
+      this.loadLocalConversation(convId);
+      if (this.registry.isEnabled(convId)) {
+        void this.ensureConnection().catch(() => undefined);
+      }
+    }
+
+    if (name === 'PreInvocation') {
+      this.busy = true;
+      this.startBusyReconcileTimer();
+      this.publishActivity(true);
+    } else if (name === 'Stop') {
+      this.busy = false;
+      this.stopBusyReconcileTimer();
+      this.idleRetryCount = 0;
+      this.idleBackoffUntil = 0;
+      this.flushWakeEpoch += 1;
+      this.publishActivity(true);
+      void this.syncTitleFromLs();
+      this.scheduleFlush(180, 'immediate');
+    }
+    this.emitState();
+    return true;
+  }
+
+  async receiveLiveCredentials(creds: LiveCreds): Promise<{ ok: boolean; conversationId: string }> {
+    if (this.stopped) {
+      throw new Error('CONTEXT_LOST: adapter shut down');
+    }
+    const convId = assertConversationId(creds.conversationId);
+    if (this.fencedConvIds.has(convId)) {
+      throw new Error(`E_CONVERSATION_FENCED: ${convId} was fenced after /clear`);
+    }
+    if (!this.authorizedConvIds.has(convId) && !this.registry.isEnabled(convId)) {
+      throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+    }
+
+    if (this.boundConvId === null) {
+      this.boundConvId = convId;
+      this.loadLocalConversation(convId);
+    } else if (this.boundConvId !== convId) {
+      throw new Error(`E_CONVERSATION_MISMATCH: active=${this.boundConvId} creds=${convId}`);
+    }
+
+    const boundCreds: LiveCreds = { ...creds, conversationId: convId };
+    this.liveCreds = boundCreds;
+    this.idleRetryCount = 0;
+    this.idleBackoffUntil = 0;
+    this.flushWakeEpoch += 1;
+    const meta = await this.getConvMeta(boundCreds).catch(() => null);
+    if (this.stopped || this.boundConvId !== convId || this.liveCreds !== boundCreds) {
+      throw new Error('CONTEXT_LOST: conversation changed while refreshing credentials');
+    }
+    const lsTitle = meta?.title?.trim() || null;
+    const saved = this.registry.get(convId);
+    const envName = this.fencedConvIds.size === 0 ? process.env.PI_COMMS_AGY_NAME?.trim() || null : null;
+    const lsTitleChanged = Boolean(lsTitle && saved?.lsTitle && lsTitle !== saved.lsTitle);
+    const title =
+      envName && !saved?.name
+        ? envName
+        : lsTitleChanged && lsTitle
+          ? lsTitle
+          : saved?.name || lsTitle || envName || undefined;
+    if (title) {
+      this.currentName = title;
+    }
+    this.lastSeenLsTitle = lsTitle ?? saved?.lsTitle ?? null;
+
+    this.registry.upsert(convId, {
+      enabled: true,
+      ...(title ? { name: title } : {}),
+      ...(lsTitle ? { lsTitle } : {}),
+      cwd: this.defaultCwd,
+    });
+
+    await this.ensureConnection();
+    if (this.stopped || this.boundConvId !== convId || this.liveCreds !== boundCreds) {
+      throw new Error('CONTEXT_LOST: conversation changed during connect');
+    }
+    if (this.client?.isConnected() && title) {
+      this.client.updatePresence({ name: title, status: this.busy ? 'working' : 'idle' });
+      this.lastPresenceAt = Date.now();
+    }
+    this.startMaintenanceTimer();
+
+    if (!this.busy) {
+      this.scheduleFlush(150, 'immediate');
+    }
+    this.emitState();
+    return { ok: true, conversationId: convId };
+  }
+
+  private loadLocalConversation(convId: string, forceReload = false) {
+    if (!forceReload && this.store?.conversationId === convId && this.runtime && this.asks) return;
+    const store = new AgySessionStore(this.stateDir, convId);
+    const restored = store.load();
+    const runtime = new Runtime(
+      convId,
+      async (id, envelope, policy = 'async') => {
+        if (this.stopped || this.boundConvId !== convId || this.runtime !== runtime) {
+          return { outcome: 'rejected', code: 'CONTEXT_LOST' };
+        }
+        try {
+          await this.ensureConnection();
+        } catch (error) {
+          return { outcome: 'rejected', code: errorCode(error) };
+        }
+        if (this.stopped || this.boundConvId !== convId || this.runtime !== runtime || !this.client) {
+          return { outcome: 'rejected', code: 'CONTEXT_LOST' };
+        }
+        return sendExactSession(this.client, runtime.isApproved, id, envelope, policy);
+      },
+      store.append,
+    );
+
+    if (restored.events.length) {
+      runtime.restore(restored.events, restored.state);
+    }
+    if (restored.blocked) {
+      runtime.holdRecovery(restored.reason ?? 'Corrupt Antigravity communication store');
+    }
+
+    const saved = this.registry.get(convId);
+    if (saved?.name && !this.currentName) {
+      this.currentName = saved.name;
+    }
+
+    this.store = store;
+    this.runtime = runtime;
+    this.asks = new Asks(runtime);
+  }
+
+  async fenceAndSwitch(oldConvId: string, newConvId: string): Promise<void> {
+    if (this.boundConvId === newConvId || this.fencedConvIds.has(newConvId)) return;
+    this.generation += 1;
+    this.fencedConvIds.add(oldConvId);
+    this.claimedConvIds.delete(oldConvId);
+    const records = (this.runtime as unknown as { records?: Map<string, Entry> }).records;
+    if (records) {
+      for (const entry of records.values()) {
+        if (entry.returnHandle) {
+          this.fencedHandles.set(entry.returnHandle, oldConvId);
+        }
+      }
+    }
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.stopBusyReconcileTimer();
+    this.asks?.end('context-lost');
+    this.busy = false;
+    this.pairSnapshotReady = false;
+    this.pendingFlushDelayMs = null;
+    this.flushDueAt = 0;
+    this.idleRetryCount = 0;
+    this.idleBackoffUntil = 0;
+    this.liveCreds = null;
+    this.currentName = null;
+    this.lastSeenLsTitle = null;
+    const oldClient = this.client;
+    this.client = null;
+    this.connecting = null;
+    this.runtime = null;
+    this.asks = null;
+    this.store = null;
+
+    this.boundConvId = newConvId;
+    this.loadLocalConversation(newConvId);
+    this.emitState();
+
+    await oldClient?.disconnect().catch(() => undefined);
+
+    if (!this.stopped && this.boundConvId === newConvId && this.registry.isEnabled(newConvId)) {
+      void this.ensureConnection().catch(() => undefined);
+    }
+    this.emitState();
+  }
+
+  private quarantineHeldConnection(owner: Runtime, candidate = this.client): void {
+    if (this.stopped || this.runtime !== owner || !owner.holdReason()) return;
+    this.asks?.end('interrupted');
+    if (candidate) {
+      if (this.client === candidate) {
+        this.client = null;
+        this.pairSnapshotReady = false;
+      }
+      candidate.suspendForRecoveryHold();
+    }
+    this.emitState();
+  }
+
+  async ensureConnection(): Promise<void> {
+    const convId = this.boundConvId;
+    if (!convId || this.stopped) {
+      throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+    }
+    if (this.fencedConvIds.has(convId)) {
+      throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
+    }
+    if (!this.registry.isEnabled(convId)) {
+      throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+    }
+    this.loadLocalConversation(convId);
+    this.runtime!.assertOperational();
+    if (this.client?.isConnected() && this.client.sessionId === convId && this.claimedConvIds.has(convId)) return;
+    if (this.connecting) return this.connecting;
+
+    const startGen = this.generation;
+    const attempt = (async () => {
+      const candidate = new IntercomClient();
+      let currentRuntime: Runtime | null = null;
+      let snapshotApplied = false;
+      type BufferedBrokerEvent =
+        | { kind: 'message'; from: SessionInfo; wire: WireMessage }
+        | { kind: 'pair_update'; status: PairStatus };
+      const bufferedEvents: BufferedBrokerEvent[] = [];
+
+      const handleIncoming = (from: SessionInfo, wire: WireMessage) => {
+        if (!currentRuntime || this.stopped || this.runtime !== currentRuntime || this.boundConvId !== convId) return;
+        try {
+          const envelope = JSON.parse(wire.content.text ?? '') as unknown;
+          validate(EnvelopeSchema, envelope);
+          if ((envelope as Envelope).id !== wire.id) {
+            throw new Error('INVALID_INPUT: envelope ID mismatch');
+          }
+          const fresh = currentRuntime.receive(from.id, envelope as Envelope);
+          this.peerNames.set(from.id, from.name ?? from.id);
+          const saved = currentRuntime.isSavedIncoming(wire.id);
+          if (!saved) {
+            candidate.sendMessageReceipt({ messageId: wire.id, status: 'queued', timestamp: Date.now() });
+            return;
+          }
+          candidate.sendMessageReceipt({
+            messageId: wire.id,
+            status: 'receiver_recorded',
+            timestamp: Date.now(),
+          });
+          this.asks?.admit();
+          if (fresh && !this.busy) {
+            this.scheduleFlush(150);
+          }
+          this.emitState();
+        } catch (error) {
+          process.stderr.write(
+            `pi-comms held or rejected incoming message: ${error instanceof Error ? error.message : String(error)}\n`,
+          );
+          this.quarantineHeldConnection(currentRuntime, candidate);
+          this.emitState();
+        }
+      };
+
+      candidate.on('error', () => undefined);
+      candidate.on('disconnected', () => {
+        this.claimedConvIds.delete(convId);
+        if (this.client === candidate) {
+          this.client = null;
+          this.pairSnapshotReady = false;
+          this.asks?.end('disconnected');
+          this.scheduleReconnect(convId);
+          this.emitState();
+        }
+      });
+      candidate.on('presence_update', (peer: SessionInfo) => {
+        if (currentRuntime && this.runtime === currentRuntime && !this.stopped) {
+          this.peerNames.set(peer.id, peer.name ?? peer.id);
+        }
+      });
+      const applyPairUpdate = (status: PairStatus) => {
+        if (!currentRuntime || this.runtime !== currentRuntime || this.stopped) return;
+        if (!isValidUuid(status.peer)) {
+          process.stderr.write(`pi-comms ignored non-UUID peer in pair_update: ${status.peer}\n`);
+          return;
+        }
+        const wasApproved = currentRuntime.isApproved(status.peer);
+        try {
+          currentRuntime.syncPairStatus(status, this.displayName(status.peer));
+        } catch (error) {
+          process.stderr.write(
+            `pi-comms pair_update error: ${error instanceof Error ? error.message : String(error)}\n`,
+          );
+          this.quarantineHeldConnection(currentRuntime, candidate);
+          this.emitState();
+          return;
+        }
+        if (status.mode === 'none' && status.reason === 'ended') {
+          this.asks?.end('revoked', undefined, status.peer);
+        } else if (wasApproved && status.mode === 'none') {
+          this.asks?.end('disconnected', undefined, status.peer);
+        }
+        this.asks?.admit();
+        if (!this.busy && currentRuntime.eligible().length) {
+          this.scheduleFlush(150);
+        }
+        this.emitState();
+      };
+      candidate.on('pair_snapshot', (items: PairStatus[]) => {
+        if (!currentRuntime || this.runtime !== currentRuntime || this.stopped) return;
+        const validItems = items.filter((item) => {
+          const ok = isValidUuid(item.peer);
+          if (!ok) {
+            process.stderr.write(`pi-comms ignored non-UUID peer in pair_snapshot: ${item.peer}\n`);
+          }
+          return ok;
+        });
+        try {
+          currentRuntime.replacePairs(validItems, (id) => this.displayName(id));
+          snapshotApplied = true;
+          if (this.client === candidate) {
+            this.pairSnapshotReady = true;
+          }
+          const pending = bufferedEvents.splice(0);
+          for (const ev of pending) {
+            if (ev.kind === 'message') {
+              handleIncoming(ev.from, ev.wire);
+            } else {
+              applyPairUpdate(ev.status);
+            }
+          }
+        } catch (error) {
+          process.stderr.write(
+            `pi-comms pair_snapshot error: ${error instanceof Error ? error.message : String(error)}\n`,
+          );
+          this.quarantineHeldConnection(currentRuntime, candidate);
+          this.emitState();
+        }
+      });
+      candidate.on('pair_update', (status: PairStatus) => {
+        if (!currentRuntime || this.runtime !== currentRuntime || this.stopped) return;
+        if (!snapshotApplied) {
+          bufferedEvents.push({ kind: 'pair_update', status });
+          return;
+        }
+        applyPairUpdate(status);
+      });
+      candidate.on('message', (from: SessionInfo, wire: WireMessage) => {
+        if (!snapshotApplied) {
+          bufferedEvents.push({ kind: 'message', from, wire });
+          return;
+        }
+        handleIncoming(from, wire);
+      });
+
+      const now = Date.now();
+      const registration: SessionRegistration = {
+        name: this.currentName ?? convId,
+        cwd: this.defaultCwd,
+        model: 'antigravity',
+        pid: process.pid,
+        startedAt: now,
+        lastActivity: now,
+        runtimeId: this.getRuntimeId(convId),
+        pairConsentV1: true,
+        durableMailboxV1: true,
+        acknowledgesReceipts: true,
+      };
+
+      try {
+        await connect(convId, registration, candidate, this.brokerUrl);
+        if (!candidate.supportsFeature(PAIR_APPROVAL_FEATURE) || !candidate.supportsFeature(DURABLE_MAILBOX_FEATURE)) {
+          const brokerVer = candidate.brokerInfo.packageVersion ?? 'unknown';
+          const localVer = readBrokerArtifactVersion(this.brokerUrl) ?? INTERCOM_PACKAGE_VERSION;
+          throw new Error(`BROKER_OUTDATED: broker=${brokerVer} adapter=${localVer}`);
+        }
+        if (this.stopped || this.generation !== startGen || this.boundConvId !== convId) {
+          await candidate.disconnect().catch(() => undefined);
+          throw new Error('CONTEXT_LOST');
+        }
+        // Reload local journal after acquiring the exclusive broker slot so an earlier
+        // E_SESSION_HELD retry never injects messages already handed off by the prior owner.
+        if (!this.claimedConvIds.has(convId)) {
+          this.loadLocalConversation(convId, true);
+        }
+        currentRuntime = this.runtime!;
+        if (currentRuntime.holdReason()) {
+          candidate.suspendForRecoveryHold();
+          throw new Error(`RECOVERY_BLOCKED: ${currentRuntime.holdReason()}`);
+        }
+
+        await candidate.listPairs();
+        if (this.stopped || this.generation !== startGen || this.runtime !== currentRuntime || this.boundConvId !== convId) {
+          await candidate.disconnect().catch(() => undefined);
+          throw new Error('CONTEXT_LOST');
+        }
+        if (currentRuntime.holdReason()) {
+          candidate.suspendForRecoveryHold();
+          throw new Error(`RECOVERY_BLOCKED: ${currentRuntime.holdReason()}`);
+        }
+
+        this.client = candidate;
+        this.claimedConvIds.add(convId);
+        this.pairSnapshotReady = snapshotApplied;
+        this.reconnectDelayMs = 1000;
+        candidate.updatePresence({
+          name: this.currentName ?? convId,
+          status: this.busy ? 'working' : 'idle',
+        });
+        this.lastPresenceAt = Date.now();
+        this.startMaintenanceTimer();
+
+        if (snapshotApplied && bufferedEvents.length) {
+          const pending = bufferedEvents.splice(0);
+          for (const ev of pending) {
+            if (ev.kind === 'message') {
+              handleIncoming(ev.from, ev.wire);
+            } else {
+              applyPairUpdate(ev.status);
+            }
+          }
+        }
+        this.asks?.admit();
+        if (!this.busy && currentRuntime.eligible().length) {
+          this.scheduleFlush(150);
+        }
+        this.emitState();
+      } catch (error) {
+        if (this.client !== candidate) {
+          this.claimedConvIds.delete(convId);
+        }
+        await candidate.disconnect().catch(() => undefined);
+        const holdSet = Boolean(currentRuntime?.holdReason() ?? this.runtime?.holdReason());
+        if (this.boundConvId === convId && this.registry.isEnabled(convId) && !holdSet) {
+          this.scheduleReconnect(convId);
+        }
+        throw error;
+      }
+    })().finally(() => {
+      if (this.connecting === attempt) {
+        this.connecting = null;
+      }
+      this.emitState();
+    });
+
+    this.connecting = attempt;
+    return attempt;
+  }
+
+  private scheduleReconnect(convId: string) {
+    if (this.stopped || this.reconnectTimer || this.boundConvId !== convId || !this.registry.isEnabled(convId)) {
+      return;
+    }
+    const delay = this.reconnectDelayMs;
+    this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, 30_000);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.stopped || this.boundConvId !== convId || !this.registry.isEnabled(convId)) return;
+      void this.ensureConnection().catch(() => undefined);
+    }, delay);
+    this.reconnectTimer.unref();
+  }
+
+  private startMaintenanceTimer() {
+    if (this.titleTimer) return;
+    this.titleTimer = setInterval(() => {
+      this.publishActivity(false);
+      void this.syncTitleFromLs();
+      void this.beforeFlush?.().catch(() => undefined);
+    }, 30_000);
+    this.titleTimer.unref();
+  }
+
+  private startBusyReconcileTimer() {
+    if (this.stopped || this.busyReconcileTimer || !this.beforeFlush) return;
+    this.busyReconcileTimer = setInterval(() => {
+      if (this.stopped || !this.busy) {
+        this.stopBusyReconcileTimer();
+        return;
+      }
+      void this.beforeFlush?.().catch(() => undefined);
+    }, this.busyReconcileIntervalMs);
+    this.busyReconcileTimer.unref();
+  }
+
+  private stopBusyReconcileTimer() {
+    if (!this.busyReconcileTimer) return;
+    clearInterval(this.busyReconcileTimer);
+    this.busyReconcileTimer = null;
+  }
+
+  private publishActivity(force = false) {
+    if (!this.client?.isConnected()) return;
+    const now = Date.now();
+    if (!force && now - this.lastPresenceAt < 60_000) return;
+    this.client.updatePresence({
+      ...(this.currentName ? { name: this.currentName } : {}),
+      status: this.busy ? 'working' : 'idle',
+    });
+    this.lastPresenceAt = now;
+  }
+
+  async syncTitleFromLs(): Promise<void> {
+    try {
+      const creds = this.liveCreds;
+      const convId = this.boundConvId;
+      if (!creds || !convId || creds.conversationId !== convId || this.stopped) return;
+      const meta = await this.getConvMeta(creds);
+      if (this.stopped || this.boundConvId !== convId || this.liveCreds !== creds) return;
+      const nextTitle = meta?.title?.trim();
+      if (!nextTitle) return;
+      if (this.lastSeenLsTitle !== null && nextTitle === this.lastSeenLsTitle) return;
+      this.lastSeenLsTitle = nextTitle;
+      if (nextTitle === this.currentName) {
+        if (this.registry.get(convId)?.lsTitle !== nextTitle) {
+          this.registry.upsert(convId, { lsTitle: nextTitle });
+        }
+        return;
+      }
+      this.currentName = nextTitle;
+      this.registry.upsert(convId, { name: nextTitle, lsTitle: nextTitle });
+      if (this.client?.isConnected() && this.client.sessionId === convId) {
+        this.client.updatePresence({ name: nextTitle });
+        this.lastPresenceAt = Date.now();
+      }
+      this.emitState();
+    } catch (err) {
+      process.stderr.write(
+        `pi-comms syncTitleFromLs error: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
+  }
+
+  private scheduleFlush(delayMs = 180, mode: 'normal' | 'backoff' | 'immediate' = 'normal') {
+    if (this.stopped) return;
+    const now = Date.now();
+    if (mode === 'immediate') {
+      this.idleBackoffUntil = 0;
+    }
+    const remainingBackoff = mode === 'normal' ? Math.max(0, this.idleBackoffUntil - now) : 0;
+    const effectiveDelay = Math.max(delayMs, remainingBackoff);
+    if (this.flushing) {
+      if (mode === 'backoff') {
+        this.pendingFlushDelayMs =
+          this.pendingFlushDelayMs === null ? effectiveDelay : Math.max(this.pendingFlushDelayMs, effectiveDelay);
+      } else {
+        this.pendingFlushDelayMs =
+          this.pendingFlushDelayMs === null ? effectiveDelay : Math.min(this.pendingFlushDelayMs, effectiveDelay);
+      }
+      return;
+    }
+    const targetDueAt = now + effectiveDelay;
+    if (this.flushTimer) {
+      if (mode === 'normal' && this.flushDueAt > 0 && (remainingBackoff > 0 || this.flushDueAt <= targetDueAt)) {
+        return;
+      }
+      if (mode === 'immediate' && this.flushDueAt > 0 && this.flushDueAt <= targetDueAt) {
+        return;
+      }
+      clearTimeout(this.flushTimer);
+    }
+    this.flushDueAt = targetDueAt;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      this.flushDueAt = 0;
+      void this.flushPendingInjections().catch((err) => {
+        process.stderr.write(
+          `pi-comms flushPendingInjections error: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+      });
+    }, effectiveDelay);
+    this.flushTimer.unref();
+  }
+
+  private renderEntryForInjection(owner: Runtime, entry: Entry, maxBytes: number): string {
+    const m = entry.message;
+    const fromName = sanitizeArgText(this.displayName(m.from));
+    const subject = sanitizeArgText(m.subject);
+    const contextHeader = messageContextLines(m)
+      .map((line) => `${sanitizeArgText(line)}\n`)
+      .join('');
+    const flagsHeader =
+      `${entry.linkage ? 'Context lost: referenced request unavailable.\n' : ''}` +
+      `${entry.reportLinkage ? 'Reported request is unavailable; work report link unverified.\n' : ''}` +
+      `${m.corrects ? `Correction to message ${m.corrects}\n` : ''}` +
+      `${sanitizeArgText(owner.reportNote(entry))}`;
+    const refsFooter = m.refs
+      .map((r) => `\n${sanitizeArgText(r.label)}: ${sanitizeArgText(r.uri)}`)
+      .join('');
+    const mcpFooter =
+      `\n\nMessage ID: ${m.id} (use as report.request when reporting on this request)\n` +
+      `Reply with respondTo: "${entry.returnHandle}" (reusable)\n` +
+      `When finished or reporting progress/input needed, call comms_message via call_mcp_tool (ServerName: "pi-comms_pi-comms", ToolName: "comms_message", Arguments: { respondTo: "${entry.returnHandle}", text: "...", report: { request: "${m.id}", state: "complete" } }) (or call comms_message directly if eager-loaded); skip courtesy acknowledgements.`;
+
+    const full =
+      `From ${fromName} · ${subject}\n` +
+      `${contextHeader}` +
+      `${flagsHeader}` +
+      `${sanitizeArgText(m.text)}` +
+      `${refsFooter}` +
+      `${mcpFooter}`;
+    const fullBytes = Buffer.byteLength(full, 'utf8');
+    if (fullBytes <= maxBytes) return full;
+
+    const rawTextBytes = Buffer.byteLength(m.text, 'utf8');
+    const truncNote = `\n\n[Truncated for host CLI arg limit (${rawTextBytes} bytes); call comms_inspect({ message: "${m.id}" }) to read the full saved message body.]`;
+    const tier2Prefix = `From ${fromName} · ${subject}\n${contextHeader}${flagsHeader}`;
+    const tier2Suffix = `${refsFooter}${mcpFooter}`;
+    const tier2Overhead = Buffer.byteLength(`${tier2Prefix}${truncNote}${tier2Suffix}`, 'utf8');
+    if (tier2Overhead <= maxBytes) {
+      const budget = maxBytes - tier2Overhead;
+      return `${tier2Prefix}${truncateUtf8(sanitizeArgText(m.text), budget)}${truncNote}${tier2Suffix}`;
+    }
+
+    const shortSubject = truncateUtf8(subject, 200);
+    const compactBody = `[Payload too large for host CLI argument (${fullBytes} bytes); call comms_inspect({ message: "${m.id}" }) to read the full saved message.]`;
+    const tier3Shell = `From ${fromName} · ${shortSubject}\n${compactBody}${mcpFooter}`;
+    if (Buffer.byteLength(tier3Shell, 'utf8') <= maxBytes) {
+      return tier3Shell;
+    }
+    const shortFrom = truncateUtf8(fromName, 120);
+    return truncateUtf8(`From ${shortFrom} · ${shortSubject}\n${compactBody}${mcpFooter}`, maxBytes);
+  }
+
+  async flushPendingInjections(): Promise<void> {
+    if (this.stopped) return;
+    if (this.flushing) {
+      this.scheduleFlush(150);
+      return;
+    }
+    this.flushing = true;
+    try {
+      while (!this.stopped) {
+        await this.beforeFlush?.().catch(() => undefined);
+        if (this.stopped) break;
+        const convId = this.boundConvId;
+        const currentRuntime = this.runtime;
+        const creds = this.liveCreds;
+        if (!convId || !currentRuntime || this.fencedConvIds.has(convId)) break;
+        if (
+          !this.registry.isEnabled(convId) ||
+          currentRuntime.holdReason() ||
+          currentRuntime.paused ||
+          this.busy ||
+          !this.client?.isConnected() ||
+          this.client.sessionId !== convId ||
+          !this.pairSnapshotReady
+        ) {
+          break;
+        }
+
+        const initialEligible = currentRuntime.eligible().filter((id) => !this.asks?.claimed(id));
+        if (!initialEligible.length) break;
+        if (!creds || creds.conversationId !== convId) break;
+
+        const wakeEpoch = this.flushWakeEpoch;
+        const idle = await this.waitUntilIdleFn(
+          creds,
+          () =>
+            this.stopped ||
+            this.busy ||
+            this.boundConvId !== convId ||
+            this.runtime !== currentRuntime ||
+            this.liveCreds !== creds ||
+            !this.client?.isConnected() ||
+            this.client.sessionId !== convId ||
+            !this.pairSnapshotReady,
+          3500,
+        );
+        if (
+          !idle ||
+          this.stopped ||
+          this.busy ||
+          this.boundConvId !== convId ||
+          this.runtime !== currentRuntime ||
+          this.liveCreds !== creds ||
+          this.fencedConvIds.has(convId) ||
+          !this.registry.isEnabled(convId) ||
+          currentRuntime.holdReason() ||
+          currentRuntime.paused ||
+          !this.client?.isConnected() ||
+          this.client.sessionId !== convId ||
+          !this.pairSnapshotReady
+        ) {
+          if (
+            !idle &&
+            this.flushWakeEpoch === wakeEpoch &&
+            !this.stopped &&
+            !this.busy &&
+            this.boundConvId === convId &&
+            this.runtime === currentRuntime &&
+            this.liveCreds === creds &&
+            this.registry.isEnabled(convId) &&
+            !currentRuntime.holdReason() &&
+            !currentRuntime.paused &&
+            this.client?.isConnected() &&
+            this.client.sessionId === convId &&
+            this.pairSnapshotReady
+          ) {
+            this.idleRetryCount++;
+            if (this.idleRetryCount <= MAX_IDLE_POLL_RETRIES) {
+              const delay = Math.min(600 * 2 ** (this.idleRetryCount - 1), 15_000);
+              this.idleBackoffUntil = Date.now() + delay;
+              this.scheduleFlush(delay, 'backoff');
+            } else {
+              process.stderr.write(
+                `pi-comms pausing idle polling for ${convId} after ${MAX_IDLE_POLL_RETRIES} retries\n`,
+              );
+            }
+          }
+          break;
+        }
+        await this.beforeFlush?.().catch(() => undefined);
+        if (
+          this.stopped ||
+          this.busy ||
+          this.boundConvId !== convId ||
+          this.runtime !== currentRuntime ||
+          this.liveCreds !== creds ||
+          this.fencedConvIds.has(convId) ||
+          !this.registry.isEnabled(convId) ||
+          currentRuntime.holdReason() ||
+          currentRuntime.paused ||
+          !this.client?.isConnected() ||
+          this.client.sessionId !== convId ||
+          !this.pairSnapshotReady
+        ) {
+          break;
+        }
+        this.idleRetryCount = 0;
+        this.idleBackoffUntil = 0;
+
+        // Recompute eligibility and plan immediately after the idle wait so any
+        // revocation, pause, hold, or ask claim during the wait takes effect.
+        const eligibleIds = currentRuntime.eligible().filter((id) => !this.asks?.claimed(id));
+        if (!eligibleIds.length) break;
+
+        const separatorBytes = 7; // '\n\n---\n\n'
+        const ids: string[] = [];
+        let renderedBytes = 0;
+        for (const id of eligibleIds) {
+          const entry = currentRuntime.entry(id);
+          if (!entry) continue;
+          const rendered = this.renderEntryForInjection(currentRuntime, entry, MAX_HOST_ARG_BYTES);
+          const itemBytes = Buffer.byteLength(rendered, 'utf8');
+          const addedBytes = ids.length ? separatorBytes + itemBytes : itemBytes;
+          if (ids.length && renderedBytes + addedBytes > MAX_HOST_ARG_BYTES) break;
+          ids.push(id);
+          renderedBytes += addedBytes;
+        }
+        const plan = currentRuntime.planIntake(ids);
+        if (!plan.deliver.length) {
+          try {
+            currentRuntime.summarized(plan.summarized);
+          } catch (error) {
+            process.stderr.write(
+              `pi-comms summarized persistence error: ${error instanceof Error ? error.message : String(error)}\n`,
+            );
+            this.quarantineHeldConnection(currentRuntime);
+            this.emitState();
+            break;
+          }
+          this.emitState();
+          continue;
+        }
+
+        const entries = plan.deliver;
+        const deliveredIds = entries.map((e) => e.message.id);
+        const content = entries
+          .map((e) => this.renderEntryForInjection(currentRuntime, e, MAX_HOST_ARG_BYTES))
+          .join('\n\n---\n\n');
+
+        const rawTitle =
+          entries.length === 1
+            ? `pi-comms: ${this.displayName(entries[0].message.from)}`
+            : `pi-comms: ${entries.length} messages`;
+        const title = truncateUtf8(sanitizeArgText(rawTitle), MAX_HOST_TITLE_BYTES);
+
+        if (
+          Buffer.byteLength(content, 'utf8') > MAX_HOST_ARG_BYTES ||
+          content.includes('\0') ||
+          title.includes('\0')
+        ) {
+          process.stderr.write('pi-comms refused host injection: invalid or oversized host CLI argument\n');
+          this.emitState();
+          break;
+        }
+
+        // Record offer before crossing the host process boundary so a crash leaves an
+        // honest uncertain-admission state rather than silently re-injecting work.
+        try {
+          currentRuntime.offered(deliveredIds, 'agy agentapi send-message');
+        } catch (error) {
+          process.stderr.write(
+            `pi-comms offered persistence error: ${error instanceof Error ? error.message : String(error)}\n`,
+          );
+          this.quarantineHeldConnection(currentRuntime);
+          this.emitState();
+          break;
+        }
+
+        try {
+          await this.injectFn(creds, title, content, this.agyBin);
+        } catch (error) {
+          process.stderr.write(
+            `pi-comms host injection failed: ${error instanceof Error ? error.message : String(error)}\n`,
+          );
+          this.emitState();
+          break;
+        }
+
+        const targetRuntime =
+          !this.stopped && this.boundConvId === convId && this.runtime ? this.runtime : currentRuntime;
+        try {
+          targetRuntime.handedOff(deliveredIds, 'agy agentapi send-message');
+          targetRuntime.summarized(plan.summarized);
+        } catch (error) {
+          process.stderr.write(
+            `pi-comms handedOff persistence error: ${error instanceof Error ? error.message : String(error)}\n`,
+          );
+          this.quarantineHeldConnection(targetRuntime);
+          this.emitState();
+          break;
+        }
+        this.emitState();
+      }
+    } finally {
+      this.flushing = false;
+      this.emitState();
+      if (this.pendingFlushDelayMs !== null && !this.stopped) {
+        const nextDelay = this.pendingFlushDelayMs;
+        this.pendingFlushDelayMs = null;
+        this.scheduleFlush(nextDelay, this.idleBackoffUntil > Date.now() ? 'backoff' : 'normal');
+      }
+    }
+  }
+
+  private async resolvePeer(
+    target: string,
+    convId = this.boundConvId,
+    startGen = this.generation,
+  ): Promise<string> {
+    try {
+      validate(Id, target);
+      return target;
+    } catch {
+      // Fall back to exact unique online peer name resolution.
+    }
+    await this.ensureConnection();
+    if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !this.client?.isConnected()) {
+      throw new Error('CONTEXT_LOST');
+    }
+    const sessions = await this.client.listSessions();
+    if (this.stopped || this.generation !== startGen || this.boundConvId !== convId) {
+      throw new Error('CONTEXT_LOST');
+    }
+    const matches = sessions.filter((p) => p.id !== this.boundConvId && isValidUuid(p.id) && p.name === target);
+    if (matches.length > 1) {
+      throw new Error(
+        `AMBIGUOUS_PEER: ${matches.map((p) => `${p.name} · ${p.id}`).join('; ')}`,
+      );
+    }
+    if (!matches.length) {
+      throw new Error(`TARGET_UNAVAILABLE: no online peer named "${target}"`);
+    }
+    this.peerNames.set(matches[0].id, matches[0].name!);
+    return matches[0].id;
+  }
+
+  private async refreshMailEvidence(ids: string[]): Promise<void> {
+    const owner = this.runtime;
+    const transport = this.client;
+    if (!owner || !transport?.isConnected() || !transport.supportsFeature(DURABLE_MAILBOX_FEATURE)) return;
+    for (let i = 0; i < ids.length; i += 30) {
+      try {
+        const evidence = await transport.mailboxEvidence(ids.slice(i, i + 30));
+        if (this.stopped || this.runtime !== owner || this.client !== transport) return;
+        owner.updateBrokerEvidence(evidence);
+      } catch {
+        // Keep existing local observations if mailbox query fails.
+      }
+    }
+  }
+
+  private wrapResult(fn: () => Promise<unknown>): Promise<ToolResultEnvelope> {
+    return (async () => {
+      try {
+        const data = await fn();
+        const text = modelView(data, (id) => this.displayName(id));
+        return { ok: true, data, observedAt: new Date().toISOString(), text };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const code = errorCode(error);
+        const nextAction = nextActionFor(code, this.boundConvId);
+        return {
+          ok: false,
+          error: { code, message, nextAction },
+          observedAt: new Date().toISOString(),
+          text: `${message}\nNext action: ${nextAction}`,
+        };
+      }
+    })();
+  }
+
+  private checkRespondToFencing(input: MessageInputType): void {
+    if ('respondTo' in input && input.respondTo) {
+      const fencedConv = this.fencedHandles.get(input.respondTo);
+      if (fencedConv) {
+        throw new Error(
+          `E_CONVERSATION_FENCED: respondTo belongs to fenced conversation ${fencedConv}`,
+        );
+      }
+    }
+  }
+
+  private async prepareSend(
+    input: MessageInputType,
+    item?: AskItem,
+    startGen = this.generation,
+  ): Promise<MessageInputType> {
+    const convId = this.boundConvId;
+    if (!this.runtime || !convId) {
+      throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+    }
+    if (this.fencedConvIds.has(convId)) {
+      throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
+    }
+    this.checkRespondToFencing(input);
+    if (!this.registry.isEnabled(convId)) {
+      throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+    }
+    this.runtime.assertOperational();
+    validate(MessageInput, input);
+    if (!this.client?.isConnected() || this.client.sessionId !== convId || !this.claimedConvIds.has(convId)) {
+      await this.ensureConnection();
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !this.runtime) {
+        throw new Error('CONTEXT_LOST');
+      }
+    }
+    const resolved = input.to
+      ? { ...input, to: await this.resolvePeer(input.to, convId, startGen) }
+      : input;
+    if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !this.runtime) {
+      throw new Error('CONTEXT_LOST');
+    }
+    const { to, source } = this.runtime.contactFor(resolved);
+    if (item) {
+      item.peer = to;
+      item.subject = source?.subject ?? input.subject;
+      item.workRef = source?.workRef ?? input.workRef;
+    }
+    if (!this.runtime.isApproved(to)) {
+      await this.ensureConnection();
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !this.runtime) {
+        throw new Error('CONTEXT_LOST');
+      }
+      if (!this.runtime.isApproved(to)) {
+        throw new Error(`CONTACT_NOT_APPROVED: peer ${this.displayName(to)} (${to}) is not approved`);
+      }
+    }
+    return resolved;
+  }
+
+  async toolPeers(rawInput: Record<string, unknown> = {}): Promise<ToolResultEnvelope> {
+    return this.wrapResult(async () => {
+      validate(PeersInput, rawInput);
+      const input = rawInput as { view?: 'known' | 'all'; cursor?: string };
+      const convId = this.boundConvId;
+      const startGen = this.generation;
+      if (!this.runtime || !convId) {
+        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+      }
+      await this.ensureConnection();
+      const owner = this.runtime;
+      if (
+        this.stopped ||
+        this.generation !== startGen ||
+        this.boundConvId !== convId ||
+        !owner ||
+        !this.client?.isConnected()
+      ) {
+        throw new Error('CONTEXT_LOST');
+      }
+      const live = (await this.client.listSessions()).filter((p) => p.id !== owner.self && isValidUuid(p.id));
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+        throw new Error('CONTEXT_LOST');
+      }
+      for (const peer of live) {
+        this.peerNames.set(peer.id, peer.name ?? peer.id);
+      }
+      const known = owner.known();
+      const all = [...new Set([...known.map((p) => p.id), ...(input.view === 'known' ? [] : live.map((p) => p.id))])];
+      const ranked = all.map((id) => {
+        const approval = known.find((p) => p.id === id);
+        const session = live.find((p) => p.id === id);
+        return {
+          id,
+          name: session?.name ?? this.peerNames.get(id) ?? approval?.name ?? id,
+          approved: Boolean(approval),
+          context: approval?.context ?? null,
+          peerLabels: owner.peerLabels(id),
+          presence: session ? 'online' : 'offline',
+          ...peerActivity(session),
+          reason: approval ? 'approved exact-session contact' : 'approval required in Pi',
+          cwd: session?.cwd,
+          lastActivity: session?.lastActivity,
+        };
+      });
+      ranked.sort(
+        (a, b) =>
+          (a.presence === 'offline' ? 2 : a.approved ? 0 : 1) -
+          (b.presence === 'offline' ? 2 : b.approved ? 0 : 1),
+      );
+      const start = input.cursor ? ranked.findIndex((p) => p.id === input.cursor) + 1 : 0;
+      if (input.cursor && !start) throw new Error('CONTEXT_LOST');
+      const items = ranked.slice(start, start + 30);
+      return {
+        items,
+        nextCursor: start + items.length < ranked.length ? items.at(-1)!.id : null,
+        nextAction: !live.length
+          ? 'No reachable pi-comms peers. Ensure Pi/Antigravity peers are running on the same broker directory.'
+          : 'Reply with comms_message({respondTo, text, report?}) or send to an approved peer ID/name.',
+      };
+    });
+  }
+
+  async toolMessage(rawInput: Record<string, unknown>): Promise<ToolResultEnvelope> {
+    return this.wrapResult(async () => {
+      const convId = this.boundConvId;
+      const startGen = this.generation;
+      if (!this.runtime || !convId) {
+        if (rawInput && typeof rawInput === 'object' && 'respondTo' in rawInput) {
+          this.checkRespondToFencing(rawInput as MessageInputType);
+        }
+        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+      }
+      if (this.fencedConvIds.has(convId)) {
+        throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
+      }
+      const resolved = await this.prepareSend(rawInput as MessageInputType, undefined, startGen);
+      const owner = this.runtime;
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !owner) {
+        throw new Error('CONTEXT_LOST');
+      }
+      let sent;
+      try {
+        sent = await owner.send(resolved);
+      } finally {
+        if (owner.holdReason()) {
+          this.quarantineHeldConnection(owner);
+        }
+      }
+      if (sent.state !== 'accepted') {
+        throw new Error(
+          `${sent.code ?? (sent.state === 'unknown' ? 'OUTCOME_UNKNOWN' : 'TARGET_UNAVAILABLE')}: message ${sent.message.id}; inspect outbox for evidence`,
+        );
+      }
+      this.emitState();
+      return sent;
+    });
+  }
+
+  async toolAsk(rawInput: Record<string, unknown>): Promise<ToolResultEnvelope> {
+    return this.wrapResult(async () => {
+      validate(AskInput, rawInput);
+      const input = rawInput as { requests: MessageInputType[]; timeoutSeconds?: number };
+      const convId = this.boundConvId;
+      const startGen = this.generation;
+      if (!this.runtime || !this.asks || !convId) {
+        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+      }
+      if (this.fencedConvIds.has(convId)) {
+        throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
+      }
+      if (!this.registry.isEnabled(convId)) {
+        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+      }
+      if (!this.client?.isConnected() || this.client.sessionId !== convId || !this.claimedConvIds.has(convId)) {
+        await this.ensureConnection();
+      }
+      const owner = this.runtime;
+      const pending = this.asks;
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !owner || !pending) {
+        throw new Error('CONTEXT_LOST');
+      }
+      const seconds = input.timeoutSeconds ?? 60;
+      const callId = randomUUID();
+      const items: AskItem[] = input.requests.map(() => ({}));
+      pending.open(callId, items);
+
+      await Promise.all(
+        input.requests.map(async (req, index) => {
+          const item = items[index];
+          try {
+            const resolved = await this.prepareSend(req, item, startGen);
+            if (this.runtime !== owner || this.asks !== pending) {
+              throw new Error('CONTEXT_LOST');
+            }
+            if (pending.ended(callId)) {
+              item.outcome = pending.ended(callId);
+              return;
+            }
+            if (owner.paused) {
+              item.outcome = 'paused';
+              return;
+            }
+            let waiting: Promise<void> | undefined;
+            const sending = owner.send(
+              resolved,
+              (entry) => {
+                waiting = pending.register(callId, item, entry, seconds);
+              },
+              'live_only',
+            );
+            const dispatched = sending.then((sent) => {
+              if (owner.holdReason()) {
+                this.quarantineHeldConnection(owner);
+              }
+              pending.sent(sent.message.id, sent.state, sent.code);
+              if (this.runtime === owner) pending.admit();
+            });
+            if (waiting) {
+              void dispatched.catch(() => pending.end('unknown', callId));
+              await waiting;
+            } else {
+              await dispatched;
+            }
+          } catch (error) {
+            if (owner.holdReason()) {
+              this.quarantineHeldConnection(owner);
+            }
+            item.outcome = pending.ended(callId) ?? 'not-sent';
+            item.code = errorCode(error);
+          }
+        }),
+      );
+
+      try {
+        pending.present(callId, NESTED_HANDOFF);
+      } catch (error) {
+        process.stderr.write(
+          `pi-comms ask admission persistence error: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        pending.end('interrupted', callId);
+        this.quarantineHeldConnection(owner);
+        this.emitState();
+        throw error;
+      }
+      const projected = pending.project(callId, seconds);
+      this.emitState();
+      return projected;
+    });
+  }
+
+  async toolInspect(rawInput: Record<string, unknown> = {}): Promise<ToolResultEnvelope> {
+    return this.wrapResult(async () => {
+      validate(InspectInput, rawInput);
+      const input = { ...rawInput } as InspectInputType;
+      const convId = this.boundConvId;
+      const startGen = this.generation;
+      if (!this.runtime || !convId) {
+        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+      }
+      if (!this.registry.isEnabled(convId)) {
+        throw new Error('OPT_IN_REQUIRED: run /comms-connect first to opt this conversation into pi-comms');
+      }
+      if (input.peer) {
+        input.peer = await this.resolvePeer(input.peer, convId, startGen);
+      }
+      const owner = this.runtime;
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !owner) {
+        throw new Error('CONTEXT_LOST');
+      }
+      const projected = owner.inspect(input);
+      const ids = new Set<string>();
+      if (input.requests) {
+        for (const id of input.requests) {
+          if (owner.isBrokerMailCandidate(id)) ids.add(id);
+        }
+      }
+      const visit = (value: unknown, depth = 0) => {
+        if (!value || typeof value !== 'object' || depth > 5) return;
+        const rec = value as Record<string, unknown>;
+        const msg = rec.message as { id?: unknown } | undefined;
+        if (typeof msg?.id === 'string' && owner.isBrokerMailCandidate(msg.id)) {
+          ids.add(msg.id);
+        }
+        if (Array.isArray(value)) {
+          for (const item of value) visit(item, depth + 1);
+        } else if (depth < 5) {
+          for (const [k, v] of Object.entries(rec)) {
+            if (k !== 'message' && k !== 'text' && k !== 'structured') visit(v, depth + 1);
+          }
+        }
+      };
+      visit(projected);
+      await this.refreshMailEvidence([...ids].slice(0, 30));
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+        throw new Error('CONTEXT_LOST');
+      }
+      const holdReason = owner.holdReason();
+      return {
+        ...owner.inspect(input),
+        localTransport: {
+          hold: this.busy ? 'busy' : owner.paused ? 'paused' : holdReason ? 'recovery' : null,
+          connectivity: this.client?.isConnected() ? 'online' : 'offline',
+        },
+        recovery: {
+          state: holdReason ? 'blocked' : 'saved',
+          ...(holdReason ? { reason: holdReason } : {}),
+        },
+      };
+    });
+  }
+
+  async toolStatus(): Promise<ToolResultEnvelope> {
+    const status = this.getStatus();
+    return {
+      ok: true,
+      data: status,
+      observedAt: new Date().toISOString(),
+      text: JSON.stringify(status, null, 2),
+    };
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    this.generation += 1;
+    this.pendingFlushDelayMs = null;
+    this.flushDueAt = 0;
+    this.idleBackoffUntil = 0;
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.titleTimer) {
+      clearInterval(this.titleTimer);
+      this.titleTimer = null;
+    }
+    this.stopBusyReconcileTimer();
+    this.asks?.end('context-lost');
+    const c = this.client;
+    this.client = null;
+    await c?.disconnect().catch(() => undefined);
+    this.emitState();
+  }
+}

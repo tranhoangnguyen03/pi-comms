@@ -17,9 +17,11 @@ await rm('plugins/antigravity/dist', { recursive: true, force: true });
 
 await mkdir('dist', { recursive: true });
 await build({
-  entryPoints: ['src/extension.ts', 'src/transport/broker/broker.ts'],
+  entryPoints: {
+    extension: 'src/adapters/pi/extension.ts',
+    'transport/broker/broker': 'src/transport/broker/broker.ts',
+  },
   outdir: 'dist',
-  outbase: 'src',
   bundle: true,
   platform: 'node',
   format: 'esm',
@@ -33,9 +35,9 @@ await writeFile('dist/VERSION', version + '\n');
 
 await mkdir('plugins/antigravity/dist/transport/broker', { recursive: true });
 await build({
-  entryPoints: ['src/antigravity/mcp.ts', 'src/antigravity/hook.ts'],
+  entryPoints: ['src/adapters/antigravity/mcp.ts', 'src/adapters/antigravity/hook.ts'],
   outdir: 'plugins/antigravity/dist',
-  outbase: 'src/antigravity',
+  outbase: 'src/adapters/antigravity',
   bundle: true,
   platform: 'node',
   format: 'esm',
@@ -45,7 +47,7 @@ await build({
   banner,
 });
 await build({
-  entryPoints: ['src/antigravity/cli.ts'],
+  entryPoints: ['src/adapters/antigravity/cli.ts'],
   outfile: 'dist/antigravity/cli.js',
   bundle: true,
   platform: 'node',

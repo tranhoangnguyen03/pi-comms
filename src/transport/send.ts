@@ -1,5 +1,5 @@
-import { sendToSession } from '../session-send.ts';
-import type { Envelope } from '../schema.ts';
+import { sendToSession } from '../core/session-send.ts';
+import type { Envelope } from '../core/schema.ts';
 import type { IntercomClient } from './broker/client.ts';
 
 /** The only production send path. Never calls the legacy fuzzy/addressed send. */
