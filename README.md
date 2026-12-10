@@ -134,6 +134,38 @@ The broker keeps mail for **7 days**, up to **256 pending messages / 32 MiB**, a
 
 `comms_ask` stays **live-only** and returns an unavailable result for an offline item, even within a batch whose other requests succeed. It never creates an offline ask or resurrects a waiter after restart. The four agent tools, organizer API, and existing inspection and contact controls are unchanged. Both peers need the F12-capable package for durable receipt support. A known older peer fails immediately with `PEER_OUTDATED`; after a broker restart, an offline peer's version may be unknown without an extra identity registry, so `queued` proves broker storage **only**. If that exact peer later returns with an old version, the broker ends the item as `peer_outdated` without delivering it. There is no best-effort downgrade. An outdated broker reports `BROKER_OUTDATED`.
 
+## Antigravity (`agy`) integration (0.3.0+)
+
+The package includes a permanent Antigravity CLI plugin (`plugins/antigravity`) and the `pi-comms-agy` helper CLI so Pi and Antigravity sessions can collaborate over the same local `pi-comms` broker (`~/.pi/agent/comms/broker.sock` or `PI_COMMS_BROKER_DIR`).
+
+### Install on any machine
+
+- **Pi + Antigravity (recommended — updates with `pi update`):**
+  ```sh
+  pi install npm:pi-comms
+  ~/.pi/agent/npm/node_modules/.bin/pi-comms-agy install --link-bin
+  ```
+- **Global npm install:**
+  ```sh
+  npm install -g pi-comms
+  pi-comms-agy install
+  ```
+- **One-shot standalone plugin copy (`npx` — installs the Antigravity plugin only; use bare `agy` + `/comms-connect`):**
+  ```sh
+  npx -y -p pi-comms pi-comms-agy install --copy
+  ```
+
+### Daily workflow
+
+- **Launch a named connected peer immediately:** `pi-comms-agy --name peer-1` (forwards extra flags such as `--model gemini-4-hydrogen-low` or `--dangerously-skip-permissions` to `agy`).
+- **Or use bare `agy`:** Start `agy`, send `/comms-connect` on Turn 1 to opt that conversation in, and optionally `/rename peer-1`.
+- **List & resume peers:** `pi-comms-agy list` shows registered conversations (`--all` includes recent `agy` sessions); `pi-comms-agy --resume peer-1` (or `--resume <uuid>` / bare `--resume`) reconnects with the same exact conversation ID and remembered approvals.
+
+**Notes & boundaries:**
+- Tested with Antigravity CLI `1.5.27` on macOS and Node `>=22.19.0` (`pi-comms` itself retains existing platform support; Antigravity integration is macOS/Linux only and refuses Windows).
+- Cross-session transport shares a single host's broker directory; replicating the npm install across machines reproduces the setup on each machine independently.
+- Pair approvals (`Allow & remember`) originate on Pi (`/comms approve <conv-id>`); interactive Antigravity sessions prompt once per MCP tool (`Always allow ... Persist to settings.json` or pass `--dangerously-skip-permissions` for unattended peers). Pause controls remain Pi-side only.
+
 ## Build and try in isolation
 
 ```sh
@@ -244,6 +276,7 @@ npm run test:base          # builds + tests production path, no paid calls
 npm test                  # Base and historical/prototype tests, no paid calls
 npm run test:original      # separate pinned original-intercom regressions
 npm run check
+npm run check:agy
 npm run test:artifact     # pack/install in isolation + rerun Base model/tool and lifecycle journeys
 ```
 

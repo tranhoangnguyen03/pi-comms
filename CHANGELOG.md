@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.0] - 2026-12-09
+
+- Add packaged Antigravity CLI plugin (`plugins/antigravity`) and `pi-comms-agy` CLI (`bin`) so Pi and Antigravity sessions share exact-ID communication, F11 pair approval, `Stop`-hook + idle gating, and F12 offline durable mailbox delivery over `pi-comms`.
+- Support standalone installation across machines via `pi install npm:pi-comms` + `pi-comms-agy install --link-bin` (symlinked updates on `pi update`), `npm install -g pi-comms` + `pi-comms-agy install`, or `npx -y -p pi-comms pi-comms-agy install --copy` (self-contained staged copy with ownership marker `.pi-comms-install.json`).
+- Enforce opt-in `/comms-connect` boundary before broker registration, re-evaluate delivery eligibility after LS idle waits, isolate per-UUID peer metadata files, scope hook/async completions to the active conversation, and fall back to Cascade `GetAllCascadeTrajectories` (`CASCADE_RUN_STATUS_IDLE`) when `GetConversation` returns 404 on resumed sessions.
+
 ## [0.2.0] - 2026-11-10
 
 - Add opt-in absolute `PI_COMMS_BROKER_DIR` so independently installed native Pi and PiG agents can join the same same-user local broker while keeping distinct private agent homes, model credentials, session histories and settings. The default per-home broker location is unchanged.

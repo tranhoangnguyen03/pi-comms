@@ -1,0 +1,729 @@
+#!/usr/bin/env node
+import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import readline from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
+import { INTERCOM_PACKAGE_VERSION } from '../../transport/broker/runtime-claim.ts';
+import { cleanSubprocessEnv } from './ls.ts';
+import { assertSupportedPlatform, resolveAgyBin, resolveAgyStateDir } from './paths.ts';
+import { PeerRegistry, type PeerRegistryRecord } from './store.ts';
+
+function writeAtomicPrivateFile(filePath: string, value: unknown): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
+  try {
+    writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+    chmodSync(tmp, 0o600);
+    renameSync(tmp, filePath);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+interface AgyConversationSummary {
+  id: string;
+  modified: string;
+  status: string;
+  title: string;
+}
+
+interface InstallMarker {
+  managedBy: string;
+  version: string;
+  mode: 'copy';
+  installedAt: string;
+}
+
+interface BinMarker {
+  managedBy: string;
+  binLink: string;
+  target: string;
+  installedAt: string;
+}
+
+const INSTALL_META_FILE = '.pi-comms-install.json';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CONV_LINE_RE =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+.+?\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(\S+)\s+(.+?)\s*$/i;
+
+function resolveRepoRoot(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  return resolve(here, '../..');
+}
+
+function getInstallTargets(env: NodeJS.ProcessEnv = process.env) {
+  const repoRoot = resolveRepoRoot();
+  const home = env.HOME?.trim() || homedir();
+  return {
+    repoRoot,
+    pluginSource: join(repoRoot, 'plugins/antigravity'),
+    cliSource: join(repoRoot, 'dist/antigravity/cli.js'),
+    pluginLink: join(home, '.gemini/config/plugins/pi-comms'),
+    binLink: join(home, '.local/bin/pi-comms-agy'),
+    binMetaFile: join(home, '.gemini/config/.pi-comms-bin.json'),
+  };
+}
+
+function readLstat(targetPath: string) {
+  try {
+    return lstatSync(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+function isManagedCopyDir(dirPath: string): boolean {
+  const stat = readLstat(dirPath);
+  if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return false;
+  const metaPath = join(dirPath, INSTALL_META_FILE);
+  const metaStat = readLstat(metaPath);
+  if (!metaStat || metaStat.isSymbolicLink() || !metaStat.isFile()) return false;
+  if (typeof process.getuid === 'function' && metaStat.uid !== process.getuid()) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as Partial<InstallMarker>;
+    return parsed.managedBy === 'pi-comms-agy';
+  } catch {
+    return false;
+  }
+}
+
+function readManagedBinMarker(metaPath: string, expectedBinLink: string): BinMarker | null {
+  const metaStat = readLstat(metaPath);
+  if (!metaStat || metaStat.isSymbolicLink() || !metaStat.isFile()) return null;
+  if (typeof process.getuid === 'function' && metaStat.uid !== process.getuid()) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as Partial<BinMarker>;
+    if (
+      parsed.managedBy !== 'pi-comms-agy' ||
+      typeof parsed.binLink !== 'string' ||
+      typeof parsed.target !== 'string'
+    ) {
+      return null;
+    }
+    if (resolve(parsed.binLink) !== resolve(expectedBinLink)) return null;
+    return parsed as BinMarker;
+  } catch {
+    return null;
+  }
+}
+
+function parseInstallFlags(args: string[]) {
+  let copy = false;
+  let linkBin = false;
+  let force = false;
+  for (const arg of args) {
+    if (arg === '--copy') copy = true;
+    else if (arg === '--link-bin') linkBin = true;
+    else if (arg === '--force') force = true;
+    else {
+      throw new Error(
+        `UNKNOWN_FLAG: unknown option "${arg}" for install (supported: --copy, --link-bin, --force)`,
+      );
+    }
+  }
+  return { copy, linkBin, force };
+}
+
+function parseUninstallFlags(args: string[]) {
+  let force = false;
+  for (const arg of args) {
+    if (arg === '--force') force = true;
+    else {
+      throw new Error(`UNKNOWN_FLAG: unknown option "${arg}" for uninstall (supported: --force)`);
+    }
+  }
+  return { force };
+}
+
+function parseListFlags(args: string[]) {
+  let showAll = false;
+  for (const arg of args) {
+    if (arg === '--all') showAll = true;
+    else {
+      throw new Error(`UNKNOWN_FLAG: unknown option "${arg}" for list (supported: --all)`);
+    }
+  }
+  return { showAll };
+}
+
+function preflightPluginDest(
+  destPath: string,
+  sourcePath: string,
+  copy: boolean,
+  force: boolean,
+): 'create' | 'unchanged' | 'replace' {
+  const stat = readLstat(destPath);
+  if (!stat) return 'create';
+
+  if (stat.isSymbolicLink()) {
+    const currentTarget = resolve(dirname(destPath), readlinkSync(destPath));
+    if (!copy && currentTarget === resolve(sourcePath)) {
+      return 'unchanged';
+    }
+    if (!force) {
+      throw new Error(
+        `Existing symlink at ${destPath} points to ${currentTarget}. Re-run with --force to replace it.`,
+      );
+    }
+    return 'replace';
+  }
+
+  if (stat.isDirectory() && isManagedCopyDir(destPath)) {
+    if (copy || force) return 'replace';
+    throw new Error(
+      `Existing managed copy at ${destPath}. Re-run with --copy to update the copy, or --force to replace with a symlink.`,
+    );
+  }
+
+  throw new Error(
+    `Refusing to overwrite non-managed path at ${destPath}. Move or remove it manually before installing pi-comms.`,
+  );
+}
+
+function preflightBinDest(
+  destPath: string,
+  sourcePath: string,
+  force: boolean,
+): 'create' | 'unchanged' | 'replace' {
+  const stat = readLstat(destPath);
+  if (!stat) return 'create';
+
+  if (stat.isSymbolicLink()) {
+    const currentTarget = resolve(dirname(destPath), readlinkSync(destPath));
+    if (currentTarget === resolve(sourcePath)) {
+      return 'unchanged';
+    }
+    if (!force) {
+      throw new Error(
+        `Existing symlink at ${destPath} points to ${currentTarget}. Re-run with --force to replace it.`,
+      );
+    }
+    return 'replace';
+  }
+
+  throw new Error(
+    `Refusing to overwrite non-symlink file at ${destPath}. Move or remove it manually before linking pi-comms-agy.`,
+  );
+}
+
+function applySymlink(
+  linkPath: string,
+  targetPath: string,
+  plan: 'create' | 'unchanged' | 'replace',
+): 'created' | 'unchanged' | 'updated' {
+  if (plan === 'unchanged') return 'unchanged';
+  mkdirSync(dirname(linkPath), { recursive: true });
+  if (plan === 'replace') {
+    const stat = readLstat(linkPath);
+    if (stat?.isSymbolicLink()) {
+      rmSync(linkPath, { force: true });
+    } else if (stat && isManagedCopyDir(linkPath)) {
+      rmSync(linkPath, { recursive: true, force: true });
+    }
+  }
+  symlinkSync(targetPath, linkPath);
+  return plan === 'create' ? 'created' : 'updated';
+}
+
+function applyStagedCopy(
+  sourcePath: string,
+  destPath: string,
+  plan: 'create' | 'replace',
+): 'copied' | 'updated' {
+  const parent = dirname(destPath);
+  mkdirSync(parent, { recursive: true });
+  const stageDir = join(parent, `.pi-comms-stage-${process.pid}-${Date.now()}`);
+  const backupDir = join(parent, `.pi-comms-backup-${process.pid}-${Date.now()}`);
+
+  rmSync(stageDir, { recursive: true, force: true });
+  rmSync(backupDir, { recursive: true, force: true });
+
+  let movedOldToBackup = false;
+  try {
+    cpSync(sourcePath, stageDir, { recursive: true });
+    const marker: InstallMarker = {
+      managedBy: 'pi-comms-agy',
+      version: INTERCOM_PACKAGE_VERSION,
+      mode: 'copy',
+      installedAt: new Date().toISOString(),
+    };
+    writeFileSync(join(stageDir, INSTALL_META_FILE), JSON.stringify(marker, null, 2) + '\n', 'utf8');
+
+    if (plan === 'replace') {
+      renameSync(destPath, backupDir);
+      movedOldToBackup = true;
+    }
+    renameSync(stageDir, destPath);
+    if (movedOldToBackup) {
+      rmSync(backupDir, { recursive: true, force: true });
+    }
+    return plan === 'create' ? 'copied' : 'updated';
+  } catch (err) {
+    rmSync(stageDir, { recursive: true, force: true });
+    if (movedOldToBackup && !readLstat(destPath) && readLstat(backupDir)) {
+      try {
+        renameSync(backupDir, destPath);
+      } catch {}
+    }
+    throw err;
+  }
+}
+
+function cmdInstall(args: string[]) {
+  const opts = parseInstallFlags(args);
+  const targets = getInstallTargets();
+
+  const isEphemeralNpx = targets.repoRoot.includes('/_npx/') || targets.repoRoot.includes('\\_npx\\');
+  if (isEphemeralNpx && (!opts.copy || opts.linkBin)) {
+    throw new Error(
+      'EPHEMERAL_NPX_INSTALL: invoked from an ephemeral npx cache. Re-run with "npx -y -p pi-comms pi-comms-agy install --copy" (without --link-bin), or use "npm install -g pi-comms" / "pi install npm:pi-comms" with --link-bin.',
+    );
+  }
+
+  const required = [
+    join(targets.pluginSource, 'plugin.json'),
+    join(targets.pluginSource, 'mcp_config.json'),
+    join(targets.pluginSource, 'hooks.json'),
+    join(targets.pluginSource, 'package.json'),
+    join(targets.pluginSource, 'LICENSE'),
+    join(targets.pluginSource, 'THIRD-PARTY-NOTICES.md'),
+    join(targets.pluginSource, 'dist/mcp.js'),
+    join(targets.pluginSource, 'dist/hook.js'),
+    join(targets.pluginSource, 'dist/VERSION'),
+    join(targets.pluginSource, 'dist/transport/broker/broker.js'),
+    join(targets.pluginSource, 'skills/comms-connect/SKILL.md'),
+    join(targets.pluginSource, 'skills/pi-comms/SKILL.md'),
+    ...(opts.linkBin ? [targets.cliSource] : []),
+  ];
+  for (const file of required) {
+    if (!existsSync(file)) {
+      throw new Error(`Missing built plugin artifact: ${file}. Run "npm run build" in ${targets.repoRoot} first.`);
+    }
+  }
+
+  const pluginPlan = preflightPluginDest(targets.pluginLink, targets.pluginSource, opts.copy, opts.force);
+  const binPlan = opts.linkBin ? preflightBinDest(targets.binLink, targets.cliSource, opts.force) : null;
+
+  if (opts.copy) {
+    const copyPlan: 'create' | 'replace' = pluginPlan === 'create' ? 'create' : 'replace';
+    const state = applyStagedCopy(targets.pluginSource, targets.pluginLink, copyPlan);
+    console.log(`Antigravity plugin (${state} copy): ${targets.pluginLink}`);
+  } else {
+    const pluginState = applySymlink(targets.pluginLink, targets.pluginSource, pluginPlan);
+    console.log(`Antigravity plugin (${pluginState}): ${targets.pluginLink} -> ${targets.pluginSource}`);
+  }
+
+  if (opts.linkBin && binPlan) {
+    const existingMarker = binPlan === 'unchanged' ? readManagedBinMarker(targets.binMetaFile, targets.binLink) : null;
+    const hadManagedMarker =
+      existingMarker !== null && resolve(existingMarker.target) === resolve(targets.cliSource);
+    const binState = applySymlink(targets.binLink, targets.cliSource, binPlan);
+    if (binPlan === 'create' || binPlan === 'replace' || hadManagedMarker) {
+      writeAtomicPrivateFile(targets.binMetaFile, {
+        managedBy: 'pi-comms-agy',
+        binLink: resolve(targets.binLink),
+        target: resolve(targets.cliSource),
+        installedAt: new Date().toISOString(),
+      } satisfies BinMarker);
+    }
+    console.log(`Shortcut binary (${binState}): ${targets.binLink} -> ${targets.cliSource}`);
+    const binDir = dirname(targets.binLink);
+    const pathDirs = (process.env.PATH || '').split(':').map((p) => resolve(p || '.'));
+    if (!pathDirs.includes(resolve(binDir))) {
+      console.log(`Note: ${binDir} is not currently in PATH.`);
+    }
+  }
+}
+
+function preflightRemovePlugin(destPath: string, expectedTarget: string, force: boolean): 'missing' | 'symlink' | 'copy' {
+  const stat = readLstat(destPath);
+  if (!stat) return 'missing';
+  if (stat.isSymbolicLink()) {
+    const currentTarget = resolve(dirname(destPath), readlinkSync(destPath));
+    if (currentTarget !== resolve(expectedTarget) && !force) {
+      throw new Error(`Refusing to remove symlink at ${destPath} pointing to ${currentTarget} without --force.`);
+    }
+    return 'symlink';
+  }
+  if (stat.isDirectory() && isManagedCopyDir(destPath)) {
+    return 'copy';
+  }
+  throw new Error(`Refusing to remove non-managed path at ${destPath}. Remove it manually if intended.`);
+}
+
+function preflightRemoveBin(destPath: string, expectedTarget: string, force: boolean): 'missing' | 'symlink' {
+  const stat = readLstat(destPath);
+  if (!stat) return 'missing';
+  if (stat.isSymbolicLink()) {
+    const currentTarget = resolve(dirname(destPath), readlinkSync(destPath));
+    if (currentTarget !== resolve(expectedTarget) && !force) {
+      throw new Error(`Refusing to remove symlink at ${destPath} pointing to ${currentTarget} without --force.`);
+    }
+    return 'symlink';
+  }
+  throw new Error(`Refusing to remove non-symlink path at ${destPath}. Remove it manually if intended.`);
+}
+
+function cmdUninstall(args: string[]) {
+  const { force } = parseUninstallFlags(args);
+  const targets = getInstallTargets();
+  const pluginPlan = preflightRemovePlugin(targets.pluginLink, targets.pluginSource, force);
+  const binMarker = readManagedBinMarker(targets.binMetaFile, targets.binLink);
+  const binPlan = binMarker ? preflightRemoveBin(targets.binLink, binMarker.target, force) : 'unmanaged';
+
+  if (pluginPlan === 'symlink') {
+    rmSync(targets.pluginLink, { force: true });
+    console.log(`Removed plugin symlink: ${targets.pluginLink}`);
+  } else if (pluginPlan === 'copy') {
+    rmSync(targets.pluginLink, { recursive: true, force: true });
+    console.log(`Removed plugin copy: ${targets.pluginLink}`);
+  } else {
+    console.log(`Plugin not present: ${targets.pluginLink}`);
+  }
+
+  if (binPlan === 'symlink') {
+    rmSync(targets.binLink, { force: true });
+    rmSync(targets.binMetaFile, { force: true });
+    console.log(`Removed shortcut binary: ${targets.binLink}`);
+  } else if (binPlan === 'missing') {
+    rmSync(targets.binMetaFile, { force: true });
+    console.log(`Shortcut binary not present: ${targets.binLink}`);
+  }
+}
+
+function listAgyConversations(agyBin: string): { rows: AgyConversationSummary[]; error?: string } {
+  try {
+    const out = execFileSync(agyBin, ['conversations', 'list', '--sort', 'age', '--limit', '0'], {
+      env: cleanSubprocessEnv(process.env),
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const rows: AgyConversationSummary[] = [];
+    for (const line of out.split(/\r?\n/)) {
+      const m = CONV_LINE_RE.exec(line.trim());
+      if (!m) continue;
+      rows.push({
+        id: m[1],
+        modified: m[2],
+        status: m[3],
+        title: m[4].trim(),
+      });
+    }
+    return { rows: rows.reverse() };
+  } catch (err) {
+    return { rows: [], error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function formatPeerRow(peer: PeerRegistryRecord, agyTitle?: string): string {
+  const name = peer.name || (agyTitle && agyTitle !== '(untitled)' ? agyTitle : '(unnamed)');
+  const status = peer.enabled ? 'enabled' : 'disabled';
+  return `${peer.conversationId}  ${status.padEnd(8)}  ${peer.updatedAt}  ${name}${peer.cwd ? `  [${peer.cwd}]` : ''}`;
+}
+
+function cmdList(args: string[]) {
+  const { showAll } = parseListFlags(args);
+  const registry = new PeerRegistry(resolveAgyStateDir());
+  const peers = registry.list();
+  const agyResult = listAgyConversations(resolveAgyBin());
+  const agyById = new Map(agyResult.rows.map((c) => [c.id, c]));
+
+  if (peers.length === 0) {
+    console.log('No registered pi-comms Antigravity peers yet.');
+    console.log('Run "pi-comms-agy" (or start "agy" and send "/comms-connect") to register a peer.');
+  } else {
+    console.log('Registered pi-comms Antigravity peers:');
+    console.log('CONVERSATION_ID                       STATUS    UPDATED_AT                NAME');
+    for (const peer of peers) {
+      console.log(formatPeerRow(peer, agyById.get(peer.conversationId)?.title));
+    }
+  }
+
+  if (showAll) {
+    if (agyResult.error) {
+      console.log(`\nNote: could not query live agy conversations (${agyResult.error}).`);
+    } else if (agyResult.rows.length > 0) {
+      console.log('\nRecent Antigravity conversations:');
+      for (const conv of agyResult.rows.slice(0, 20)) {
+        const tag = registry.isEnabled(conv.id) ? '[pi-comms]' : '          ';
+        console.log(`${conv.id}  ${tag}  ${conv.modified}  ${conv.title}`);
+      }
+    } else {
+      console.log('\nNo Antigravity conversations found.');
+    }
+  }
+}
+
+async function pickConversationInteractively(
+  peers: PeerRegistryRecord[],
+  agyConvs: AgyConversationSummary[],
+  agyError?: string,
+): Promise<string> {
+  const agyById = new Map(agyConvs.map((c) => [c.id, c]));
+  const items: Array<{ id: string; label: string }> = [];
+  const seen = new Set<string>();
+
+  for (const peer of peers) {
+    if (!peer.enabled) continue;
+    seen.add(peer.conversationId);
+    const title = peer.name || agyById.get(peer.conversationId)?.title || '(unnamed)';
+    items.push({
+      id: peer.conversationId,
+      label: `[pi-comms] ${title} (${peer.conversationId.slice(0, 8)}, ${peer.updatedAt})`,
+    });
+  }
+  for (const conv of agyConvs.slice(0, 15)) {
+    if (seen.has(conv.id)) continue;
+    items.push({
+      id: conv.id,
+      label: `[agy]      ${conv.title} (${conv.id.slice(0, 8)}, ${conv.modified})`,
+    });
+  }
+
+  if (items.length === 0) {
+    throw new Error(
+      agyError
+        ? `No Antigravity peers found, and failed to list agy conversations (${agyError}).`
+        : 'No Antigravity peers or saved conversations found to resume.',
+    );
+  }
+  if (!process.stdin.isTTY) {
+    throw new Error('Interactive --resume selection requires a TTY. Pass a peer name or conversation UUID.');
+  }
+
+  items.forEach((item, index) => {
+    console.log(`${String(index + 1).padStart(2, ' ')}) ${item.label}`);
+  });
+
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = (await rl.question(`Select conversation [1-${items.length}] (q to cancel): `)).trim();
+    if (!answer || answer.toLowerCase() === 'q') {
+      throw new Error('Cancelled.');
+    }
+    if (!/^\d+$/.test(answer)) {
+      throw new Error(`Invalid selection: ${answer}`);
+    }
+    const idx = Number.parseInt(answer, 10);
+    if (!Number.isInteger(idx) || idx < 1 || idx > items.length) {
+      throw new Error(`Invalid selection: ${answer}`);
+    }
+    return items[idx - 1].id;
+  } finally {
+    rl.close();
+  }
+}
+
+async function resolveResumeTarget(query: string | null, agyBin: string): Promise<string> {
+  const registry = new PeerRegistry(resolveAgyStateDir());
+  if (!query) {
+    const agyResult = listAgyConversations(agyBin);
+    return pickConversationInteractively(registry.list(), agyResult.rows, agyResult.error);
+  }
+
+  try {
+    return registry.resolve(query);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.startsWith('PEER_NOT_FOUND:')) {
+      throw err;
+    }
+  }
+
+  const agyResult = listAgyConversations(agyBin);
+  const agyConvs = agyResult.rows;
+  const trimmed = query.trim();
+  const titleMatches = agyConvs.filter(
+    (c) => c.title !== '(untitled)' && c.title.toLowerCase() === trimmed.toLowerCase(),
+  );
+  if (titleMatches.length === 1) return titleMatches[0].id;
+  if (titleMatches.length > 1) {
+    throw new Error(
+      `AMBIGUOUS_CONVERSATION: multiple Antigravity conversations titled "${trimmed}": ${titleMatches.map((m) => m.id).join(', ')}`,
+    );
+  }
+
+  if (/^[0-9a-f-]{4,}$/i.test(trimmed)) {
+    const prefixMatches = agyConvs.filter((c) => c.id.toLowerCase().startsWith(trimmed.toLowerCase()));
+    if (prefixMatches.length === 1) return prefixMatches[0].id;
+    if (prefixMatches.length > 1) {
+      throw new Error(
+        `AMBIGUOUS_UUID_PREFIX: "${trimmed}" matches ${prefixMatches.map((m) => m.id).join(', ')}`,
+      );
+    }
+  }
+
+  if (UUID_RE.test(trimmed)) return trimmed;
+  throw new Error(
+    agyResult.error
+      ? `PEER_NOT_FOUND: no registered peer matching "${query}", and agy query failed (${agyResult.error})`
+      : `PEER_NOT_FOUND: no registered peer or saved Antigravity conversation matching "${query}"`,
+  );
+}
+
+function parseLaunchArgs(argv: string[]) {
+  let resumeRequested = false;
+  let resumeQuery: string | null = null;
+  let name: string | null = null;
+  let initialPrompt: string | null = null;
+  const passArgs: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') {
+      passArgs.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg === '--name') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('-') || !next.trim()) {
+        throw new Error('--name requires a non-empty label value');
+      }
+      name = next.trim();
+      i++;
+      continue;
+    }
+    if (arg.startsWith('--name=')) {
+      const val = arg.slice('--name='.length);
+      if (!val.trim()) {
+        throw new Error('--name= requires a non-empty label value');
+      }
+      name = val.trim();
+      continue;
+    }
+    if (arg === '--resume' || arg === '-r') {
+      resumeRequested = true;
+      const next = argv[i + 1];
+      if (next && !next.startsWith('-')) {
+        resumeQuery = next;
+        i++;
+      }
+      continue;
+    }
+    if (arg.startsWith('--resume=')) {
+      resumeRequested = true;
+      resumeQuery = arg.slice('--resume='.length) || null;
+      continue;
+    }
+    if (arg === '-i' || arg === '--initial-prompt') {
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith('-')) {
+        throw new Error(`${arg} requires a prompt string (use --initial-prompt=... if it starts with '-')`);
+      }
+      initialPrompt = next;
+      i++;
+      continue;
+    }
+    if (arg.startsWith('--initial-prompt=')) {
+      initialPrompt = arg.slice('--initial-prompt='.length);
+      continue;
+    }
+    passArgs.push(arg);
+  }
+
+  return { resumeRequested, resumeQuery, name, initialPrompt, passArgs };
+}
+
+function printHelp() {
+  console.log(`pi-comms-agy — Antigravity TUI + pi-comms plugin manager & shortcut
+
+Usage:
+  pi-comms-agy install [--copy] [--link-bin] [--force]
+      Install ~/.gemini/config/plugins/pi-comms (symlink by default; --copy copies standalone).
+      Add --link-bin to also symlink ~/.local/bin/pi-comms-agy (e.g. after "pi install npm:pi-comms").
+  pi-comms-agy uninstall [--force]       Remove installed plugin and shortcut symlink
+  pi-comms-agy list [--all]              List registered pi-comms Antigravity peers
+  pi-comms-agy [--name <label>] [agy...] Launch new agy session with /comms-connect
+  pi-comms-agy --resume [name|uuid]      Resume registered peer (or pick interactively)
+
+Setup routes:
+  - Pi users:   pi install npm:pi-comms && ~/.pi/agent/npm/node_modules/.bin/pi-comms-agy install --link-bin
+  - Global npm: npm install -g pi-comms && pi-comms-agy install
+  - One-shot:   npx -y -p pi-comms pi-comms-agy install --copy
+
+Notes:
+  - Extra flags (e.g. --model gemini-4-hydrogen-low, --mode auto, --dangerously-skip-permissions)
+    are forwarded to agy.
+  - Once the plugin is installed, regular "agy" + "/comms-connect" also works directly.`);
+}
+
+async function main() {
+  assertSupportedPlatform('pi-comms-agy');
+  const argv = process.argv.slice(2);
+  const first = argv[0];
+
+  if (first === '-h' || first === '--help') {
+    printHelp();
+    return;
+  }
+  if (first === 'install') {
+    cmdInstall(argv.slice(1));
+    return;
+  }
+  if (first === 'uninstall') {
+    cmdUninstall(argv.slice(1));
+    return;
+  }
+  if (first === 'list') {
+    cmdList(argv.slice(1));
+    return;
+  }
+
+  const parsed = parseLaunchArgs(argv);
+  const agyBin = resolveAgyBin();
+  const agyArgs: string[] = [];
+
+  if (parsed.resumeRequested) {
+    const targetId = await resolveResumeTarget(parsed.resumeQuery, agyBin);
+    agyArgs.push('--resume', targetId);
+  }
+
+  const connectPrompt = parsed.initialPrompt
+    ? `/comms-connect\n\n${parsed.initialPrompt}`
+    : '/comms-connect';
+  agyArgs.push('-i', connectPrompt, ...parsed.passArgs);
+
+  const extraEnv: Record<string, string> = {};
+  if (parsed.name) {
+    extraEnv.PI_COMMS_AGY_NAME = parsed.name;
+  }
+
+  const child = spawn(agyBin, agyArgs, {
+    stdio: 'inherit',
+    env: cleanSubprocessEnv(process.env, extraEnv),
+  });
+
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    child.on('error', rejectPromise);
+    child.on('exit', (code, signal) => {
+      if (signal) {
+        process.kill(process.pid, signal);
+        return;
+      }
+      process.exitCode = code ?? 0;
+      resolvePromise();
+    });
+  });
+}
+
+void main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});
