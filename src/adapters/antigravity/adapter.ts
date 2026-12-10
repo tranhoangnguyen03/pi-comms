@@ -1631,7 +1631,7 @@ export class AgyCommsAdapter {
           ok: false,
           errorCode: code,
           notice: formatControlErrorNotice(
-            `Peer ${req.target ?? ''} is not online on this broker. Connect it with /comms-connect first, then retry /comms-approve.`,
+            `Peer ${req.target ?? ''} is not online on this broker. Connect it first (e.g. /comms-connect in Antigravity or start the Pi session), then retry /comms-approve.`,
           ),
         };
       }
@@ -1731,7 +1731,7 @@ export class AgyCommsAdapter {
     }
     const livePeer = live.find((p) => p.id === peerId);
     const peerName = livePeer?.name ?? this.displayName(peerId);
-    this.peerNames.set(peerId, peerName);
+    if (peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
 
     const status = await client.decidePair(peerId, mode, context);
     this.assertControlSessionActive(convId, owner, startGen);
@@ -1812,7 +1812,7 @@ export class AgyCommsAdapter {
 
     const liveMatch = live.find((p) => p.id === peerId);
     const peerName = liveMatch?.name ?? this.displayName(peerId);
-    this.peerNames.set(peerId, peerName);
+    if (peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
 
     const status = await client.decidePair(peerId, 'none', '');
     this.assertControlSessionActive(convId, owner, startGen);

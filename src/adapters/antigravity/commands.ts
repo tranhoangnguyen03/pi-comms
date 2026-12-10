@@ -80,7 +80,7 @@ function parseFlagToken(token: string): 'session' | 'remember' | 'unknown' | nul
 }
 
 export function parseHumanPairCommand(lastUserInput: string, invocationNum?: number): HumanPairCommand | null {
-  if (typeof invocationNum === 'number' && invocationNum !== 0) {
+  if (invocationNum !== undefined && invocationNum !== 0) {
     return null;
   }
   const trimmed = lastUserInput.trim();
@@ -151,6 +151,24 @@ export function parseHumanPairCommand(lastUserInput: string, invocationNum?: num
       idx++;
     }
 
+    let end = tokens.length;
+    while (end > idx) {
+      const tail = tokens[end - 1]!;
+      if (tail === '--session') sawSession = true;
+      else if (tail === '--remember') sawRemember = true;
+      else break;
+      end--;
+    }
+
+    const misplaced = tokens.slice(idx, end).find((t) => t === '--session' || t === '--remember');
+    if (misplaced !== undefined) {
+      return {
+        kind: 'error',
+        command: 'approve',
+        message: `Misplaced option "${misplaced}". Place --session or --remember before or after the topic. ${APPROVE_USAGE}`,
+      };
+    }
+
     if (sawSession && sawRemember) {
       return {
         kind: 'error',
@@ -160,7 +178,7 @@ export function parseHumanPairCommand(lastUserInput: string, invocationNum?: num
     }
 
     const mode: 'remembered' | 'session' = sawSession ? 'session' : 'remembered';
-    const rawContext = tokens.slice(idx).join(' ').trim();
+    const rawContext = tokens.slice(idx, end).join(' ').trim();
     const context = rawContext || DEFAULT_APPROVE_CONTEXT;
     if (context.length > MAX_PAIR_CONTEXT_CHARS) {
       return {

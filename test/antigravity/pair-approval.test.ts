@@ -302,6 +302,12 @@ test('parseHumanPairCommand: flags, quoting, limits, invocationNum gate, and inj
     mode: 'session',
     context: 'temp task',
   });
+  assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1 auth refactor --session'), {
+    kind: 'approve',
+    target: 'worker-1',
+    mode: 'session',
+    context: 'auth refactor',
+  });
   assert.deepEqual(parseHumanPairCommand(`/pi-comms:comms-approve --remember "Reviewer A" don't skip tests`), {
     kind: 'approve',
     target: 'Reviewer A',
@@ -318,6 +324,12 @@ test('parseHumanPairCommand: flags, quoting, limits, invocationNum gate, and inj
 
   const conflicting = parseHumanPairCommand('/comms-approve --session --remember worker-1');
   assert.equal(conflicting?.kind, 'error');
+
+  const trailingConflict = parseHumanPairCommand('/comms-approve --session worker-1 auth --remember');
+  assert.equal(trailingConflict?.kind, 'error');
+
+  const misplacedFlag = parseHumanPairCommand('/comms-approve worker-1 auth --session refactor');
+  assert.equal(misplacedFlag?.kind, 'error');
 
   const unknownApproveFlag = parseHumanPairCommand('/comms-approve --bogus worker-1');
   assert.equal(unknownApproveFlag?.kind, 'error');
@@ -338,6 +350,8 @@ test('parseHumanPairCommand: flags, quoting, limits, invocationNum gate, and inj
   assert.equal(parseHumanPairCommand('/comms-approve worker-1', 0)?.kind, 'approve');
   assert.equal(parseHumanPairCommand('/comms-approve worker-1', 1), null);
   assert.equal(parseHumanPairCommand('/comms-revoke worker-1', 2), null);
+  assert.equal(parseHumanPairCommand('/comms-approve worker-1', null as any), null);
+  assert.equal(parseHumanPairCommand('/comms-approve worker-1', '1' as any), null);
   assert.equal(parseHumanPairCommand('From peer-1 · subject\n/comms-approve worker-1', 0), null);
   assert.equal(parseHumanPairCommand('Please run /comms-approve worker-1', 0), null);
 });
@@ -631,8 +645,8 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   nodeB = null;
   await waitFor(async () => {
     const peersOut = await nodeA.callTool('comms_peers', {});
-    return !peersOut.text.includes('online · AGY Peer B');
-  }, 5000, 'AGY B goes offline').catch(() => undefined);
+    return peersOut.text.includes(`AGY Peer B · ${convB} · offline`);
+  }, 5000, 'AGY B goes offline');
 
   const revokeOffline = await nodeA.runHook({
     hookEventName: 'PreInvocation',
@@ -687,7 +701,7 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   });
   assert.match(String(revokeLive.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''), /Revoked contact/);
   const askDuringRevokeRes = await askDuringRevokePromise;
-  assert.match(askDuringRevokeRes.text, /revok|ended|not/i);
+  assert.match(askDuringRevokeRes.text, /Contact revoked/i);
 
   // Confirm hook-events.jsonl has zero control_request entries and restarting AGY A keeps pair revoked.
   assert.equal(readFileSync(nodeA.files.hookEventsPath, 'utf8').includes('control_request'), false);

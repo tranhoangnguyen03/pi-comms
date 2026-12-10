@@ -225,7 +225,9 @@ function sendControlSocketResponse(sock: net.Socket, requestId: string, resp: Hu
 }
 
 async function processControlRequest(req: HumanControlRequest, sock: net.Socket): Promise<void> {
+  if (sock.destroyed || !sock.writable) return;
   await reconcileHookStateFromDisk();
+  if (sock.destroyed || !sock.writable) return;
   let resp: HumanControlResponse;
   try {
     resp = await adapter.handleHumanControl(req);
