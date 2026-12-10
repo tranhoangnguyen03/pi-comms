@@ -1757,7 +1757,7 @@ export class AgyCommsAdapter {
     if (peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
 
     client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
-    const status = await client.decidePair(peerId, mode, context);
+    const status = await this.dispatchPairDecision(client, peerId, mode, context);
     this.assertControlSessionActive(convId, owner, startGen);
 
     try {
@@ -1837,7 +1837,7 @@ export class AgyCommsAdapter {
     if (peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
 
     client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
-    const status = await client.decidePair(peerId, 'none', '');
+    const status = await this.dispatchPairDecision(client, peerId, 'none', '');
     this.assertControlSessionActive(convId, owner, startGen);
 
     try {
@@ -1858,6 +1858,28 @@ export class AgyCommsAdapter {
       mode: 'none',
       notice: formatRevokeNotice(peerName, peerId),
     };
+  }
+
+  private async dispatchPairDecision(
+    client: IntercomClient,
+    peerId: string,
+    mode: 'remembered' | 'session' | 'none',
+    context: string,
+  ): Promise<PairStatus> {
+    try {
+      return await client.decidePair(peerId, mode, context);
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      if (
+        raw === 'PAIR_DECISION_TIMEOUT' ||
+        /disconnect|closed|ended|EPIPE|ECONNRESET|socket/i.test(raw)
+      ) {
+        throw new Error(
+          `OUTCOME_UNKNOWN: lost broker acknowledgement after sending pair decision (${raw}). Run /comms-approve or /comms-revoke to check current approvals before retrying.`,
+        );
+      }
+      throw error;
+    }
   }
 
   async toolStatus(): Promise<ToolResultEnvelope> {

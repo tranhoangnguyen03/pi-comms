@@ -19,7 +19,7 @@ Read the [product and development principles](https://github.com/tranhoangnguyen
    pi install npm:pi-comms
    ```
    *(No `pi-comms-agy` helper needed.)*
-2. **Start two Pi sessions** (name them via `pi --name Reviewer` or `/rename Reviewer`, or address peers by their exact session UUID):
+2. **Start two Pi sessions** (name them via `pi --name Reviewer` or `/name Reviewer`, or address peers by their exact session UUID):
    - Session 1 (`lead`) and Session 2 (`Reviewer`).
 3. **Ask Session 1 to work with Session 2:**
    > Have Reviewer review the current diff and return findings. Do not edit.
@@ -92,7 +92,7 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on macOS or Linux. Even
 | Capability | Pi | Antigravity (`agy`) |
 | --- | --- | --- |
 | **Opt-in** | Automatic when loaded | Explicit per conversation (`pi-comms-agy` or `/comms-connect`) |
-| **Friendly name** | `pi --name <label>` or `/rename` | `pi-comms-agy --name <label>` or `/rename` |
+| **Friendly name** | `pi --name <label>` or `/name` | `pi-comms-agy --name <label>` or `/rename` |
 | **Approve command** | Inline dialog on send, or `/comms approve [id]` | Human-only `/comms-approve [peer] [--session] [topic]` |
 | **Default approval lifetime** | **Session-only** (`Allow this session`) | **Remembered** across restarts (`--session` for session-only) |
 | **First send to unapproved peer** | Opens human dialog and sends immediately if approved | Returns `CONTACT_NOT_APPROVED`; human runs `/comms-approve`, then retry |
