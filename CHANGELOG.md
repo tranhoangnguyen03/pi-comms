@@ -2,9 +2,10 @@
 
 ## [0.4.0] - 2026-12-10
 
-- Add human-only `/comms-approve` and `/comms-revoke` slash commands in the Antigravity plugin so `agy ↔ agy` and `agy ↔ pi` sessions can approve and revoke exact pairs directly without adding any model-callable approval/revocation MCP tool.
+- Add human-only `/comms-approve` and `/comms-revoke` slash commands in the Antigravity plugin so `agy ↔ agy` (standalone with no Pi required) and `agy ↔ pi` sessions can approve and revoke exact pairs directly without adding any model-callable approval/revocation MCP tool.
 - Default `/comms-approve <peer-id|name> [topic]` to `remembered` (persists across restarts), with `--session` for session-only contact, bare `/comms-approve` / `/comms-revoke` peer listings, and offline-by-name revocation support.
 - Update `PreInvocation` interception (`invocationNum === 0` + strict slash-prefix parsing) to settle human control requests over the private `ipc.sock` without invoking the model or logging replayable approval events to `hook-events.jsonl`.
+- Rewrite `README.md`, bundled Antigravity/Pi skills, and `pi-comms-agy --help` with dedicated quickstarts for **Pi only**, **Antigravity (`agy`) only**, and **Both Pi + Antigravity** setups.
 
 ## [0.3.0] - 2026-12-09
 

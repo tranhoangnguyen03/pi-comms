@@ -1534,12 +1534,22 @@ export class AgyCommsAdapter {
     });
   }
 
-  async handleHumanControl(req: HumanControlRequest): Promise<HumanControlResponse> {
+  async handleHumanControl(
+    req: HumanControlRequest,
+    shouldAbort?: () => boolean,
+  ): Promise<HumanControlResponse> {
     if (this.stopped) {
       return {
         ok: false,
         errorCode: 'CONTEXT_LOST',
         notice: formatControlErrorNotice('Adapter stopped before handling command.'),
+      };
+    }
+    if (shouldAbort?.()) {
+      return {
+        ok: false,
+        errorCode: 'CONTROL_ABORTED',
+        notice: formatControlErrorNotice('Caller disconnected before handling command.'),
       };
     }
 
@@ -1601,6 +1611,9 @@ export class AgyCommsAdapter {
 
     try {
       await this.ensureConnection();
+      if (shouldAbort?.()) {
+        throw new Error('CONTROL_ABORTED: caller disconnected before decision dispatch');
+      }
       const owner = this.runtime;
       if (
         this.stopped ||
@@ -1614,13 +1627,13 @@ export class AgyCommsAdapter {
       }
 
       if (req.action === 'list_peers') {
-        return await this.humanListPeers(convId, owner, startGen, Boolean(req.onlyApproved));
+        return await this.humanListPeers(convId, owner, startGen, Boolean(req.onlyApproved), shouldAbort);
       }
       if (req.action === 'approve') {
-        return await this.humanApprovePair(convId, owner, startGen, req);
+        return await this.humanApprovePair(convId, owner, startGen, req, shouldAbort);
       }
       if (req.action === 'revoke') {
-        return await this.humanRevokePair(convId, owner, startGen, req);
+        return await this.humanRevokePair(convId, owner, startGen, req, shouldAbort);
       }
       throw new Error(`INVALID_INPUT: unsupported control action ${String(req.action)}`);
     } catch (error) {
@@ -1643,7 +1656,15 @@ export class AgyCommsAdapter {
     }
   }
 
-  private assertControlSessionActive(convId: string, owner: Runtime, startGen: number): IntercomClient {
+  private assertControlSessionActive(
+    convId: string,
+    owner: Runtime,
+    startGen: number,
+    shouldAbort?: () => boolean,
+  ): IntercomClient {
+    if (shouldAbort?.()) {
+      throw new Error('CONTROL_ABORTED: caller disconnected before decision dispatch');
+    }
     if (
       this.stopped ||
       this.generation !== startGen ||
@@ -1662,10 +1683,11 @@ export class AgyCommsAdapter {
     owner: Runtime,
     startGen: number,
     onlyApproved: boolean,
+    shouldAbort?: () => boolean,
   ): Promise<HumanControlResponse> {
-    const client = this.assertControlSessionActive(convId, owner, startGen);
+    const client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
     const live = (await client.listSessions()).filter((p) => p.id !== convId && isValidUuid(p.id));
-    this.assertControlSessionActive(convId, owner, startGen);
+    this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
     for (const peer of live) {
       if (peer.name) this.peerNames.set(peer.id, peer.name);
     }
@@ -1704,6 +1726,7 @@ export class AgyCommsAdapter {
     owner: Runtime,
     startGen: number,
     req: HumanControlRequest,
+    shouldAbort?: () => boolean,
   ): Promise<HumanControlResponse> {
     const rawTarget = req.target?.trim() || '';
     if (!rawTarget) {
@@ -1723,9 +1746,9 @@ export class AgyCommsAdapter {
       throw new Error('PAIR_INVALID_DECISION: cannot approve contact with your own session ID');
     }
 
-    let client = this.assertControlSessionActive(convId, owner, startGen);
+    let client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
     const live = (await client.listSessions()).filter((p) => p.id !== convId && isValidUuid(p.id));
-    client = this.assertControlSessionActive(convId, owner, startGen);
+    client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
     for (const peer of live) {
       if (peer.name) this.peerNames.set(peer.id, peer.name);
     }
@@ -1733,6 +1756,7 @@ export class AgyCommsAdapter {
     const peerName = livePeer?.name ?? this.displayName(peerId);
     if (peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
 
+    client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
     const status = await client.decidePair(peerId, mode, context);
     this.assertControlSessionActive(convId, owner, startGen);
 
@@ -1767,15 +1791,16 @@ export class AgyCommsAdapter {
     owner: Runtime,
     startGen: number,
     req: HumanControlRequest,
+    shouldAbort?: () => boolean,
   ): Promise<HumanControlResponse> {
     const rawTarget = req.target?.trim() || '';
     if (!rawTarget) {
       throw new Error('PAIR_INVALID_DECISION: missing target peer ID or name');
     }
 
-    let client = this.assertControlSessionActive(convId, owner, startGen);
+    let client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
     const live = (await client.listSessions()).filter((p) => p.id !== convId && isValidUuid(p.id));
-    client = this.assertControlSessionActive(convId, owner, startGen);
+    client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
     for (const peer of live) {
       if (peer.name) this.peerNames.set(peer.id, peer.name);
     }
@@ -1793,11 +1818,6 @@ export class AgyCommsAdapter {
           candidates.set(knownPeer.id, this.displayName(knownPeer.id));
         }
       }
-      for (const livePeer of live) {
-        if (livePeer.name) {
-          candidates.set(livePeer.id, livePeer.name);
-        }
-      }
       const matches = [...candidates.entries()].filter(([, name]) => name === rawTarget);
       if (matches.length > 1) {
         throw new Error(
@@ -1805,7 +1825,9 @@ export class AgyCommsAdapter {
         );
       }
       if (!matches.length) {
-        throw new Error(`TARGET_UNAVAILABLE: no approved or online peer named "${rawTarget}"`);
+        throw new Error(
+          `TARGET_UNAVAILABLE: no approved peer named "${rawTarget}". Run /comms-revoke to list approved peer IDs.`,
+        );
       }
       peerId = matches[0]![0];
     }
@@ -1814,6 +1836,7 @@ export class AgyCommsAdapter {
     const peerName = liveMatch?.name ?? this.displayName(peerId);
     if (peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
 
+    client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
     const status = await client.decidePair(peerId, 'none', '');
     this.assertControlSessionActive(convId, owner, startGen);
 

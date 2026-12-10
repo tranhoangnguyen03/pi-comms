@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import http from 'node:http';
+import net from 'node:net';
 import {
   chmodSync,
   existsSync,
@@ -14,6 +15,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { after } from 'node:test';
+import { AgyCommsAdapter } from '../../src/adapters/antigravity/adapter.ts';
 import { parseHumanPairCommand } from '../../src/adapters/antigravity/commands.ts';
 import { getTempRunFiles, resolveTempRunDir } from '../../src/adapters/antigravity/paths.ts';
 
@@ -269,89 +271,100 @@ function readInjections(convId: string) {
 }
 
 test('parseHumanPairCommand: flags, quoting, limits, invocationNum gate, and injection safety', () => {
-  assert.deepEqual(parseHumanPairCommand('/comms-approve'), { kind: 'approve_list' });
-  assert.deepEqual(parseHumanPairCommand('/pi-comms:comms-approve'), { kind: 'approve_list' });
-  assert.deepEqual(parseHumanPairCommand('/comms-approve --help'), { kind: 'approve_list' });
-  assert.deepEqual(parseHumanPairCommand('/comms-approve -h'), { kind: 'approve_list' });
+  assert.deepEqual(parseHumanPairCommand('/comms-approve', 0), { kind: 'approve_list' });
+  assert.deepEqual(parseHumanPairCommand('/pi-comms:comms-approve', 0), { kind: 'approve_list' });
+  assert.deepEqual(parseHumanPairCommand('/comms-approve --help', 0), { kind: 'approve_list' });
+  assert.deepEqual(parseHumanPairCommand('/comms-approve -h', 0), { kind: 'approve_list' });
 
-  assert.deepEqual(parseHumanPairCommand('/comms-revoke'), { kind: 'revoke_list' });
-  assert.deepEqual(parseHumanPairCommand('/pi-comms:comms-revoke'), { kind: 'revoke_list' });
-  assert.deepEqual(parseHumanPairCommand('/comms-revoke --help'), { kind: 'revoke_list' });
+  assert.deepEqual(parseHumanPairCommand('/comms-revoke', 0), { kind: 'revoke_list' });
+  assert.deepEqual(parseHumanPairCommand('/pi-comms:comms-revoke', 0), { kind: 'revoke_list' });
+  assert.deepEqual(parseHumanPairCommand('/comms-revoke --help', 0), { kind: 'revoke_list' });
 
-  assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1'), {
+  assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1', 0), {
     kind: 'approve',
     target: 'worker-1',
     mode: 'remembered',
     context: 'Approved via /comms-approve',
   });
-  assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1 check auth retries'), {
+  assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1 check auth retries', 0), {
     kind: 'approve',
     target: 'worker-1',
     mode: 'remembered',
     context: 'check auth retries',
   });
-  assert.deepEqual(parseHumanPairCommand('/comms-approve --session worker-1 temp task'), {
+  assert.deepEqual(parseHumanPairCommand('/comms-approve --session worker-1 temp task', 0), {
     kind: 'approve',
     target: 'worker-1',
     mode: 'session',
     context: 'temp task',
   });
-  assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1 --session temp task'), {
+  assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1 --session temp task', 0), {
     kind: 'approve',
     target: 'worker-1',
     mode: 'session',
     context: 'temp task',
   });
-  assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1 auth refactor --session'), {
+  assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1 auth refactor --session', 0), {
     kind: 'approve',
     target: 'worker-1',
     mode: 'session',
     context: 'auth refactor',
   });
-  assert.deepEqual(parseHumanPairCommand(`/pi-comms:comms-approve --remember "Reviewer A" don't skip tests`), {
+  assert.deepEqual(parseHumanPairCommand(`/pi-comms:comms-approve --remember "Reviewer A" don't skip tests`, 0), {
     kind: 'approve',
     target: 'Reviewer A',
     mode: 'remembered',
     context: "don't skip tests",
   });
-  assert.deepEqual(parseHumanPairCommand(`/comms-revoke 'Reviewer A'`), {
+  assert.deepEqual(parseHumanPairCommand(`/comms-revoke 'Reviewer A'`, 0), {
     kind: 'revoke',
     target: 'Reviewer A',
   });
 
-  const unclosed = parseHumanPairCommand('/comms-approve "Reviewer A');
+  const unclosed = parseHumanPairCommand('/comms-approve "Reviewer A', 0);
   assert.equal(unclosed?.kind, 'error');
+  assert.match(unclosed?.kind === 'error' ? unclosed.message : '', /Unclosed/);
 
-  const conflicting = parseHumanPairCommand('/comms-approve --session --remember worker-1');
+  const conflicting = parseHumanPairCommand('/comms-approve --session --remember worker-1', 0);
   assert.equal(conflicting?.kind, 'error');
+  assert.match(conflicting?.kind === 'error' ? conflicting.message : '', /Conflicting flags/);
 
-  const trailingConflict = parseHumanPairCommand('/comms-approve --session worker-1 auth --remember');
+  const trailingConflict = parseHumanPairCommand('/comms-approve --session worker-1 auth --remember', 0);
   assert.equal(trailingConflict?.kind, 'error');
+  assert.match(trailingConflict?.kind === 'error' ? trailingConflict.message : '', /Conflicting flags/);
 
-  const misplacedFlag = parseHumanPairCommand('/comms-approve worker-1 auth --session refactor');
+  const misplacedFlag = parseHumanPairCommand('/comms-approve worker-1 auth --session refactor', 0);
   assert.equal(misplacedFlag?.kind, 'error');
+  assert.match(misplacedFlag?.kind === 'error' ? misplacedFlag.message : '', /Misplaced option/);
 
-  const unknownApproveFlag = parseHumanPairCommand('/comms-approve --bogus worker-1');
+  const unknownApproveFlag = parseHumanPairCommand('/comms-approve --bogus worker-1', 0);
   assert.equal(unknownApproveFlag?.kind, 'error');
+  assert.match(unknownApproveFlag?.kind === 'error' ? unknownApproveFlag.message : '', /Unknown option/);
 
-  const missingTarget = parseHumanPairCommand('/comms-approve --session');
+  const missingTarget = parseHumanPairCommand('/comms-approve --session', 0);
   assert.equal(missingTarget?.kind, 'error');
+  assert.match(missingTarget?.kind === 'error' ? missingTarget.message : '', /Missing peer/);
 
-  const longTopic = parseHumanPairCommand(`/comms-approve worker-1 ${'x'.repeat(301)}`);
+  const longTopic = parseHumanPairCommand(`/comms-approve worker-1 ${'x'.repeat(301)}`, 0);
   assert.equal(longTopic?.kind, 'error');
+  assert.match(longTopic?.kind === 'error' ? longTopic.message : '', /exceeds 300/);
 
-  const extraRevokeArg = parseHumanPairCommand('/comms-revoke peer-1 extra');
+  const extraRevokeArg = parseHumanPairCommand('/comms-revoke peer-1 extra', 0);
   assert.equal(extraRevokeArg?.kind, 'error');
+  assert.match(extraRevokeArg?.kind === 'error' ? extraRevokeArg.message : '', /Expected one peer/);
 
-  const unknownRevokeFlag = parseHumanPairCommand('/comms-revoke --session peer-1');
+  const unknownRevokeFlag = parseHumanPairCommand('/comms-revoke --session peer-1', 0);
   assert.equal(unknownRevokeFlag?.kind, 'error');
+  assert.match(unknownRevokeFlag?.kind === 'error' ? unknownRevokeFlag.message : '', /Unknown option/);
 
-  // Strict human-turn & start-of-input guards.
+  // Strict human-turn & start-of-input guards (including omitted invocationNum).
   assert.equal(parseHumanPairCommand('/comms-approve worker-1', 0)?.kind, 'approve');
+  assert.equal(parseHumanPairCommand('/comms-approve worker-1', undefined), null);
+  assert.equal(parseHumanPairCommand('/comms-revoke worker-1', undefined), null);
   assert.equal(parseHumanPairCommand('/comms-approve worker-1', 1), null);
   assert.equal(parseHumanPairCommand('/comms-revoke worker-1', 2), null);
-  assert.equal(parseHumanPairCommand('/comms-approve worker-1', null as any), null);
-  assert.equal(parseHumanPairCommand('/comms-approve worker-1', '1' as any), null);
+  assert.equal(parseHumanPairCommand('/comms-approve worker-1', null), null);
+  assert.equal(parseHumanPairCommand('/comms-approve worker-1', '1'), null);
   assert.equal(parseHumanPairCommand('From peer-1 · subject\n/comms-approve worker-1', 0), null);
   assert.equal(parseHumanPairCommand('Please run /comms-approve worker-1', 0), null);
 });
@@ -446,7 +459,41 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   assert.equal(logAfterList.includes('control_request'), false);
   assert.equal(logAfterList.includes('comms-approve'), false);
 
-  // 4. Security guards: invocationNum != 0 & peer-injected text must NOT execute /comms-approve.
+  // 4. Security & error guards: omitted/non-zero invocationNum, missing ipc.sock, offline UUID, disconnected caller, & peer-injected text.
+  const missingSockRun = join(shortRunRoot, 'no-sock-run');
+  mkdirSync(missingSockRun, { recursive: true });
+  const noServerRes = await new Promise<{ code: number | null; parsed: any }>((resolveNoSock, rejectNoSock) => {
+    const child = spawn(process.execPath, [builtHookPath], {
+      env: { ...nodeA.env, PI_COMMS_AGY_RUN_DIR: missingSockRun },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    child.stdout.on('data', (d) => (stdout += d.toString('utf8')));
+    child.on('error', rejectNoSock);
+    child.on('exit', (code) => resolveNoSock({ code, parsed: JSON.parse(stdout.trim() || '{}') }));
+    child.stdin.end(
+      JSON.stringify({
+        hookEventName: 'PreInvocation',
+        conversationId: convA,
+        invocationNum: 0,
+        lastUserInput: `/comms-approve ${convB}`,
+        cwd: repoRoot,
+      }),
+    );
+  });
+  assert.equal(noServerRes.code, 0);
+  assert.equal(noServerRes.parsed.terminationBehavior, 'terminate');
+  assert.match(String(noServerRes.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''), /not running/);
+
+  const omittedTurn = await nodeA.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convA,
+    lastUserInput: `/comms-approve ${convB}`,
+    cwd: repoRoot,
+  });
+  assert.deepEqual(omittedTurn.parsed, {});
+  assert.equal((await nodeA.status()).approvedPeers.includes(convB), false);
+
   const nonZeroTurn = await nodeA.runHook({
     hookEventName: 'PreInvocation',
     conversationId: convA,
@@ -469,6 +516,54 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
 
   // Stop clears busy after the simulated PreInvocation above.
   await nodeA.runHook({ hookEventName: 'Stop', conversationId: convA, cwd: repoRoot });
+
+  // Offline unregistered UUID returns helpful offline guidance.
+  const offlineUuidApprove = await nodeA.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convA,
+    invocationNum: 0,
+    lastUserInput: `/comms-approve ${randomUUID()}`,
+    cwd: repoRoot,
+  });
+  assert.equal(offlineUuidApprove.parsed.terminationBehavior, 'terminate');
+  assert.match(
+    String(offlineUuidApprove.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''),
+    /not online on this broker/,
+  );
+
+  // Disconnected IPC socket aborts before mutating pair consent; shouldAbort aborts handleHumanControl cleanly.
+  await new Promise<void>((resolveDisc, rejectDisc) => {
+    const rawSock = net.createConnection(nodeA.files.ipcSockPath, () => {
+      rawSock.write(
+        JSON.stringify({
+          kind: 'control_request',
+          requestId: randomUUID(),
+          conversationId: convA,
+          cwd: repoRoot,
+          action: 'approve',
+          target: convB,
+          mode: 'session',
+          context: 'should abort on disconnect',
+        }) + '\n',
+        () => {
+          rawSock.destroy();
+          resolveDisc();
+        },
+      );
+    });
+    rawSock.on('error', rejectDisc);
+  });
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal((await nodeA.status()).approvedPeers.includes(convB), false);
+
+  const abortAdapter = new AgyCommsAdapter({ stateDir: join(root, 'abort-state'), cwd: repoRoot });
+  const abortedResp = await abortAdapter.handleHumanControl(
+    { kind: 'control_request', requestId: randomUUID(), conversationId: convA, action: 'approve', target: convB },
+    () => true,
+  );
+  assert.equal(abortedResp.ok, false);
+  assert.equal(abortedResp.errorCode, 'CONTROL_ABORTED');
+  await abortAdapter.stop();
 
   // Self-approval fails cleanly.
   const selfApprove = await nodeA.runHook({
@@ -613,7 +708,7 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   await nodeC.stop();
   nodeC = null;
 
-  // 8. Ambiguous online peer name fails cleanly with AMBIGUOUS_PEER.
+  // 8. Ambiguous online peer name fails cleanly with AMBIGUOUS_PEER, while /comms-revoke ignores unapproved lookalikes.
   const runParentDup = join(shortRunRoot, 'runDup');
   const dupPeer = createMcpNode(agentDir, brokerDir, runParentDup);
   t.after(() => dupPeer.stop());
@@ -629,9 +724,25 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
     cwd: repoRoot,
   });
   assert.match(String(ambigApprove.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''), /AMBIGUOUS_PEER/);
-  await dupPeer.stop();
 
-  // 9. /comms-revoke works by quoted name even while AGY B is OFFLINE, and never replays after disk log reconcile.
+  // Unapproved peer name must not be revocable, and unapproved same-named dupPeer must not block offline revoke of approved convB.
+  nodeC = createMcpNode(agentDir, brokerDir, runParentC);
+  await nodeC.bootConversation(convC, ls.lsAddress);
+  const revokeUnapproved = await nodeA.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convA,
+    invocationNum: 0,
+    lastUserInput: '/comms-revoke "AGY Peer C"',
+    cwd: repoRoot,
+  });
+  assert.match(
+    String(revokeUnapproved.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''),
+    /no approved peer named "AGY Peer C"/,
+  );
+  await nodeC.stop();
+  nodeC = null;
+
+  // 9. /comms-revoke works by quoted name even while AGY B is OFFLINE (with unapproved dupPeer online!), and never replays after disk log reconcile.
   const bareRevoke = await nodeA.runHook({
     hookEventName: 'PreInvocation',
     conversationId: convA,
@@ -659,6 +770,7 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   assert.equal(revokeOffline.parsed.terminationBehavior, 'terminate');
   assert.match(String(revokeOffline.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''), /Revoked contact: AGY Peer B/);
   assert.equal((await nodeA.status()).approvedPeers.includes(convB), false);
+  await dupPeer.stop();
 
   // Prior authorized history remains inspectable, while new sends fail.
   const inspectOld = await nodeA.callTool('comms_inspect', { requests: [reqIdMatch[1]] });

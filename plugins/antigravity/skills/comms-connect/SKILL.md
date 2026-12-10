@@ -1,6 +1,6 @@
 ---
 name: comms-connect
-description: Connect this Antigravity session to pi-comms for bidirectional messaging with Pi sessions (and peer discovery across Pi and Antigravity sessions).
+description: Connect this Antigravity session to pi-comms for bidirectional messaging and discovery with Antigravity and Pi sessions.
 ---
 
 # Connect to pi-comms

@@ -225,12 +225,13 @@ function sendControlSocketResponse(sock: net.Socket, requestId: string, resp: Hu
 }
 
 async function processControlRequest(req: HumanControlRequest, sock: net.Socket): Promise<void> {
-  if (sock.destroyed || !sock.writable) return;
+  const isDisconnected = () => sock.destroyed || !sock.writable;
+  if (isDisconnected()) return;
   await reconcileHookStateFromDisk();
-  if (sock.destroyed || !sock.writable) return;
+  if (isDisconnected()) return;
   let resp: HumanControlResponse;
   try {
-    resp = await adapter.handleHumanControl(req);
+    resp = await adapter.handleHumanControl(req, isDisconnected);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     resp = { ok: false, errorCode: 'CONTROL_FAILED', notice: `[pi-comms] ${msg}` };
@@ -407,7 +408,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'comms_message',
     description:
-      'Send {to,subject,text,workRef?,recipientLabel?,handoverFrom?,structured?} for a new exchange, or reply/report with {respondTo,text,structured?,report?:{request,state}} where state is progress|needs-input|blocked|complete.',
+      'Send {to,subject,text,refs?,corrects?,workRef?,recipientLabel?,handoverFrom?,structured?} for a new exchange, or reply/report with {respondTo,text,refs?,corrects?,structured?,report?:{request,state}} where state is progress|needs-input|blocked|complete.',
     inputSchema: MessageInput,
   },
   {

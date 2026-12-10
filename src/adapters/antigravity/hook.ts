@@ -77,26 +77,34 @@ interface IpcControlResponse {
   notice?: string;
 }
 
+type IpcControlOutcome =
+  | { status: 'response'; resp: IpcControlResponse }
+  | { status: 'unavailable' }
+  | { status: 'timeout' }
+  | { status: 'closed' };
+
 function sendIpcControlRequest(
   sockPath: string,
   payload: unknown,
   timeoutMs = 10000,
-): Promise<IpcControlResponse | null> {
-  if (!existsSync(sockPath)) return Promise.resolve(null);
+): Promise<IpcControlOutcome> {
+  if (!existsSync(sockPath)) return Promise.resolve({ status: 'unavailable' });
   return new Promise((resolve) => {
     const client = net.createConnection(sockPath);
     let settled = false;
+    let wroteRequest = false;
     let buf = '';
-    const done = (result: IpcControlResponse | null) => {
+    const done = (result: IpcControlOutcome) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       client.destroy();
       resolve(result);
     };
-    const timer = setTimeout(() => done(null), timeoutMs);
+    const timer = setTimeout(() => done(wroteRequest ? { status: 'timeout' } : { status: 'unavailable' }), timeoutMs);
 
     client.on('connect', () => {
+      wroteRequest = true;
       client.write(JSON.stringify(payload) + '\n');
     });
     client.on('data', (chunk) => {
@@ -105,24 +113,25 @@ function sendIpcControlRequest(
       if (nl === -1) return;
       const line = buf.slice(0, nl).trim();
       try {
-        done(JSON.parse(line) as IpcControlResponse);
+        done({ status: 'response', resp: JSON.parse(line) as IpcControlResponse });
       } catch {
-        done(null);
+        done({ status: 'closed' });
       }
     });
     client.on('end', () => {
       const line = buf.trim();
       if (!line) {
-        done(null);
+        done(wroteRequest ? { status: 'closed' } : { status: 'unavailable' });
         return;
       }
       try {
-        done(JSON.parse(line) as IpcControlResponse);
+        done({ status: 'response', resp: JSON.parse(line) as IpcControlResponse });
       } catch {
-        done(null);
+        done({ status: 'closed' });
       }
     });
-    client.on('error', () => done(null));
+    client.on('close', () => done(wroteRequest ? { status: 'closed' } : { status: 'unavailable' }));
+    client.on('error', () => done(wroteRequest ? { status: 'closed' } : { status: 'unavailable' }));
   });
 }
 
@@ -249,13 +258,17 @@ async function main() {
                   action: 'revoke',
                   target: cmd.target,
                 };
-      const resp = await sendIpcControlRequest(files.ipcSockPath, controlReq);
+      const outcome = await sendIpcControlRequest(files.ipcSockPath, controlReq);
       if (
-        !resp ||
-        resp.kind !== 'control_response' ||
-        resp.requestId !== controlReq.requestId ||
-        typeof resp.notice !== 'string'
+        outcome.status === 'response' &&
+        outcome.resp.kind === 'control_response' &&
+        outcome.resp.requestId === controlReq.requestId &&
+        typeof outcome.resp.notice === 'string'
       ) {
+        process.stdout.write(formatPreInvocationNotice(outcome.resp.notice));
+        return;
+      }
+      if (outcome.status === 'unavailable') {
         process.stdout.write(
           formatPreInvocationNotice(
             formatControlErrorNotice(
@@ -265,7 +278,13 @@ async function main() {
         );
         return;
       }
-      process.stdout.write(formatPreInvocationNotice(resp.notice));
+      process.stdout.write(
+        formatPreInvocationNotice(
+          formatControlErrorNotice(
+            'Timed out or lost connection waiting for pi-comms MCP server after sending the request. Run /comms-approve or /comms-revoke to check current approvals before retrying.',
+          ),
+        ),
+      );
       return;
     }
   }

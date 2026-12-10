@@ -1,11 +1,11 @@
 ---
 name: pi-comms
-description: Use when coordinating existing Pi sessions, choosing send vs ask, requesting parallel reviews, handling clarifications, late replies or a handover. Short communication recipes.
+description: Use when coordinating existing Pi or Antigravity sessions, choosing send vs ask, requesting parallel reviews, handling clarifications, late replies or a handover. Short communication recipes.
 ---
 
-# Communicate with Pi colleagues
+# Communicate with colleagues
 
-Use this skill for multi-step collaboration, not every message. pi-comms connects **existing** sessions. Find peers with `comms_peers`, send requests with `comms_message`, wait for a first reply with `comms_ask`, and inspect available evidence with `comms_inspect`. The owner approves a new contact at first send; repeat approvals are not normally needed while that runtime remains loaded.
+Use this skill for multi-step collaboration, not every message. pi-comms connects **existing** Pi and Antigravity (`agy`) sessions on the shared broker. Find peers with `comms_peers`, send requests with `comms_message`, wait for a first reply with `comms_ask`, and inspect available evidence with `comms_inspect`. The owner approves a new contact at first send from Pi (or via `/comms-approve` from Antigravity), choosing session-only or remembered consent.
 
 ## Choose the least disruptive call
 
@@ -60,11 +60,11 @@ Avoid acknowledgement-only traffic. Send questions, corrections, findings and ma
 
 Use `comms_inspect({requests:["<actual outgoing message ID>"]})` to check **that request**, or `comms_inspect({})` for a quick overview. Do not poll repeatedly without a reason. Timeout ends the local wait, not the colleague's work. Pause holds incoming admission until `/comms resume`; Stop only stops the current run. Human input and drafts take priority over peer messages.
 
-An asynchronous `comms_message` to an **exact, previously approved offline Pi session ID** may be saved by the broker and later offered to that same session. `queued` means broker disk acceptance, **not** model reading or task completion. `comms_ask` stays live-only; an offline item ends independently and other batch items may continue. Never choose an offline recipient by a similar name or successor session, and do not send an uncertain operation again with a new ID.
+An asynchronous `comms_message` to an **exact, previously approved offline session ID** (Pi or Antigravity) may be saved by the broker and later offered to that same session when it returns or resumes. `queued` means broker disk acceptance, **not** model reading or task completion. `comms_ask` stays live-only; an offline item ends independently and other batch items may continue. Never choose an offline recipient by a similar name or successor session, and do not send an uncertain operation again with a new ID.
 
 Inspect uncertain outgoing operations before retrying. For **uncertain incoming Pi admission**, do not use tools to replay messages: tell the owner to use read-only `/comms inspect` and choose **Deliver again** (possible duplicate work) or **Dismiss** via `/comms requests`. Normal waiting and uncertain messages have separate counts.
 
-Saved Pi sessions restore prior messages, linked work, return handles, historical access, and Pause before broker registration. The broker owns **one unordered A–B approval**, valid in both directions: **Allow this session** survives a brief socket drop while both original Pi runtimes stay alive, but ends on runtime reload/replacement, normal unregister or broker restart; **Allow & remember** survives restarts until either peer revokes it. A decline stores no refusal. Old F10 contact decisions are historical records, not new broker permission. Forked or replaced sessions inherit no approval. Users control consent; the agent cannot approve for them. `/comms approve` Cancel/Esc leaves consent unchanged. Fresh/ephemeral Pi sessions may work live, but cannot claim saved receipts until their native entries reach disk. Old local `comms_ask` waiters never resume.
+Saved Pi sessions restore prior messages, linked work, return handles, historical access, and Pause before broker registration (Antigravity sessions similarly restore conversation records and return handles under `agy-state/`). The broker owns **one unordered A–B approval**, valid in both directions: **Allow this session** (`--session` in Antigravity) survives a brief socket drop while both original runtimes stay alive, but ends on runtime reload/replacement, normal unregister or broker restart; **Allow & remember** (default for `/comms-approve` in Antigravity) survives restarts until either peer revokes it (`/comms revoke` in Pi, `/comms-revoke` in Antigravity). A decline stores no refusal. Old F10 contact decisions are historical records, not new broker permission. Forked, `/clear`-ed, or replaced sessions inherit no approval. Users control consent; the agent cannot approve for them. `/comms approve` Cancel/Esc leaves consent unchanged. Fresh/ephemeral sessions may work live, but cannot claim saved receipts until saved to disk. Old local `comms_ask` waiters never resume.
 
 ## Explicit handover without changing identities
 

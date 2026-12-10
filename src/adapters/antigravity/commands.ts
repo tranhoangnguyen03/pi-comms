@@ -79,8 +79,8 @@ function parseFlagToken(token: string): 'session' | 'remember' | 'unknown' | nul
   return 'unknown';
 }
 
-export function parseHumanPairCommand(lastUserInput: string, invocationNum?: number): HumanPairCommand | null {
-  if (invocationNum !== undefined && invocationNum !== 0) {
+export function parseHumanPairCommand(lastUserInput: string, invocationNum: unknown): HumanPairCommand | null {
+  if (invocationNum !== 0) {
     return null;
   }
   const trimmed = lastUserInput.trim();
