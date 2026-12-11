@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -15,6 +15,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
@@ -817,21 +818,56 @@ Notes:
     absolute PI_COMMS_BROKER_DIR across Pi and agy shells to isolate or override.`);
 }
 
-function cleanupTrackedInstanceFiles(instanceFile: string | undefined, scriptPath: string | undefined): void {
+function cleanupTrackedInstanceFiles(
+  instanceFile: string | undefined,
+  scriptPath: string | undefined,
+  settingsFilePath?: string,
+  tempSettingsFilePath?: string,
+): void {
   if (instanceFile) {
     rmSync(instanceFile, { force: true });
   }
-  if (scriptPath) {
-    const launchersRoot = join(resolveAgyStateDir(), 'launchers');
-    if (isWithinDir(launchersRoot, scriptPath)) {
-      rmSync(resolve(scriptPath), { force: true });
+  const launchersRoot = join(resolveAgyStateDir(), 'launchers');
+  for (const extraPath of [scriptPath, settingsFilePath]) {
+    if (extraPath && isWithinDir(launchersRoot, extraPath)) {
+      rmSync(resolve(extraPath), { force: true });
     }
+  }
+  if (tempSettingsFilePath) {
+    rmSync(tempSettingsFilePath, { force: true });
+  }
+}
+
+async function killCancelledChild(child: ChildProcess): Promise<void> {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 4000,
+      });
+    } catch {}
+    return;
+  }
+  try {
+    process.kill(child.pid, 'SIGTERM');
+  } catch {}
+  const deadline = Date.now() + 1000;
+  while (Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      process.kill(child.pid, 'SIGKILL');
+    } catch {}
   }
 }
 
 function readTrackedInstanceScript(instanceFile: string | undefined): {
   existingInstance?: Record<string, unknown>;
   trackedScriptPath?: string;
+  trackedSettingsFilePath?: string;
 } {
   if (!instanceFile || !existsSync(instanceFile)) return {};
   try {
@@ -841,6 +877,9 @@ function readTrackedInstanceScript(instanceFile: string | undefined): {
         existingInstance: parsedRecord,
         ...(typeof parsedRecord.launcherScriptPath === 'string'
           ? { trackedScriptPath: parsedRecord.launcherScriptPath }
+          : {}),
+        ...(typeof parsedRecord.settingsFilePath === 'string'
+          ? { trackedSettingsFilePath: parsedRecord.settingsFilePath }
           : {}),
       };
     }
@@ -894,11 +933,15 @@ async function main() {
   }
 
   const instanceFile = process.env.PI_COMMS_AGY_INSTANCE_FILE?.trim() || undefined;
-  const { existingInstance, trackedScriptPath } = readTrackedInstanceScript(instanceFile);
+  const cancelFile = instanceFile ? `${instanceFile}.cancel` : undefined;
+  const isLaunchCancelled = () =>
+    Boolean(instanceFile && ((cancelFile && existsSync(cancelFile)) || !existsSync(instanceFile)));
+  const { trackedScriptPath, trackedSettingsFilePath } = readTrackedInstanceScript(instanceFile);
 
   let parsed: ReturnType<typeof parseLaunchArgs>;
   let agyBin: string;
   const agyArgs: string[] = [];
+  let tempSettingsFilePath: string | undefined;
   try {
     parsed = parseLaunchArgs(argv);
     agyBin = resolveAgyBin();
@@ -916,17 +959,30 @@ async function main() {
       ? `/pi-comms:comms-connect\n\n${parsed.initialPrompt}`
       : '/pi-comms:comms-connect';
     agyArgs.push('-i', connectPrompt);
+    const envSettingsFile = process.env.PI_COMMS_AGY_SETTINGS_FILE?.trim() || undefined;
     const envSettingsJson = process.env.PI_COMMS_AGY_SETTINGS_JSON?.trim() || undefined;
-    if (
-      envSettingsJson &&
-      !parsed.passArgs.some((a) => a === '--settings' || a.startsWith('--settings='))
-    ) {
-      agyArgs.push('--settings', envSettingsJson);
+    if (!parsed.passArgs.some((a) => a === '--settings' || a.startsWith('--settings='))) {
+      if (envSettingsFile) {
+        agyArgs.push('--settings', envSettingsFile);
+      } else if (envSettingsJson) {
+        if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(agyBin)) {
+          tempSettingsFilePath = join(tmpdir(), `pi-comms-agy-settings-${randomUUID()}.json`);
+          writeFileSync(tempSettingsFilePath, envSettingsJson, { mode: 0o600 });
+          agyArgs.push('--settings', tempSettingsFilePath);
+        } else {
+          agyArgs.push('--settings', envSettingsJson);
+        }
+      }
     }
     agyArgs.push(...parsed.passArgs);
   } catch (err) {
-    cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath);
+    cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
     throw err;
+  }
+
+  if (isLaunchCancelled()) {
+    cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
+    return;
   }
 
   const extraEnv: Record<string, string> = {};
@@ -936,6 +992,7 @@ async function main() {
 
   const childEnv = cleanSubprocessEnv(process.env, extraEnv);
   delete childEnv.PI_COMMS_AGY_INSTANCE_FILE;
+  delete childEnv.PI_COMMS_AGY_SETTINGS_FILE;
   delete childEnv.PI_COMMS_AGY_SETTINGS_JSON;
 
   const launcherStartMarker = instanceFile ? inspectProcess(process.pid).startMarker ?? undefined : undefined;
@@ -946,35 +1003,57 @@ async function main() {
     ...(spawnSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
   });
 
+  if (isLaunchCancelled()) {
+    await killCancelledChild(child);
+    cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
+    return;
+  }
+
   if (instanceFile && child.pid) {
+    const readLatest = (): Record<string, unknown> | null => {
+      try {
+        if (existsSync(instanceFile)) {
+          return JSON.parse(readFileSync(instanceFile, 'utf8')) as Record<string, unknown>;
+        }
+      } catch {}
+      return null;
+    };
     try {
-      const readLatest = () => {
-        try {
-          if (existsSync(instanceFile)) {
-            return JSON.parse(readFileSync(instanceFile, 'utf8')) as Record<string, unknown>;
-          }
-        } catch {}
-        return existingInstance ?? { cwd: process.cwd(), startedAt: new Date().toISOString() };
-      };
-      writeAtomicPrivateJson(instanceFile, {
-        ...readLatest(),
-        launcherPid: process.pid,
-        ...(launcherStartMarker ? { launcherStartMarker } : {}),
-        agyPid: child.pid,
-        pgid: process.pid,
-        updatedAt: new Date().toISOString(),
-      });
-      const agyStartMarker = inspectProcess(child.pid).startMarker ?? undefined;
-      if (agyStartMarker && existsSync(instanceFile)) {
+      const latest = readLatest();
+      if (latest && !isLaunchCancelled()) {
         writeAtomicPrivateJson(instanceFile, {
-          ...readLatest(),
+          ...latest,
           launcherPid: process.pid,
           ...(launcherStartMarker ? { launcherStartMarker } : {}),
           agyPid: child.pid,
-          agyStartMarker,
           pgid: process.pid,
           updatedAt: new Date().toISOString(),
         });
+      }
+      if (isLaunchCancelled()) {
+        await killCancelledChild(child);
+        cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
+        return;
+      }
+      const agyStartMarker = inspectProcess(child.pid).startMarker ?? undefined;
+      if (agyStartMarker && !isLaunchCancelled()) {
+        const latestAfter = readLatest();
+        if (latestAfter) {
+          writeAtomicPrivateJson(instanceFile, {
+            ...latestAfter,
+            launcherPid: process.pid,
+            ...(launcherStartMarker ? { launcherStartMarker } : {}),
+            agyPid: child.pid,
+            agyStartMarker,
+            pgid: process.pid,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      }
+      if (isLaunchCancelled()) {
+        await killCancelledChild(child);
+        cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
+        return;
       }
     } catch {}
   }
@@ -1002,12 +1081,12 @@ async function main() {
   await new Promise<void>((resolvePromise, rejectPromise) => {
     child.on('error', (err) => {
       detachSignals();
-      cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath);
+      cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
       rejectPromise(err);
     });
     child.on('exit', (code, signal) => {
       detachSignals();
-      cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath);
+      cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
       if (signal && process.platform !== 'win32') {
         process.kill(process.pid, signal);
         return;

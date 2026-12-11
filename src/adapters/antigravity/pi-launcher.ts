@@ -532,10 +532,11 @@ function syncSavedPeersFromOnline(
       if (
         nextName !== saved.name ||
         (foundTranscript && foundTranscript !== saved.transcriptPath) ||
-        (nextState && nextState !== saved.transcriptState)
+        nextState !== saved.transcriptState
       ) {
+        const { transcriptState: _dropState, ...savedBase } = saved;
         const nextRec: ManagedPiPeerRecord = {
-          ...saved,
+          ...savedBase,
           ...(nextName ? { name: nextName } : {}),
           ...(foundTranscript ? { transcriptPath: foundTranscript } : {}),
           ...(nextState ? { transcriptState: nextState } : {}),
@@ -832,6 +833,7 @@ async function stopSinglePiInstance(
   stateDir: string,
   inst: ManagedPiInstanceRecord,
   env: NodeJS.ProcessEnv = process.env,
+  options: { allowEmptyCleanup?: boolean } = {},
 ): Promise<{
   launchId: string;
   id: string;
@@ -862,6 +864,14 @@ async function stopSinglePiInstance(
     throw new Error(
       `STOP_FAILED: managed Pi process (${unconfirmed.map((u) => u.pid).join(', ')}) could not be verified for termination; instance record retained.`,
     );
+  }
+  if (!options.allowEmptyCleanup && allCandidates.length === 0 && !inst.piPid && !inst.shellPid && !filePid) {
+    const started = Date.parse(inst.startedAt);
+    if (!Number.isNaN(started) && Date.now() - started < NEW_INSTANCE_GRACE_MS) {
+      throw new Error(
+        'STOP_FAILED: managed Pi launch is still starting and has not recorded a process PID yet; retry stop shortly.',
+      );
+    }
   }
 
   const recordTranscriptStateOnStop = () => {
@@ -1152,6 +1162,17 @@ async function runWakeLocked(
     env,
   });
 
+  // Consume one-shot empty_at_stop authorization as soon as the new session starts launching.
+  if (allowNoTranscript) {
+    writeManagedPiPeer(opts.stateDir, {
+      sessionId: saved.sessionId,
+      ...(saved.name ? { name: saved.name } : {}),
+      cwd: targetCwd,
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
   try {
     const onlineSession = await waitForPiPeerOnline({
       ...opts,
@@ -1164,11 +1185,7 @@ async function runWakeLocked(
       transcriptPath ?? findPiSessionFile(saved.sessionId, targetCwd, env) ?? undefined;
     const finalName =
       onlineSession.name && onlineSession.name !== onlineSession.id ? onlineSession.name : saved.name;
-    const nextState: 'present' | 'empty_at_stop' | undefined = observedTranscript
-      ? 'present'
-      : allowNoTranscript
-        ? 'empty_at_stop'
-        : undefined;
+    const nextState: 'present' | undefined = observedTranscript ? 'present' : undefined;
     const updatedRecord: ManagedPiPeerRecord = {
       sessionId: saved.sessionId,
       ...(finalName ? { name: finalName } : {}),
@@ -1198,7 +1215,7 @@ async function runWakeLocked(
   } catch (err) {
     const latestRec = readJsonSafe<ManagedPiInstanceRecord>(launched.instanceFile) ?? launched.record;
     try {
-      await stopSinglePiInstance(opts.stateDir, latestRec, env);
+      await stopSinglePiInstance(opts.stateDir, latestRec, env, { allowEmptyCleanup: true });
     } catch (stopErr) {
       const baseMsg = err instanceof Error ? err.message : String(err);
       const stopMsg = stopErr instanceof Error ? stopErr.message : String(stopErr);
@@ -1399,7 +1416,7 @@ export async function managePiPeer(
       } catch (err) {
         const latestRec = readJsonSafe<ManagedPiInstanceRecord>(launched.instanceFile) ?? launched.record;
         try {
-          await stopSinglePiInstance(opts.stateDir, latestRec, env);
+          await stopSinglePiInstance(opts.stateDir, latestRec, env, { allowEmptyCleanup: true });
         } catch (stopErr) {
           const baseMsg = err instanceof Error ? err.message : String(err);
           const stopMsg = stopErr instanceof Error ? stopErr.message : String(stopErr);

@@ -443,17 +443,36 @@ nohup bash "$1" >/dev/null 2>&1 &
       /TRANSCRIPT_NOT_FOUND/,
     );
 
-    // Peer closed before its first turn never had a saved transcript -> wake reopens cleanly with resumedTranscript: false.
+    // Peer closed before its first turn never had a saved transcript -> wake reopens cleanly with resumedTranscript: false,
+    // and that one-shot empty_at_stop authorization is consumed on wake so a later crash refuses transcriptless reopen.
     const ephemeralSpawn = await managePiPeer(
       { action: 'spawn', name: 'ephemeral-pi' },
       { ...opts, env: { ...testEnv, PC_FAKE_PI_NO_TRANSCRIPT: '1' } },
     );
     await managePiPeer({ action: 'stop', target: 'ephemeral-pi' }, opts);
-    const ephemeralWoke = await managePiPeer({ action: 'wake', target: 'ephemeral-pi' }, opts);
+    const ephemeralWoke = await managePiPeer(
+      { action: 'wake', target: 'ephemeral-pi' },
+      { ...opts, env: { ...testEnv, PC_FAKE_PI_NO_TRANSCRIPT: '1' } },
+    );
     assert.equal(ephemeralWoke.action, 'woken');
     assert.equal(ephemeralWoke.peer?.id, ephemeralSpawn.peer?.id);
     assert.equal(ephemeralWoke.peer?.resumedTranscript, false);
-    await managePiPeer({ action: 'stop', target: ephemeralSpawn.peer!.id }, opts);
+    const ephSavedAfterWake = JSON.parse(
+      readFileSync(join(stateDir, 'pi-peers', `${ephemeralSpawn.peer!.id}.json`), 'utf8'),
+    );
+    assert.equal(ephSavedAfterWake.transcriptState, undefined);
+    try {
+      process.kill(ephemeralWoke.peer!.piPid!, 'SIGKILL');
+    } catch {}
+    await waitFor(() => !isPidAlive(ephemeralWoke.peer!.piPid!), 2500, 'crashed ephemeral pi dead');
+    await assert.rejects(
+      () => managePiPeer({ action: 'wake', target: ephemeralSpawn.peer!.id }, opts),
+      /TRANSCRIPT_NOT_FOUND/,
+    );
+    rmSync(join(stateDir, 'pi-peers', `${ephemeralSpawn.peer!.id}.json`), { force: true });
+    for (const f of readdirSync(join(stateDir, 'pi-instances'))) {
+      if (f.includes(ephemeralWoke.peer!.launchId!)) rmSync(join(stateDir, 'pi-instances', f), { force: true });
+    }
 
     // Renamed managed Pi peer: list shows new name, stop by new name succeeds, wake by new name succeeds.
     const renamedSpawn = await managePiPeer({ action: 'spawn', name: 'rename-orig' }, opts);
@@ -474,10 +493,10 @@ nohup bash "$1" >/dev/null 2>&1 &
     };
     const listedRenamed = await managePiPeer({ action: 'list' }, renameOverrideOpts);
     assert.equal(listedRenamed.peers?.find((p) => p.id === renamedId)?.name, 'rename-new');
+    await assert.rejects(() => managePiPeer({ action: 'stop', target: 'rename-orig' }, renameOverrideOpts), /PEER_NOT_FOUND/);
     const stopRenamed = await managePiPeer({ action: 'stop', target: 'rename-new' }, renameOverrideOpts);
     assert.equal(stopRenamed.stopped?.[0].id, renamedId);
     assert.equal(stopRenamed.stopped?.[0].name, 'rename-new');
-    await assert.rejects(() => managePiPeer({ action: 'stop', target: 'rename-orig' }, renameOverrideOpts), /PEER_NOT_FOUND/);
     const wakeRenamed = await managePiPeer({ action: 'wake', target: 'rename-new' }, opts);
     assert.equal(wakeRenamed.action, 'woken');
     assert.equal(wakeRenamed.peer?.id, renamedId);
@@ -490,10 +509,10 @@ nohup bash "$1" >/dev/null 2>&1 &
     const origSessFile = readdirSync(origSessDir).find((f) => f.includes(renamedId));
     assert.ok(origSessFile, 'expected session file for renamed peer');
     const projSessWs = join(shortRoot, 'proj-sess-ws');
-    const projSessDir = join(shortRoot, 'custom-proj-sessions');
+    const projSessDir = join(projSessWs, 'rel-sessions');
     mkdirSync(join(projSessWs, '.pi'), { recursive: true });
     mkdirSync(projSessDir, { recursive: true });
-    writeFileSync(join(projSessWs, '.pi', 'settings.json'), JSON.stringify({ sessionDir: projSessDir }), 'utf8');
+    writeFileSync(join(projSessWs, '.pi', 'settings.json'), JSON.stringify({ sessionDir: './rel-sessions' }), 'utf8');
     renameSync(join(origSessDir, origSessFile), join(projSessDir, origSessFile));
     writeFileSync(
       renamedPeerPath,

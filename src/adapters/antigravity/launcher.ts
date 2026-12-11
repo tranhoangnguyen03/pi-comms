@@ -37,6 +37,7 @@ export interface ManagedInstanceRecord {
   launchId: string;
   name?: string;
   conversationId?: string;
+  permissionMode?: 'autonomous' | 'ask';
   cwd: string;
   launcherPid?: number;
   launcherStartMarker?: string;
@@ -44,6 +45,7 @@ export interface ManagedInstanceRecord {
   agyStartMarker?: string;
   pgid?: number;
   launcherScriptPath?: string;
+  settingsFilePath?: string;
   terminal?: string;
   startedAt: string;
   updatedAt?: string;
@@ -107,8 +109,8 @@ export function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
   }
 }
 
@@ -187,7 +189,7 @@ export function readProcessCommand(pid: number): string | null {
   return inspectProcess(pid).cmd;
 }
 
-function isPeerProcessCommand(
+export function isPeerProcessCommand(
   cmd: string | null,
   rec: ManagedInstanceRecord,
   role: 'launcher' | 'agy' = 'agy',
@@ -203,17 +205,19 @@ function isPeerProcessCommand(
       cmd,
     );
   }
-  if (rec.conversationId && cmd.includes(rec.conversationId)) {
-    return true;
-  }
-  const resumeMatch = /--resume(?:=|\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(cmd);
-  if (resumeMatch && rec.conversationId && resumeMatch[1].toLowerCase() !== rec.conversationId.toLowerCase()) {
-    return false;
-  }
   const matchesAgyBin = /(?:^|[\\/\s"'])(?:agy(?:\.(?:exe|cmd|bat|mjs|js))?|fake-agy(?:-[a-z0-9]+)*(?:\.(?:mjs|ts|js))?|sig-child-agy(?:\.(?:mjs|ts|js))?|antigravity-cli)(?:[\s"'`]|$)/i.test(
     cmd,
   );
   if (!matchesAgyBin) return false;
+  const resumeMatch = /(?:^|\s)(?:--resume|--conversation|-r)(?:=|\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(
+    cmd,
+  );
+  if (resumeMatch && (!rec.conversationId || resumeMatch[1].toLowerCase() !== rec.conversationId.toLowerCase())) {
+    return false;
+  }
+  if (rec.conversationId && cmd.includes(rec.conversationId)) {
+    return true;
+  }
   return Boolean(rec.agyStartMarker);
 }
 
@@ -376,9 +380,18 @@ function safeUnlinkLauncherScript(stateDir: string, scriptPath: string | undefin
   rmSync(resolve(scriptPath), { force: true });
 }
 
-export function cleanupInstanceFiles(stateDir: string, rec: ManagedInstanceRecord): void {
-  rmSync(getInstanceFilePath(stateDir, rec.launchId), { force: true });
+export function cleanupInstanceFiles(
+  stateDir: string,
+  rec: ManagedInstanceRecord,
+  keepCancel = false,
+): void {
+  const instanceFile = getInstanceFilePath(stateDir, rec.launchId);
+  rmSync(instanceFile, { force: true });
+  if (!keepCancel) {
+    rmSync(`${instanceFile}.cancel`, { force: true });
+  }
   safeUnlinkLauncherScript(stateDir, rec.launcherScriptPath);
+  safeUnlinkLauncherScript(stateDir, rec.settingsFilePath);
 }
 
 export function writeManagedInstance(filePath: string, rec: ManagedInstanceRecord): void {
@@ -434,6 +447,20 @@ export function pruneStaleInstances(stateDir: string, now = Date.now()): Managed
     } else {
       cleanupInstanceFiles(stateDir, rec);
     }
+  }
+  const instancesDir = join(stateDir, 'instances');
+  if (existsSync(instancesDir)) {
+    try {
+      for (const file of readdirSync(instancesDir)) {
+        if (!file.endsWith('.json.cancel')) continue;
+        const full = join(instancesDir, file);
+        try {
+          if (now - statSync(full).mtimeMs > NEW_INSTANCE_GRACE_MS * 2) {
+            rmSync(full, { force: true });
+          }
+        } catch {}
+      }
+    } catch {}
   }
   return live;
 }
@@ -840,8 +867,16 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
   ];
   const pathPrefix = [...new Set(pathAdditions)].join(delimiter);
 
+  const permissionMode: 'autonomous' | 'ask' = opts.extraArgs.includes('--ask-permissions') ? 'ask' : 'autonomous';
   const hasExplicitSettings = opts.extraArgs.some((a) => a === '--settings' || a.startsWith('--settings='));
   const autoSettingsJson = hasExplicitSettings ? null : buildTrustedWorkspaceSettingsArg(resolvedCwd, opts.env);
+  const useWinSettingsFile = Boolean(
+    process.platform === 'win32' && autoSettingsJson && /\.(?:cmd|bat)$/i.test(opts.agyBin),
+  );
+  const settingsFilePath = useWinSettingsFile ? join(launchersDir, `${launchId}.settings.json`) : undefined;
+  if (settingsFilePath && autoSettingsJson) {
+    writeFileSync(settingsFilePath, autoSettingsJson, { mode: 0o600 });
+  }
   let tsxImport = 'tsx';
   if (opts.cliPath.endsWith('.ts')) {
     try {
@@ -866,7 +901,11 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
       `$env:PI_COMMS_BROKER_DIR = ${psSingleQuote(opts.intercomDir)}`,
       `$env:PI_COMMS_AGY_BIN = ${psSingleQuote(opts.agyBin)}`,
       `$env:PI_COMMS_AGY_INSTANCE_FILE = ${psSingleQuote(instanceFile)}`,
-      ...(autoSettingsJson ? [`$env:PI_COMMS_AGY_SETTINGS_JSON = ${psSingleQuote(autoSettingsJson)}`] : []),
+      ...(settingsFilePath
+        ? [`$env:PI_COMMS_AGY_SETTINGS_FILE = ${psSingleQuote(settingsFilePath)}`]
+        : autoSettingsJson
+          ? [`$env:PI_COMMS_AGY_SETTINGS_JSON = ${psSingleQuote(autoSettingsJson)}`]
+          : []),
     ];
     for (const key of [
       'USERPROFILE',
@@ -909,8 +948,10 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
     launchId,
     ...(opts.name ? { name: opts.name } : {}),
     ...(opts.resumeId ? { conversationId: opts.resumeId } : {}),
+    permissionMode,
     cwd: resolvedCwd,
     launcherScriptPath,
+    ...(settingsFilePath ? { settingsFilePath } : {}),
     startedAt: new Date().toISOString(),
   };
 
@@ -1213,15 +1254,18 @@ async function launchAndAwaitWake(opts: {
     };
   }
 
-  const permissionMode = opts.extraArgs.includes('--ask-permissions') ? 'ask' : 'autonomous';
+  const requestedPermissionMode: 'autonomous' | 'ask' = opts.extraArgs.includes('--ask-permissions')
+    ? 'ask'
+    : 'autonomous';
   const pending = opts.managedInstances.find((m) => m.conversationId === opts.targetId);
   if (pending) {
+    const pendingPermissionMode = pending.permissionMode ?? requestedPermissionMode;
     if (!opts.wait) {
       return {
         ok: true,
         action: 'launching' as const,
         pluginState: opts.pluginState,
-        permissionMode,
+        permissionMode: pendingPermissionMode,
         launchId: pending.launchId,
         peer: {
           id: opts.targetId,
@@ -1247,7 +1291,7 @@ async function launchAndAwaitWake(opts: {
       ok: true,
       action: 'woken' as const,
       pluginState: opts.pluginState,
-      permissionMode,
+      permissionMode: latest.permissionMode ?? pendingPermissionMode,
       peer: toPeerItem(session, latest, opts.savedPeer),
     };
   }
@@ -1266,12 +1310,13 @@ async function launchAndAwaitWake(opts: {
     env: opts.env,
   });
 
+  const launchedPermissionMode = launched.record.permissionMode ?? requestedPermissionMode;
   if (!opts.wait) {
     return {
       ok: true,
       action: 'launching' as const,
       pluginState: opts.pluginState,
-      permissionMode,
+      permissionMode: launchedPermissionMode,
       launchId: launched.launchId,
       peer: {
         id: opts.targetId,
@@ -1298,7 +1343,7 @@ async function launchAndAwaitWake(opts: {
     ok: true,
     action: 'woken' as const,
     pluginState: opts.pluginState,
-    permissionMode,
+    permissionMode: latest.permissionMode ?? launchedPermissionMode,
     peer: toPeerItem(session, latest, opts.savedPeer),
   };
 }
@@ -1386,7 +1431,8 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
       }
       if (pendingMatches.length === 1) {
         const pending = pendingMatches[0];
-        const permissionMode = opts.extraArgs.includes('--ask-permissions') ? 'ask' : 'autonomous';
+        const fallbackMode: 'autonomous' | 'ask' = opts.extraArgs.includes('--ask-permissions') ? 'ask' : 'autonomous';
+        const permissionMode = pending.permissionMode ?? fallbackMode;
         if (!opts.wait) {
           return {
             ok: true,
@@ -1412,7 +1458,7 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
           ok: true,
           action: 'spawned' as const,
           pluginState,
-          permissionMode,
+          permissionMode: latest.permissionMode ?? permissionMode,
           peer: toPeerItem(session, latest, saved),
         };
       }
@@ -1431,7 +1477,8 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
       extraArgs: opts.extraArgs,
       env,
     });
-    const permissionMode = opts.extraArgs.includes('--ask-permissions') ? 'ask' : 'autonomous';
+    const permissionMode =
+      launched.record.permissionMode ?? (opts.extraArgs.includes('--ask-permissions') ? 'ask' : 'autonomous');
 
     if (!opts.wait) {
       return {
@@ -1609,28 +1656,41 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
   name?: string;
   forcedKill: boolean;
 }> {
-  const launcherState = checkManagedPeerPid(inst.launcherPid, inst, 'launcher');
-  const agyState = checkManagedPeerPid(inst.agyPid, inst, 'agy');
+  const instanceFile = getInstanceFilePath(stateDir, inst.launchId);
+  const cancelFile = `${instanceFile}.cancel`;
+  try {
+    writeFileSync(cancelFile, String(Date.now()), { mode: 0o600 });
+  } catch {}
+  const latest = readJsonSafe<ManagedInstanceRecord>(instanceFile) ?? inst;
+
+  const launcherState = checkManagedPeerPid(latest.launcherPid, latest, 'launcher');
+  const agyState = checkManagedPeerPid(latest.agyPid, latest, 'agy');
   const tracked: Array<{ pid: number; role: 'launcher' | 'agy' }> = [];
   const unconfirmed: Array<{ pid: number; role: 'launcher' | 'agy' }> = [];
-  if (inst.launcherPid) {
-    if (launcherState === 'alive') tracked.push({ pid: inst.launcherPid, role: 'launcher' });
-    else if (launcherState === 'unknown') unconfirmed.push({ pid: inst.launcherPid, role: 'launcher' });
+  if (latest.launcherPid) {
+    if (launcherState === 'alive') tracked.push({ pid: latest.launcherPid, role: 'launcher' });
+    else if (launcherState === 'unknown') unconfirmed.push({ pid: latest.launcherPid, role: 'launcher' });
   }
-  if (inst.agyPid && inst.agyPid !== inst.launcherPid) {
-    if (agyState === 'alive') tracked.push({ pid: inst.agyPid, role: 'agy' });
-    else if (agyState === 'unknown') unconfirmed.push({ pid: inst.agyPid, role: 'agy' });
+  if (latest.agyPid && latest.agyPid !== latest.launcherPid) {
+    if (agyState === 'alive') tracked.push({ pid: latest.agyPid, role: 'agy' });
+    else if (agyState === 'unknown') unconfirmed.push({ pid: latest.agyPid, role: 'agy' });
   }
   const allCandidates = [...tracked, ...unconfirmed];
 
   if (tracked.length === 0 && unconfirmed.length > 0) {
+    rmSync(cancelFile, { force: true });
     throw new Error(
       `STOP_FAILED: managed Antigravity process (${unconfirmed.map((u) => u.pid).join(', ')}) could not be verified for termination; instance record retained.`,
     );
   }
 
+  if (allCandidates.length === 0) {
+    cleanupInstanceFiles(stateDir, latest, true);
+    return { launchId: latest.launchId, id: latest.conversationId, name: latest.name, forcedKill: false };
+  }
+
   if (process.platform === 'win32') {
-    const primaryPid = launcherState === 'alive' ? inst.launcherPid : agyState === 'alive' ? inst.agyPid : undefined;
+    const primaryPid = launcherState === 'alive' ? latest.launcherPid : agyState === 'alive' ? latest.agyPid : undefined;
     let forcedKill = false;
     if (primaryPid) {
       forcedKill = true;
@@ -1646,14 +1706,14 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
     const deadline = Date.now() + 2500;
     while (Date.now() < deadline) {
       if (allCandidates.every((t) => !isPidAlive(t.pid))) {
-        cleanupInstanceFiles(stateDir, inst);
-        return { launchId: inst.launchId, id: inst.conversationId, name: inst.name, forcedKill };
+        cleanupInstanceFiles(stateDir, latest);
+        return { launchId: latest.launchId, id: latest.conversationId, name: latest.name, forcedKill };
       }
       await sleep(50);
     }
 
     for (const item of allCandidates) {
-      if (checkManagedPeerPid(item.pid, inst, item.role) === 'alive') {
+      if (checkManagedPeerPid(item.pid, latest, item.role) === 'alive') {
         forcedKill = true;
         try {
           execFileSync('taskkill', ['/PID', String(item.pid), '/T', '/F'], {
@@ -1669,39 +1729,40 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
       await sleep(50);
     }
     const remaining = allCandidates
-      .filter((t) => checkManagedPeerPid(t.pid, inst, t.role) !== 'dead')
+      .filter((t) => checkManagedPeerPid(t.pid, latest, t.role) !== 'dead')
       .map((t) => t.pid);
     if (remaining.length > 0) {
+      rmSync(cancelFile, { force: true });
       throw new Error(
         `STOP_FAILED: managed Antigravity process (${remaining.join(', ')}) did not exit; instance record retained.`,
       );
     }
-    cleanupInstanceFiles(stateDir, inst);
-    return { launchId: inst.launchId, id: inst.conversationId, name: inst.name, forcedKill };
+    cleanupInstanceFiles(stateDir, latest);
+    return { launchId: latest.launchId, id: latest.conversationId, name: latest.name, forcedKill };
   }
 
-  if (launcherState === 'alive' && inst.launcherPid) {
+  if (launcherState === 'alive' && latest.launcherPid) {
     try {
-      process.kill(inst.launcherPid, 'SIGTERM');
+      process.kill(latest.launcherPid, 'SIGTERM');
     } catch {}
-  } else if (agyState === 'alive' && inst.agyPid) {
+  } else if (agyState === 'alive' && latest.agyPid) {
     try {
-      process.kill(inst.agyPid, 'SIGTERM');
+      process.kill(latest.agyPid, 'SIGTERM');
     } catch {}
   }
 
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
     if (allCandidates.every((t) => !isPidAlive(t.pid))) {
-      cleanupInstanceFiles(stateDir, inst);
-      return { launchId: inst.launchId, id: inst.conversationId, name: inst.name, forcedKill: false };
+      cleanupInstanceFiles(stateDir, latest);
+      return { launchId: latest.launchId, id: latest.conversationId, name: latest.name, forcedKill: false };
     }
     await sleep(50);
   }
 
   let forcedKill = false;
   for (const item of allCandidates) {
-    if (checkManagedPeerPid(item.pid, inst, item.role) === 'alive') {
+    if (checkManagedPeerPid(item.pid, latest, item.role) === 'alive') {
       forcedKill = true;
       try {
         process.kill(item.pid, 'SIGKILL');
@@ -1713,15 +1774,16 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
     await sleep(50);
   }
   const remaining = allCandidates
-    .filter((t) => checkManagedPeerPid(t.pid, inst, t.role) !== 'dead')
+    .filter((t) => checkManagedPeerPid(t.pid, latest, t.role) !== 'dead')
     .map((t) => t.pid);
   if (remaining.length > 0) {
+    rmSync(cancelFile, { force: true });
     throw new Error(
       `STOP_FAILED: managed Antigravity process (${remaining.join(', ')}) did not exit; instance record retained.`,
     );
   }
-  cleanupInstanceFiles(stateDir, inst);
-  return { launchId: inst.launchId, id: inst.conversationId, name: inst.name, forcedKill };
+  cleanupInstanceFiles(stateDir, latest);
+  return { launchId: latest.launchId, id: latest.conversationId, name: latest.name, forcedKill };
 }
 
 /**

@@ -282,8 +282,8 @@ Saved Pi sessions and opted-in Antigravity conversations (`<brokerDir>/agy-state
   - `pi-comms-agy install [--copy] [--link-bin] [--force]`
   - `pi-comms-agy uninstall [--force]`
   - `pi-comms-agy list [--all]`
-  - `pi-comms-agy spawn [--name <label>] [--cwd <dir>] [--model <model>] [--fresh] [--ask-permissions] [--no-wait] [--json]`
-  - `pi-comms-agy wake <name|uuid> [--cwd <dir>] [--model <model>] [--ask-permissions] [--no-wait] [--json]`
+  - `pi-comms-agy spawn [--name <label>] [--cwd <dir>] [--model <model>] [--fresh] [--ask-permissions] [--timeout <sec>] [--no-wait] [--json]`
+  - `pi-comms-agy wake <name|uuid> [--cwd <dir>] [--model <model>] [--ask-permissions] [--timeout <sec>] [--no-wait] [--json]`
   - `pi-comms-agy stop <name|uuid> | --all [--json]`
   - `pi-comms-agy status [--json]`
   - `pi-comms-agy [--name <label>] [--ask-permissions] [--resume | -r [name|uuid]] [-i <prompt>] [agy args...]`

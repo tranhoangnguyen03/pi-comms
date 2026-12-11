@@ -47,13 +47,17 @@ const prevBrokerDir = process.env.PI_COMMS_BROKER_DIR;
 process.env.PI_CODING_AGENT_DIR = agentDir;
 process.env.PI_COMMS_BROKER_DIR = brokerDir;
 
-const [{ IntercomClient }, { connect }, { buildTrustedWorkspaceSettingsArg, isPidAlive }, { pathsEqual }] =
-  await Promise.all([
-    import('../../src/transport/broker/client.ts'),
-    import('../../src/transport/start.ts'),
-    import('../../src/adapters/antigravity/launcher.ts'),
-    import('../../src/adapters/antigravity/paths.ts'),
-  ]);
+const [
+  { IntercomClient },
+  { connect },
+  { buildTrustedWorkspaceSettingsArg, isPeerProcessCommand, isPidAlive },
+  { pathsEqual, resolveWinSpawnSpec },
+] = await Promise.all([
+  import('../../src/transport/broker/client.ts'),
+  import('../../src/transport/start.ts'),
+  import('../../src/adapters/antigravity/launcher.ts'),
+  import('../../src/adapters/antigravity/paths.ts'),
+]);
 
 after(async () => {
   try {
@@ -130,6 +134,53 @@ test('buildTrustedWorkspaceSettingsArg merges existing settings read-only withou
   const afterStat = statSync(settingsPath);
   assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs);
   assert.equal(readFileSync(settingsPath, 'utf8'), original);
+});
+
+test('isPeerProcessCommand rejects mismatched --resume before substring match and resolveWinSpawnSpec handles .cmd settings file', () => {
+  const expectedId = randomUUID();
+  const otherId = randomUUID();
+  assert.equal(
+    isPeerProcessCommand(
+      `agy --resume ${otherId} -i "Inspect ${expectedId}"`,
+      { launchId: 'launch-1', conversationId: expectedId, cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      `cat ${expectedId}`,
+      { launchId: 'launch-1', conversationId: expectedId, cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      `agy --resume ${expectedId}`,
+      { launchId: 'launch-1', conversationId: expectedId, cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    true,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      'agy -i /pi-comms:comms-connect',
+      { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(isPidAlive(process.pid), true);
+  assert.equal(isPidAlive(-1), false);
+
+  const winSpec = resolveWinSpawnSpec(
+    'C:\\Users\\Alice\\agy.cmd',
+    ['--dangerously-skip-permissions', '-i', '/pi-comms:comms-connect', '--settings', 'C:\\Users\\Alice\\test.settings.json'],
+    'win32',
+  );
+  assert.equal(winSpec.windowsVerbatimArguments, true);
+  assert.match(winSpec.args.join(' '), /test\.settings\.json/);
 });
 
 test('cli.ts forwards SIGTERM to child agy and cleans instance files without leaving orphans', { skip: process.platform === 'win32' }, async () => {
@@ -498,17 +549,91 @@ nohup bash "$1" >/dev/null 2>&1 &
     const concBLaunchId = concB.json.launchId ?? concB.json.peer?.launchId;
     assert.ok(concALaunchId);
     assert.equal(concALaunchId, concBLaunchId);
-    const concDeadline = Date.now() + 8000;
-    while (Date.now() < concDeadline) {
+    await waitFor(async () => {
       const st = await runCliJson(['status', '--json'], testEnv);
-      if (st.json.peers.find((p: any) => p.name === 'conc-nowait')?.state === 'online') break;
-      await new Promise((r) => setTimeout(r, 80));
-    }
+      const matches = st.json.peers.filter((p: any) => p.name === 'conc-nowait');
+      return matches.length === 1 && matches[0].status === 'online';
+    }, isWin ? 25000 : 10000, 'conc-nowait to connect and appear online');
     const statusConc = await runCliJson(['status', '--json'], testEnv);
-    assert.equal(statusConc.json.peers.filter((p: any) => p.name === 'conc-nowait').length, 1);
+    assert.equal(statusConc.json.peers.filter((p: any) => p.name === 'conc-nowait' && p.status === 'online').length, 1);
     const stopConc = await runCliJson(['stop', 'conc-nowait', '--json'], testEnv);
     assert.equal(stopConc.code, 0, stopConc.stderr || stopConc.stdout);
     assert.equal(stopConc.json.stopped.length, 1);
+
+    // Pending launch preserves initial permissionMode across dedup callers and stop cancels pre-PID child cleanly.
+    const noopTerminal = join(binDir, isWin ? 'noop-terminal.ps1' : 'noop-terminal');
+    if (isWin) {
+      writeFileSync(noopTerminal, 'param([string]$script)\r\nexit 0\r\n', 'utf8');
+    } else {
+      writeFileSync(noopTerminal, '#!/usr/bin/env bash\nexit 0\n', { mode: 0o700 });
+      chmodSync(noopTerminal, 0o700);
+    }
+    const deferredEnv = { ...testEnv, PI_COMMS_AGY_TERMINAL: noopTerminal };
+    const invCountBeforeCancel = readFileSync(invocationsFile, 'utf8').trim().split('\n').filter(Boolean).length;
+    const pendFirst = await runCliJson(['spawn', '--name', 'perm-cancel', '--no-wait', '--json'], deferredEnv);
+    assert.equal(pendFirst.code, 0, pendFirst.stderr || pendFirst.stdout);
+    assert.equal(pendFirst.json.permissionMode, 'autonomous');
+    const pendSecond = await runCliJson(
+      ['spawn', '--name', 'perm-cancel', '--ask-permissions', '--no-wait', '--json'],
+      deferredEnv,
+    );
+    assert.equal(pendSecond.code, 0, pendSecond.stderr || pendSecond.stdout);
+    assert.equal(pendSecond.json.launchId, pendFirst.json.launchId);
+    assert.equal(pendSecond.json.permissionMode, 'autonomous');
+    const expectedScriptExt = isWin ? '.ps1' : process.platform === 'darwin' ? '.command' : '.sh';
+    const expectedScriptPath = join(
+      brokerDir,
+      'agy-state',
+      'launchers',
+      `${pendFirst.json.launchId}${expectedScriptExt}`,
+    );
+    assert.equal(existsSync(expectedScriptPath), true);
+    const stopPending = await runCliJson(['stop', 'perm-cancel', '--json'], testEnv);
+    assert.equal(stopPending.code, 0, stopPending.stderr || stopPending.stdout);
+    assert.equal(stopPending.json.stopped.length, 1);
+    assert.equal(existsSync(expectedScriptPath), false);
+    const pendingInstanceFile = join(brokerDir, 'agy-state', 'instances', `${pendFirst.json.launchId}.json`);
+    assert.equal(existsSync(pendingInstanceFile), false);
+    assert.equal(existsSync(`${pendingInstanceFile}.cancel`), true);
+    const lateCliRes = await execFileAsync(
+      process.execPath,
+      ['--import', tsxLoader, srcCliPath, '--name=perm-cancel', '--dangerously-skip-permissions'],
+      {
+        env: {
+          ...testEnv,
+          PI_COMMS_AGY_INSTANCE_FILE: pendingInstanceFile,
+        },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(lateCliRes.stdout, '');
+    assert.equal(
+      lateCliRes.stderr.replace(/\(node:\d+\) \[DEP\d+\][^\n]*\n(?:\(Use `node --trace-deprecation[^\n]*\n)?/g, '').trim(),
+      '',
+    );
+    assert.equal(readFileSync(invocationsFile, 'utf8').trim().split('\n').filter(Boolean).length, invCountBeforeCancel);
+    assert.equal(existsSync(pendingInstanceFile), false);
+
+    if (isWin) {
+      const winCmdMarker = join(shortRoot, 'win-cmd-settings.json');
+      const dummyAgyCmd = join(binDir, 'fake-agy-wrapper.cmd');
+      const dummyTarget = join(binDir, 'fake-agy-cmd-target.mjs');
+      writeFileSync(
+        dummyTarget,
+        `import { copyFileSync } from 'node:fs';\nconst i = process.argv.indexOf('--settings');\nif (i >= 0 && process.argv[i + 1]) copyFileSync(process.argv[i + 1], ${JSON.stringify(winCmdMarker)});\n`,
+        'utf8',
+      );
+      writeFileSync(dummyAgyCmd, `@echo off\r\n"${process.execPath}" "${dummyTarget}" %*\r\n`, 'utf8');
+      await execFileAsync(process.execPath, ['--import', tsxLoader, srcCliPath], {
+        env: {
+          ...testEnv,
+          PI_COMMS_AGY_BIN: dummyAgyCmd,
+          PI_COMMS_AGY_SETTINGS_JSON: '{"trustedWorkspaces":["C:\\\\ws"]}',
+        },
+        encoding: 'utf8',
+      });
+      assert.deepEqual(JSON.parse(readFileSync(winCmdMarker, 'utf8')).trustedWorkspaces, ['C:\\ws']);
+    }
 
     const stopByUuid = await runCliJson(['stop', nowaitOnline.id, '--json'], testEnv);
     assert.equal(stopByUuid.code, 0, stopByUuid.stderr || stopByUuid.stdout);
