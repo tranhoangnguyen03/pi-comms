@@ -1987,8 +1987,14 @@ export class AgyCommsAdapter {
         code === 'PI_NOT_INSTALLED'
           ? 'Install Pi ("pi") and run "pi install npm:pi-comms", or set PI_COMMS_PI_BIN.'
           : code === 'PEER_START_TIMEOUT'
-            ? 'Check the opened Pi terminal window and confirm "pi install npm:pi-comms" is installed.'
-            : nextActionFor(code, this.boundConvId);
+            ? 'Timed-out Pi launch was closed. Confirm "pi install npm:pi-comms" is installed or run "pi" manually in the workspace to inspect startup output.'
+            : code === 'TRANSCRIPT_NOT_FOUND'
+              ? 'Run comms_pi({ action: "spawn", name: "<peer-name>", fresh: true }) to create a new Pi session.'
+              : code === 'STOP_FAILED'
+                ? 'Close the Pi terminal window manually or inspect running processes, then retry comms_pi({ action: "list" }).'
+                : code === 'BROKER_UNAVAILABLE'
+                  ? 'Wait for pi-comms to reconnect or run /pi-comms:comms-connect, then retry.'
+                  : nextActionFor(code, this.boundConvId);
       return {
         ok: false,
         error: { code, message, nextAction },

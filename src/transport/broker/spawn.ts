@@ -28,14 +28,29 @@ import {
 
 export { verifyBrokerProcess } from "./runtime-claim.ts";
 
-const INTERCOM_DIR = getIntercomDirPath();
-const BROKER_PID = getBrokerPidFilePath(INTERCOM_DIR);
-const BROKER_SPAWN_LOCK = join(INTERCOM_DIR, "broker.spawn.lock");
-const BROKER_RECLAIM_LOCK = `${BROKER_SPAWN_LOCK}.reclaim`;
 const BROKER_STARTUP_STDERR_LIMIT = 4_000;
 const BROKER_RETIRE_TIMEOUT_MS = 2_500;
 const BROKER_START_TIMEOUT_MS = 5_000;
 const BROKER_LOCK_WAIT_TIMEOUT_MS = BROKER_RETIRE_TIMEOUT_MS + BROKER_START_TIMEOUT_MS + 1_500;
+
+interface BrokerPaths {
+  intercomDir: string;
+  brokerPid: string;
+  spawnLock: string;
+  reclaimLock: string;
+}
+
+function currentBrokerPaths(env: NodeJS.ProcessEnv = process.env): BrokerPaths {
+  const intercomDir = getIntercomDirPath(getAgentDirPath(env), env);
+  const brokerPid = getBrokerPidFilePath(intercomDir);
+  const spawnLock = join(intercomDir, "broker.spawn.lock");
+  return {
+    intercomDir,
+    brokerPid,
+    spawnLock,
+    reclaimLock: `${spawnLock}.reclaim`,
+  };
+}
 
 type BrokerLaunchSpec = {
   command: string;
@@ -45,9 +60,9 @@ type BrokerLaunchSpec = {
 
 export type BrokerHealthProbe = { ok: boolean; occupied?: boolean } & BrokerRuntimeInfo;
 
-function assertBrokerEndpointNotOccupied(health: BrokerHealthProbe): void {
+function assertBrokerEndpointNotOccupied(health: BrokerHealthProbe, intercomDir: string): void {
   if (health.occupied) throw Error(
-    `BROKER_ENDPOINT_OCCUPIED: another process answers at the pi-comms endpoint in ${INTERCOM_DIR} ` +
+    `BROKER_ENDPOINT_OCCUPIED: another process answers at the pi-comms endpoint in ${intercomDir} ` +
     "but does not speak the required health protocol. Inspect or stop that listener and reload the compatible Pi agents. " +
     "The existing socket was not removed."
   );
@@ -72,7 +87,7 @@ function isBrokerAcceptable(health: BrokerHealthProbe, targetVersion?: string): 
   return health.ok && !isBrokerVersionOlder(health.packageVersion, targetVersion);
 }
 
-export function getBrokerSpawnArgs(brokerURL: URL, intercomDir: string = INTERCOM_DIR): string[] {
+export function getBrokerSpawnArgs(brokerURL: URL, intercomDir: string = getIntercomDirPath()): string[] {
   return [fileURLToPath(brokerURL), "--broker-dir", intercomDir];
 }
 
@@ -101,19 +116,20 @@ function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
 }
 
-export async function spawnBrokerIfNeeded(brokerURL: URL): Promise<void> {
-  ensureIntercomRuntimeDir(INTERCOM_DIR);
+export async function spawnBrokerIfNeeded(brokerURL: URL, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const paths = currentBrokerPaths(env);
+  ensureIntercomRuntimeDir(paths.intercomDir);
   const targetVersion = readBrokerArtifactVersion(brokerURL);
   const deadline = Date.now() + BROKER_LOCK_WAIT_TIMEOUT_MS;
 
   while (true) {
-    const initial = await isBrokerRunning();
-    assertBrokerEndpointNotOccupied(initial);
+    const initial = await isBrokerRunning(paths, env);
+    assertBrokerEndpointNotOccupied(initial, paths.intercomDir);
     if (isBrokerAcceptable(initial, targetVersion)) return;
 
-    const lockToken = acquireSpawnLock();
+    const lockToken = acquireSpawnLock(paths);
     if (!lockToken) {
-      const outcome = await waitForBrokerOrReclaim(targetVersion, Math.max(deadline - Date.now(), 250));
+      const outcome = await waitForBrokerOrReclaim(paths, env, targetVersion, Math.max(deadline - Date.now(), 250));
       if (outcome === "ready") {
         return;
       }
@@ -121,21 +137,21 @@ export async function spawnBrokerIfNeeded(brokerURL: URL): Promise<void> {
     }
 
     try {
-      const current = await isBrokerRunning();
-      assertBrokerEndpointNotOccupied(current);
+      const current = await isBrokerRunning(paths, env);
+      assertBrokerEndpointNotOccupied(current, paths.intercomDir);
       if (isBrokerAcceptable(current, targetVersion)) {
         return;
       }
       if (current.ok && isBrokerVersionOlder(current.packageVersion, targetVersion)) {
         // Pre-F12 brokers keep any queued mail in RAM only; replacing an older broker
         // discards that RAM state. Verify the broker process before sending SIGTERM.
-        if (!await retireOutdatedBroker(current)) {
+        if (!await retireOutdatedBroker(current, paths, env)) {
           return;
         }
       }
 
-      const launch: BrokerLaunchSpec = { command: process.execPath, args: getBrokerSpawnArgs(brokerURL, INTERCOM_DIR), captureStartupStderr: true };
-      const child = spawn(launch.command, launch.args, getBrokerSpawnOptions(process.env, launch.captureStartupStderr));
+      const launch: BrokerLaunchSpec = { command: process.execPath, args: getBrokerSpawnArgs(brokerURL, paths.intercomDir), captureStartupStderr: true };
+      const child = spawn(launch.command, launch.args, getBrokerSpawnOptions(env, launch.captureStartupStderr));
       let brokerStderr = "";
       const rememberBrokerStderr = (chunk: Buffer | string) => {
         brokerStderr = `${brokerStderr}${chunk.toString()}`.slice(-BROKER_STARTUP_STDERR_LIMIT);
@@ -174,7 +190,7 @@ export async function spawnBrokerIfNeeded(brokerURL: URL): Promise<void> {
 
         child.once("error", onError);
         child.once("close", onExit);
-        waitForStartedBroker(targetVersion, BROKER_START_TIMEOUT_MS).then(() => {
+        waitForStartedBroker(paths, env, targetVersion, BROKER_START_TIMEOUT_MS).then(() => {
           cleanup();
           resolve();
         }, (error) => {
@@ -185,18 +201,22 @@ export async function spawnBrokerIfNeeded(brokerURL: URL): Promise<void> {
       });
       return;
     } finally {
-      releaseSpawnLock(lockToken);
+      releaseSpawnLock(paths, lockToken);
     }
   }
 }
 
-async function retireOutdatedBroker(current: BrokerHealthProbe): Promise<boolean> {
-  const filePid = readBrokerPidMetadata(BROKER_PID).pid;
+async function retireOutdatedBroker(
+  current: BrokerHealthProbe,
+  paths: BrokerPaths,
+  env: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  const filePid = readBrokerPidMetadata(paths.brokerPid).pid;
   if (current.pid !== undefined && filePid !== undefined && current.pid !== filePid) {
     return false;
   }
   const pid = current.pid ?? filePid;
-  if (!pid || !verifyBrokerProcess(pid, INTERCOM_DIR)) {
+  if (!pid || !verifyBrokerProcess(pid, paths.intercomDir)) {
     return false;
   }
   try {
@@ -207,23 +227,23 @@ async function retireOutdatedBroker(current: BrokerHealthProbe): Promise<boolean
   }
   const deadline = Date.now() + BROKER_RETIRE_TIMEOUT_MS;
   while (Date.now() < deadline) {
-    if (!isProcessAlive(pid) && !(await probeBrokerHealth()).ok) {
+    if (!isProcessAlive(pid) && !(await probeBrokerHealth(paths, env)).ok) {
       return true;
     }
     await sleep(20);
   }
-  return !isProcessAlive(pid) && !(await probeBrokerHealth()).ok;
+  return !isProcessAlive(pid) && !(await probeBrokerHealth(paths, env)).ok;
 }
 
-async function isBrokerRunning(): Promise<BrokerHealthProbe> {
-  const first = await probeBrokerHealth();
+async function isBrokerRunning(paths: BrokerPaths, env: NodeJS.ProcessEnv): Promise<BrokerHealthProbe> {
+  const first = await probeBrokerHealth(paths, env);
   if (first.ok || first.occupied) return first;
 
-  const { pid } = readBrokerPidMetadata(BROKER_PID);
+  const { pid } = readBrokerPidMetadata(paths.brokerPid);
   if (!pid || !isProcessAlive(pid)) {
     return { ok: false };
   }
-  return probeBrokerHealth();
+  return probeBrokerHealth(paths, env);
 }
 
 function connectToBrokerTarget(target: BrokerConnectTarget): net.Socket {
@@ -232,11 +252,11 @@ function connectToBrokerTarget(target: BrokerConnectTarget): net.Socket {
     : net.connect({ host: target.host, port: target.port });
 }
 
-function probeBrokerHealth(): Promise<BrokerHealthProbe> {
+function probeBrokerHealth(paths: BrokerPaths, env: NodeJS.ProcessEnv): Promise<BrokerHealthProbe> {
   return new Promise((resolve) => {
     let target: BrokerConnectTarget;
     try {
-      target = getBrokerConnectTarget();
+      target = getBrokerConnectTarget(process.platform, env, paths.intercomDir);
     } catch {
       resolve({ ok: false });
       return;
@@ -292,29 +312,29 @@ function probeBrokerHealth(): Promise<BrokerHealthProbe> {
   });
 }
 
-function writeSpawnLockFile(token: string): void {
-  writeFileSync(BROKER_SPAWN_LOCK, `${process.pid}\n${Date.now()}\n${token}\n`, {
+function writeSpawnLockFile(paths: BrokerPaths, token: string): void {
+  writeFileSync(paths.spawnLock, `${process.pid}\n${Date.now()}\n${token}\n`, {
     flag: "wx",
     mode: INTERCOM_RUNTIME_FILE_MODE,
   });
-  restrictIntercomRuntimeFile(BROKER_SPAWN_LOCK);
+  restrictIntercomRuntimeFile(paths.spawnLock);
 }
 
-function acquireSpawnLock(): string | null {
+function acquireSpawnLock(paths: BrokerPaths): string | null {
   const token = randomUUID();
   const maxRetries = 5;
   for (let attempt = 0; attempt < maxRetries; attempt++) {
     try {
-      writeSpawnLockFile(token);
+      writeSpawnLockFile(paths, token);
       return token;
     } catch (error) {
       if (!(error instanceof Error) || (error as NodeJS.ErrnoException).code !== "EEXIST") {
         throw error;
       }
-      if (!isSpawnLockStale()) {
+      if (!isSpawnLockStale(paths)) {
         return null;
       }
-      if (reclaimStaleSpawnLock(token)) {
+      if (reclaimStaleSpawnLock(paths, token)) {
         return token;
       }
     }
@@ -322,47 +342,47 @@ function acquireSpawnLock(): string | null {
   return null;
 }
 
-function reclaimStaleSpawnLock(token: string): boolean {
+function reclaimStaleSpawnLock(paths: BrokerPaths, token: string): boolean {
   let acquiredReclaimDir = false;
   try {
-    mkdirSync(BROKER_RECLAIM_LOCK, { mode: 0o700 });
+    mkdirSync(paths.reclaimLock, { mode: 0o700 });
     acquiredReclaimDir = true;
   } catch {
     try {
-      if (Date.now() - statSync(BROKER_RECLAIM_LOCK).mtimeMs > 5_000) {
-        rmdirSync(BROKER_RECLAIM_LOCK);
+      if (Date.now() - statSync(paths.reclaimLock).mtimeMs > 5_000) {
+        rmdirSync(paths.reclaimLock);
       }
     } catch {}
     return false;
   }
 
   try {
-    if (!isSpawnLockStale()) {
+    if (!isSpawnLockStale(paths)) {
       return false;
     }
     try {
-      unlinkSync(BROKER_SPAWN_LOCK);
+      unlinkSync(paths.spawnLock);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
     }
-    writeSpawnLockFile(token);
+    writeSpawnLockFile(paths, token);
     return true;
   } catch {
     return false;
   } finally {
     if (acquiredReclaimDir) {
-      try { rmdirSync(BROKER_RECLAIM_LOCK); } catch {}
+      try { rmdirSync(paths.reclaimLock); } catch {}
     }
   }
 }
 
-function isSpawnLockStale(): boolean {
-  if (!existsSync(BROKER_SPAWN_LOCK)) {
+function isSpawnLockStale(paths: BrokerPaths): boolean {
+  if (!existsSync(paths.spawnLock)) {
     return false;
   }
 
   try {
-    const [pidLine = "", createdAtLine = "0"] = readFileSync(BROKER_SPAWN_LOCK, "utf-8").trim().split("\n");
+    const [pidLine = "", createdAtLine = "0"] = readFileSync(paths.spawnLock, "utf-8").trim().split("\n");
     const pid = Number.parseInt(pidLine, 10);
     const createdAt = Number.parseInt(createdAtLine, 10);
     // Never preempt a live lock owner based on elapsed time alone.
@@ -376,38 +396,48 @@ function isSpawnLockStale(): boolean {
   }
 }
 
-function releaseSpawnLock(token: string): void {
+function releaseSpawnLock(paths: BrokerPaths, token: string): void {
   try {
-    const [, , currentToken = ""] = readFileSync(BROKER_SPAWN_LOCK, "utf-8").trim().split("\n");
+    const [, , currentToken = ""] = readFileSync(paths.spawnLock, "utf-8").trim().split("\n");
     if (currentToken !== token) return;
-    unlinkSync(BROKER_SPAWN_LOCK);
+    unlinkSync(paths.spawnLock);
   } catch {
     // Another cleanup path may already have removed the lock.
   }
 }
 
-async function waitForStartedBroker(targetVersion?: string, timeoutMs = BROKER_START_TIMEOUT_MS): Promise<void> {
+async function waitForStartedBroker(
+  paths: BrokerPaths,
+  env: NodeJS.ProcessEnv,
+  targetVersion?: string,
+  timeoutMs = BROKER_START_TIMEOUT_MS,
+): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    const health = await probeBrokerHealth();
-    assertBrokerEndpointNotOccupied(health);
+    const health = await probeBrokerHealth(paths, env);
+    assertBrokerEndpointNotOccupied(health, paths.intercomDir);
     if (isBrokerAcceptable(health, targetVersion)) return;
     await sleep(50);
   }
   throw new Error("Broker failed to start within timeout");
 }
 
-async function waitForBrokerOrReclaim(targetVersion: string | undefined, timeoutMs: number): Promise<"ready" | "reclaim"> {
+async function waitForBrokerOrReclaim(
+  paths: BrokerPaths,
+  env: NodeJS.ProcessEnv,
+  targetVersion: string | undefined,
+  timeoutMs: number,
+): Promise<"ready" | "reclaim"> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    const health = await probeBrokerHealth();
-    assertBrokerEndpointNotOccupied(health);
+    const health = await probeBrokerHealth(paths, env);
+    assertBrokerEndpointNotOccupied(health, paths.intercomDir);
     if (isBrokerAcceptable(health, targetVersion)) {
       return "ready";
     }
-    if (!existsSync(BROKER_SPAWN_LOCK) || isSpawnLockStale()) {
-      const latest = await probeBrokerHealth();
-      assertBrokerEndpointNotOccupied(latest);
+    if (!existsSync(paths.spawnLock) || isSpawnLockStale(paths)) {
+      const latest = await probeBrokerHealth(paths, env);
+      assertBrokerEndpointNotOccupied(latest, paths.intercomDir);
       return isBrokerAcceptable(latest, targetVersion) ? "ready" : "reclaim";
     }
     await sleep(50);

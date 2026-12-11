@@ -176,14 +176,29 @@ export function psSingleQuote(value: string): string {
 }
 
 export function formatWinCmdCommandLine(bin: string, args: string[]): string {
+  for (const part of [bin, ...args]) {
+    if (/["%\r\n\0!]/.test(part)) {
+      throw new Error(
+        'UNSAFE_CMD_WRAPPER: Windows .cmd/.bat wrappers cannot safely accept quotes, %, !, newlines, NUL bytes, or >8000-char arguments; configure PI_COMMS_AGY_BIN or ANTIGRAVITY_AGENTAPI_EXE to point directly to the native .exe or .js/.mjs binary.',
+      );
+    }
+  }
   const quoteArg = (value: string, forceQuote = false): string => {
-    if (!forceQuote && value.length > 0 && !/[\s"&|<>^()!%]/.test(value)) {
+    if (!forceQuote && value.length > 0 && !/[\s&|<>^()=,;]/.test(value)) {
       return value;
     }
-    return `"${value.replace(/"/g, '\\"')}"`;
+    // Double trailing backslashes so CommandLineToArgvW never treats \" as a literal quote.
+    const escaped = value.replace(/(\\+)$/, '$1$1');
+    return `"${escaped}"`;
   };
   const joined = [quoteArg(bin, true), ...args.map((arg) => quoteArg(arg, arg.length === 0))].join(' ');
-  return `"${joined}"`;
+  const full = `"${joined}"`;
+  if (full.length > 8000) {
+    throw new Error(
+      'UNSAFE_CMD_WRAPPER: Windows .cmd/.bat wrappers cannot safely accept quotes, %, !, newlines, NUL bytes, or >8000-char arguments; configure PI_COMMS_AGY_BIN or ANTIGRAVITY_AGENTAPI_EXE to point directly to the native .exe or .js/.mjs binary.',
+    );
+  }
+  return full;
 }
 
 export interface WinSpawnSpec {
@@ -249,14 +264,16 @@ export function resolveAgyBin(
   const home = getHomeDir(env);
   if (platform === 'win32') {
     const localAppData = env.LOCALAPPDATA?.trim() || join(home, 'AppData', 'Local');
-    for (const candidate of [
-      join(home, '.local', 'bin', 'agy.exe'),
-      join(home, '.antigravity', 'bin', 'agy.exe'),
-      join(localAppData, 'Programs', 'antigravity', 'agy.exe'),
-    ]) {
-      if (existsSync(candidate)) return candidate;
-    }
-    return 'agy';
+    return resolveSystemBin(
+      'agy',
+      [
+        join(home, '.local', 'bin', 'agy.exe'),
+        join(home, '.antigravity', 'bin', 'agy.exe'),
+        join(localAppData, 'Programs', 'antigravity', 'agy.exe'),
+      ],
+      env,
+      'win32',
+    );
   }
   const homeLocal = join(home, '.local/bin/agy');
   if (existsSync(homeLocal)) return homeLocal;

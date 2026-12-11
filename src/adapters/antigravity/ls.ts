@@ -130,6 +130,11 @@ export async function injectAgentMessage(
   agyBin: string,
 ): Promise<{ stdout: string; stderr: string }> {
   const exe = creds.agentapiExe?.trim() || agyBin;
+  if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(exe)) {
+    throw new Error(
+      `UNSAFE_CMD_WRAPPER: Windows .cmd/.bat wrapper "${exe}" cannot safely deliver peer messages; set PI_COMMS_AGY_BIN or ANTIGRAVITY_AGENTAPI_EXE to the native agy.exe executable.`,
+    );
+  }
   const env = cleanSubprocessEnv(process.env, {
     ANTIGRAVITY_LS_ADDRESS: creds.lsAddress,
     ANTIGRAVITY_CSRF_TOKEN: creds.csrfToken,

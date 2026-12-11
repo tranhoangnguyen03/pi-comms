@@ -833,11 +833,11 @@ export default function comms(pi: ExtensionAPI) {
   }
   pi.registerTool({ name: 'comms_inspect', label: 'Inspect communication', description: 'Inspect without consuming: {} overview; {requests:[messageId,...]} reply progress and current peer report; {workRef:"TICKET"}, {peer}, {exchange}, {message}, {queue:"self"}, {outbox:"self"}. One selector. Saved authorized history remains readable after approval expires; previously withheld content stays hidden. Historical access is not current contact permission. Peer reports are claims, not acceptance.', parameters: InspectInput, outputSchema: Output,
     execute: async (_id, input) => run(() => inspectCommunication(input)), renderResult });
-  const agyGuidance = 'When asked to talk to an Antigravity peer that is currently offline (or if a target is offline/queued), check comms_agy({action:"list"}) and automatically wake saved offline Antigravity peers via comms_agy({action:"wake", target}) before sending or asking.';
+  const agyGuidance = 'When an offline Antigravity peer needs a live reply via comms_ask (or is marked offline), check comms_agy({action:"list"}) and wake it with comms_agy({action:"wake", target}) before asking. Note: an async comms_message that returns delivery:"queued" is already stored by the broker — wake optionally so the peer processes it, do not resend.';
   pi.registerTool({
     name: 'comms_agy',
     label: 'Antigravity peer manager',
-    description: 'Spawn, wake, list, or stop visible Antigravity (agy) peer windows so users can direct or inspect them via pi-comms: {action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, timeoutSeconds?}. Spawn opens a visible terminal window running agy (or wakes an existing saved offline peer with the same name unless fresh:true) and waits until online. Wake reopens a saved offline Antigravity peer preserving memory and remembered approvals. Stop closes managed window(s).',
+    description: 'Spawn, wake, list, or stop visible Antigravity (agy) peer windows so users can direct or inspect them via pi-comms: {action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, askPermissions?, timeoutSeconds?}. Spawn opens a visible terminal window running agy with session-only workspace trust and autonomous tool execution (--dangerously-skip-permissions unless askPermissions:true is passed), or wakes an existing saved offline peer with the same name unless fresh:true, and waits until online. Wake reopens a saved offline Antigravity peer preserving memory and remembered approvals. Stop closes managed window(s).',
     promptGuidelines: [agyGuidance],
     parameters: AgyManageInput,
     outputSchema: Output,

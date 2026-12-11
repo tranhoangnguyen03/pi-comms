@@ -46,6 +46,7 @@ try {
   const paths = new Set(pack.files.map(f => f.path));
   for (const required of [
     'dist/extension.js',
+    'dist/VERSION',
     'dist/transport/broker/broker.js',
     'dist/antigravity/cli.js',
     'plugins/antigravity/plugin.json',
@@ -339,8 +340,19 @@ console.log('Installed package advertises pi-comms skill through Pi resource loa
 } finally {
   try {
     const pid = Number(readFileSync(join(shortArtRoot, 'b2', 'broker.pid'), 'utf8').trim());
-    if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGTERM');
+    if (Number.isInteger(pid) && pid > 0) {
+      process.kill(pid, 'SIGTERM');
+      const until = Date.now() + 2000;
+      while (Date.now() < until) {
+        try {
+          process.kill(pid, 0);
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+        } catch {
+          break;
+        }
+      }
+    }
   } catch {}
-  rmSync(root, { recursive: true, force: true });
-  rmSync(shortArtRoot, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  rmSync(shortArtRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }

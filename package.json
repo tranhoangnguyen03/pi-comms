@@ -1,6 +1,6 @@
 {
   "name": "pi-comms",
-  "version": "0.7.0",
+  "version": "0.5.0",
   "author": "Tran Hoang Nguyen",
   "repository": {
     "type": "git",
@@ -66,7 +66,7 @@
     }
   },
   "type": "module",
-  "description": "User-approved, exact-session multi-agent communication and visible Antigravity peer orchestration for Pi and Antigravity (agy)",
+  "description": "User-approved, exact-session multi-agent communication and visible peer orchestration for Pi and Antigravity (agy)",
   "scripts": {
     "build": "node scripts/build.mjs",
     "verify": "node .github/scripts/release-utils.mjs selftest && npm run prepare:fixture && npm run build && npm run check && npm run check:agy && npm run check:boundaries && npm test && npm run test:original && npm run test:artifact",

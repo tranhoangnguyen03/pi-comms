@@ -442,7 +442,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'comms_pi',
     description:
-      'Spawn, wake, list, or stop visible Pi terminal windows sharing the active pi-comms broker: {action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, timeoutSeconds?}. Spawn opens a visible Pi window (or wakes an existing saved offline Pi peer with that name unless fresh:true) and waits until online. Wake reopens a saved offline Pi session with the same sessionId and history. When offline Pi peers exist, check comms_pi({action:"list"}) and wake them before sending. Before messaging a newly spawned Pi peer, ask the user to run /pi-comms:comms-approve <peer> in Antigravity (or /comms approve in Pi).',
+      'Spawn, wake, list, or stop visible Pi terminal windows sharing the active pi-comms broker: {action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, timeoutSeconds?}. Spawn opens a visible Pi window (or wakes an existing saved offline Pi peer with that name unless fresh:true) and waits until online. Wake reopens a saved offline Pi peer in its saved workspace (resuming its saved transcript on disk when present). When a saved offline Pi peer needs a live reply via comms_ask, check comms_pi({action:"list"}) and wake it before asking (async comms_message returning queued is already saved by the broker). Before messaging a newly spawned Pi peer, ask the user to run /pi-comms:comms-approve <uuid> in Antigravity (or /comms approve in Pi).',
     inputSchema: PiManageInput,
   },
 ];

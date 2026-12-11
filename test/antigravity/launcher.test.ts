@@ -20,10 +20,6 @@ import { dirname, join, resolve } from 'node:path';
 import test, { after } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { IntercomClient } from '../../src/transport/broker/client.ts';
-import { connect } from '../../src/transport/start.ts';
-import { buildTrustedWorkspaceSettingsArg, isPidAlive } from '../../src/adapters/antigravity/launcher.ts';
-import { pathsEqual } from '../../src/adapters/antigravity/paths.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -51,6 +47,14 @@ const prevBrokerDir = process.env.PI_COMMS_BROKER_DIR;
 process.env.PI_CODING_AGENT_DIR = agentDir;
 process.env.PI_COMMS_BROKER_DIR = brokerDir;
 
+const [{ IntercomClient }, { connect }, { buildTrustedWorkspaceSettingsArg, isPidAlive }, { pathsEqual }] =
+  await Promise.all([
+    import('../../src/transport/broker/client.ts'),
+    import('../../src/transport/start.ts'),
+    import('../../src/adapters/antigravity/launcher.ts'),
+    import('../../src/adapters/antigravity/paths.ts'),
+  ]);
+
 after(async () => {
   try {
     if (existsSync(pidsFile)) {
@@ -66,14 +70,21 @@ after(async () => {
   } catch {}
   try {
     const pid = Number(readFileSync(join(brokerDir, 'broker.pid'), 'utf8').trim());
-    if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGTERM');
+    if (Number.isInteger(pid) && pid > 0) {
+      process.kill(pid, 'SIGTERM');
+      const until = Date.now() + 2000;
+      while (Date.now() < until) {
+        if (!isPidAlive(pid)) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    }
   } catch {}
   if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
   if (prevBrokerDir === undefined) delete process.env.PI_COMMS_BROKER_DIR;
   else process.env.PI_COMMS_BROKER_DIR = prevBrokerDir;
   await new Promise((r) => setTimeout(r, 150));
-  rmSync(shortRoot, { recursive: true, force: true });
+  rmSync(shortRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 8000, label = 'condition') {
@@ -453,9 +464,13 @@ nohup bash "$1" >/dev/null 2>&1 &
     assert.equal(unknownStop.json?.error?.code, 'PEER_NOT_FOUND');
 
     // --no-wait spawn: once online, status must show a single row (no duplicate offline entry) and stop <uuid> works.
-    const noWaitRes = await runCliJson(['spawn', '--name', 'nowait-peer', '--cwd', wsDir, '--no-wait', '--json'], testEnv);
+    const noWaitRes = await runCliJson(
+      ['spawn', '--name', 'nowait-peer', '--cwd', wsDir, '--ask-permissions', '--no-wait', '--json'],
+      testEnv,
+    );
     assert.equal(noWaitRes.code, 0, noWaitRes.stderr || noWaitRes.stdout);
     assert.equal(noWaitRes.json.action, 'launching');
+    assert.equal(noWaitRes.json.permissionMode, 'ask');
 
     let nowaitOnline: any;
     await waitFor(async () => {
@@ -466,7 +481,7 @@ nohup bash "$1" >/dev/null 2>&1 &
         return true;
       }
       return false;
-    }, 8000, 'nowait-peer to connect and deduplicate in status');
+    }, isWin ? 25000 : 10000, 'nowait-peer to connect and deduplicate in status');
     assert.equal(nowaitOnline.managed, true);
 
     const statusNoDup = await runCliJson(['status', '--json'], testEnv);

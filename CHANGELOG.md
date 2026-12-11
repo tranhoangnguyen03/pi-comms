@@ -1,22 +1,11 @@
 # Changelog
 
-## [0.7.0] - 2026-12-11
-
-- Add Antigravity `comms_pi` MCP tool (`spawn`, `wake`, `list`, `stop`) so Antigravity sessions can launch, wake, inspect, and stop visible Pi (`pi`) terminal windows sharing the active `PI_COMMS_BROKER_DIR` across Windows, macOS, and Linux.
-- Share cross-platform visible terminal launcher logic across `comms_agy` and `comms_pi` while tracking saved Pi sessions under `agy-state/pi-peers/` and resuming exact Pi conversations with `--session-id <uuid>`.
-
-## [0.6.0] - 2026-12-11
-
-- Add cross-platform Windows support for the Antigravity (`agy`) plugin, broker verification, CLI installer, and Pi-driven `comms_agy` launcher.
-- Replace POSIX `mkfifo`/`cat` and shell-specific credential bootstrap with a pure-Node local socket server (`cred.sock` on macOS/Linux, deterministic Windows named pipes on Windows) and pure-Node `bootstrap.mjs` client.
-- Pass `--broker-dir <dir>` when spawning the broker and verify broker PIDs on Windows via PowerShell `Get-CimInstance` command-line inspection (`extractBrokerDirArg`), plus case-insensitive Windows path comparisons and `EPERM`/`EBUSY` rename retries.
-- Support Windows directory junctions / managed `.cmd` shims (`pi-comms-agy.cmd`) in `pi-comms-agy install`, visible peer launch via Windows Terminal (`wt.exe`) or PowerShell console (with UTF-8 BOM scripts), `taskkill /T` tree shutdown, and `windows-latest` Node 24 verification in CI.
-
 ## [0.5.0] - 2026-12-11
 
-- Add Pi-driven Antigravity peer lifecycle management on macOS and Linux via the new `comms_agy` Pi tool (`spawn`, `wake`, `list`, `stop`) and matching `pi-comms-agy spawn|wake|status|stop` subcommands.
-- Open spawned and resumed `agy` peers in visible, directly interactive OS terminal windows (`Terminal.app` on macOS, desktop terminal emulators on Linux) sharing the active `PI_COMMS_BROKER_DIR` and passing session-only workspace trust (`--settings`) without mutating `~/.gemini/antigravity-cli/settings.json`.
-- Auto-install (or repair dangling) `~/.gemini/config/plugins/pi-comms` symlink on first `spawn`/`wake`, forward `SIGTERM`/`SIGINT`/`SIGHUP` from `pi-comms-agy` to child `agy` cleanly, and instruct Pi to auto-wake saved offline Antigravity peers when addressed.
+- Add bidirectional visible peer window management across Windows, macOS, and Linux sharing the active `PI_COMMS_BROKER_DIR`:
+  - **Pi → Antigravity (`comms_agy` tool & `pi-comms-agy spawn|wake|status|stop`):** opens or wakes visible `agy` terminal windows (passing session-only workspace trust via `--settings` without mutating `~/.gemini/antigravity-cli/settings.json`, autonomous `--dangerously-skip-permissions` by default or `askPermissions: true` / `--ask-permissions` to opt into interactive prompts), and auto-installs/repairs the Antigravity plugin on first use.
+  - **Antigravity → Pi (`comms_pi` MCP tool):** opens, wakes (resuming saved Pi transcripts via `--session <path>` in the saved workspace without silently creating blank sessions under an existing approved UUID), lists, and stops visible Pi (`pi`) terminal windows tracked under `agy-state/pi-peers/` while preserving human `/pi-comms:comms-approve <uuid>` consent.
+- Add full cross-platform Windows support across the Antigravity plugin, broker verification, and launchers: pure-Node credential sockets (`cred.sock` on POSIX, deterministic Windows named pipes on Windows) with `bootstrap.mjs`, `--broker-dir` verification via PowerShell `Get-CimInstance` with process creation-time identity checks, case-insensitive path comparisons, `.cmd`/junction installer support, and Windows Terminal (`wt.exe`) / PowerShell console spawning + `taskkill /T /F` tree shutdown (`windows-latest` CI verified).
 
 ## [0.4.4] - 2026-12-11
 

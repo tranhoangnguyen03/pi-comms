@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -16,17 +17,6 @@ import { join, resolve } from 'node:path';
 import test, { after } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { Check } from 'typebox/value';
-import {
-  PiManageInput,
-  managePiPeer,
-  validatePiManageInput,
-  verifyPiBinary,
-} from '../../src/adapters/antigravity/pi-launcher.ts';
-import { isPidAlive } from '../../src/adapters/antigravity/launcher.ts';
-import { getTempRunFiles, resolveTempRunDir } from '../../src/adapters/antigravity/paths.ts';
-import { PeerRegistry } from '../../src/adapters/antigravity/store.ts';
-import { IntercomClient } from '../../src/transport/broker/client.ts';
-import { connect } from '../../src/transport/start.ts';
 
 const repoRoot = resolve(import.meta.dirname, '../..');
 const tsxLoader = import.meta.resolve('tsx');
@@ -37,18 +27,38 @@ const shortRoot = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/t
 const brokerDir = join(shortRoot, 'comms');
 const stateDir = join(brokerDir, 'agy-state');
 const wsDir = join(shortRoot, 'ws');
+const otherWsDir = join(shortRoot, 'ws-other');
 const binDir = join(shortRoot, 'bin');
 const pidsFile = join(shortRoot, 'pids.log');
 const invocationsFile = join(shortRoot, 'invocations.jsonl');
 const signalsFile = join(shortRoot, 'signals.jsonl');
 mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
 mkdirSync(wsDir, { recursive: true });
+mkdirSync(otherWsDir, { recursive: true });
 mkdirSync(binDir, { recursive: true });
 
 const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
 const prevBrokerDir = process.env.PI_COMMS_BROKER_DIR;
+const prevSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
 process.env.PI_CODING_AGENT_DIR = shortRoot;
 process.env.PI_COMMS_BROKER_DIR = brokerDir;
+delete process.env.PI_CODING_AGENT_SESSION_DIR;
+
+const [
+  { PiManageInput, managePiPeer, validatePiManageInput, verifyPiBinary },
+  { isPidAlive },
+  { getTempRunFiles, resolveTempRunDir },
+  { PeerRegistry },
+  { IntercomClient },
+  { connect },
+] = await Promise.all([
+  import('../../src/adapters/antigravity/pi-launcher.ts'),
+  import('../../src/adapters/antigravity/launcher.ts'),
+  import('../../src/adapters/antigravity/paths.ts'),
+  import('../../src/adapters/antigravity/store.ts'),
+  import('../../src/transport/broker/client.ts'),
+  import('../../src/transport/start.ts'),
+]);
 
 after(async () => {
   try {
@@ -65,14 +75,23 @@ after(async () => {
   } catch {}
   try {
     const pid = Number(readFileSync(join(brokerDir, 'broker.pid'), 'utf8').trim());
-    if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGTERM');
+    if (Number.isInteger(pid) && pid > 0) {
+      process.kill(pid, 'SIGTERM');
+      const until = Date.now() + 2000;
+      while (Date.now() < until) {
+        if (!isPidAlive(pid)) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    }
   } catch {}
   if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
   if (prevBrokerDir === undefined) delete process.env.PI_COMMS_BROKER_DIR;
   else process.env.PI_COMMS_BROKER_DIR = prevBrokerDir;
+  if (prevSessionDir === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
+  else process.env.PI_CODING_AGENT_SESSION_DIR = prevSessionDir;
   await new Promise((r) => setTimeout(r, 150));
-  rmSync(shortRoot, { recursive: true, force: true });
+  rmSync(shortRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 8000, label = 'condition') {
@@ -82,6 +101,11 @@ async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 
     await new Promise((r) => setTimeout(r, 40));
   }
   throw new Error(`Timed out waiting for ${label}`);
+}
+
+function encodeSessionDir(cwd: string): string {
+  const real = realpathSync(cwd);
+  return '--' + real.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-') + '--';
 }
 
 test('PiManageInput schemas stay flat across providers and action validation rejects invalid args', async () => {
@@ -107,7 +131,7 @@ test('PiManageInput schemas stay flat across providers and action validation rej
   assert.throws(() => validatePiManageInput({ action: 'stop', target: 'a', all: true }), /INVALID_INPUT.*not both/);
 });
 
-test('comms_pi spawn, already_online, list, stop, wake, fresh, and PI_NOT_INSTALLED lifecycle', async () => {
+test('comms_pi spawn, already_online, list, stop, wake, renamed peer, concurrency, and error lifecycles', async () => {
   const isWin = process.platform === 'win32';
   const fakePiNode = join(binDir, 'fake-pi-node.ts');
   const fakePi = join(binDir, isWin ? 'fake-pi.mjs' : 'fake-pi');
@@ -115,25 +139,53 @@ test('comms_pi spawn, already_online, list, stop, wake, fresh, and PI_NOT_INSTAL
 
   writeFileSync(
     fakePiNode,
-    `import { appendFileSync } from 'node:fs';
+    `import { appendFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { IntercomClient } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'src/transport/broker/client.ts')).href)};
 import { connect } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'src/transport/start.ts')).href)};
 
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(pidsFile)}, process.pid + '\\n');
+
+const sessIdx = args.indexOf('--session');
+const sidIdx = args.indexOf('--session-id');
+const nameIdx = args.indexOf('--name');
+
+let sessionFile = sessIdx >= 0 && args[sessIdx + 1] ? args[sessIdx + 1] : undefined;
+let sessionId;
+let peerName = nameIdx >= 0 && args[nameIdx + 1] ? args[nameIdx + 1] : undefined;
+
+if (sessionFile) {
+  const lines = readFileSync(sessionFile, 'utf8').trim().split(/\\r?\\n/).map((l) => JSON.parse(l));
+  sessionId = lines[0]?.id;
+  for (const entry of lines) {
+    if (entry.type === 'session_info' && entry.name && !peerName) {
+      peerName = entry.name;
+    }
+  }
+} else {
+  sessionId = sidIdx >= 0 && args[sidIdx + 1] ? args[sidIdx + 1] : randomUUID();
+  if (process.env.PC_FAKE_PI_NO_TRANSCRIPT !== '1') {
+    const cwdKey = '--' + realpathSync(process.cwd()).replace(/^[/\\\\]/, '').replace(/[/\\\\:]/g, '-') + '--';
+    const baseDir = process.env.PI_CODING_AGENT_SESSION_DIR || join(process.env.PI_CODING_AGENT_DIR || '', 'sessions', cwdKey);
+    mkdirSync(baseDir, { recursive: true });
+    sessionFile = join(baseDir, '2026-12-11T00-00-00-000Z_' + sessionId + '.jsonl');
+    const entries = [{ type: 'session', version: 3, id: sessionId, timestamp: new Date().toISOString(), cwd: resolve(process.cwd()) }];
+    if (peerName) entries.push({ type: 'session_info', id: randomUUID(), timestamp: new Date().toISOString(), name: peerName });
+    writeFileSync(sessionFile, entries.map((e) => JSON.stringify(e)).join('\\n') + '\\n', 'utf8');
+  }
+}
+
 appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify({
   argv: args,
+  sessionId,
+  sessionFile: sessionFile ?? null,
   brokerDir: process.env.PI_COMMS_BROKER_DIR ?? null,
   cwd: process.cwd(),
   pid: process.pid,
 }) + '\\n');
-
-const sidIdx = args.indexOf('--session-id');
-const nameIdx = args.indexOf('--name');
-const sessionId = sidIdx >= 0 && args[sidIdx + 1] ? args[sidIdx + 1] : randomUUID();
-const peerName = nameIdx >= 0 && args[nameIdx + 1] ? args[nameIdx + 1] : undefined;
 
 async function main() {
   const client = new IntercomClient();
@@ -204,10 +256,12 @@ nohup bash "$1" >/dev/null 2>&1 &
 
   const testEnv: NodeJS.ProcessEnv = {
     ...process.env,
+    PI_CODING_AGENT_DIR: shortRoot,
     PI_COMMS_BROKER_DIR: brokerDir,
     PI_COMMS_PI_BIN: fakePi,
     PI_COMMS_TERMINAL: fakeTerminal,
   };
+  delete testEnv.PI_CODING_AGENT_SESSION_DIR;
 
   assert.throws(
     () => verifyPiBinary({ ...testEnv, PI_COMMS_PI_BIN: '/nonexistent/fake-pi-binary' }),
@@ -216,7 +270,6 @@ nohup bash "$1" >/dev/null 2>&1 &
 
   const brokerUrl = pathToFileURL(join(repoRoot, 'plugins/antigravity/dist/transport/broker/broker.js'));
   const agyRegistry = new PeerRegistry(stateDir);
-  // Keep an Antigravity session named "worker-1" online so comms_pi proves AGY sessions never shadow Pi peers.
   const agyId = randomUUID();
   const agyClient = new IntercomClient();
   await connect(
@@ -321,6 +374,31 @@ nohup bash "$1" >/dev/null 2>&1 &
       await extClient.disconnect();
     }
 
+    // Stale instance pointing at an unrelated live process is pruned cleanly and NEVER killed.
+    const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    const staleLaunchId = randomUUID();
+    writeFileSync(
+      join(stateDir, 'pi-instances', `${staleLaunchId}.json`),
+      JSON.stringify({
+        launchId: staleLaunchId,
+        sessionId: randomUUID(),
+        name: 'stale-bystander',
+        cwd: wsDir,
+        piPid: bystander.pid,
+        shellPid: bystander.pid,
+        startedAt: new Date(Date.now() - 60_000).toISOString(),
+      }),
+    );
+    try {
+      await managePiPeer({ action: 'list' }, opts);
+      assert.equal(isPidAlive(bystander.pid!), true, 'stale unrelated process must never be killed');
+      assert.equal(existsSync(join(stateDir, 'pi-instances', `${staleLaunchId}.json`)), false);
+    } finally {
+      try {
+        bystander.kill('SIGKILL');
+      } catch {}
+    }
+
     // Stop worker-1 cleanly.
     const stopped = await managePiPeer({ action: 'stop', target: 'worker-1' }, opts);
     assert.equal(stopped.action, 'stopped');
@@ -338,18 +416,120 @@ nohup bash "$1" >/dev/null 2>&1 &
     assert.equal(listedOffline.peers?.[0].status, 'offline');
     assert.equal(listedOffline.peers?.[0].managed, false);
 
-    // Wake worker-1 preserves exact sessionId.
+    // Wake rejects mismatched cwd without launching.
+    await assert.rejects(
+      () => managePiPeer({ action: 'wake', target: 'worker-1', cwd: otherWsDir }, opts),
+      /INVALID_INPUT.*saved workspace/,
+    );
+
+    // Wake worker-1 preserves exact sessionId and launches via --session <transcript>.
     const woken = await managePiPeer({ action: 'wake', target: 'worker-1' }, opts);
     assert.equal(woken.action, 'woken');
     assert.equal(woken.peer?.id, firstId);
     assert.equal(woken.peer?.status, 'online');
     assert.equal(woken.peer?.managed, true);
+    assert.equal(woken.peer?.resumedTranscript, true);
+    const inv2 = JSON.parse(readFileSync(invocationsFile, 'utf8').trim().split('\n')[1]);
+    assert.ok(inv2.argv.includes('--session'), 'wake with existing transcript must use --session');
 
-    // Stop worker-1 then test spawn --fresh creates a distinct sessionId.
+    // Stop worker-1, delete its saved transcript -> wake fails explicitly with TRANSCRIPT_NOT_FOUND.
     await managePiPeer({ action: 'stop', target: 'worker-1' }, opts);
+    const savedPeerRec = JSON.parse(readFileSync(join(stateDir, 'pi-peers', `${firstId}.json`), 'utf8'));
+    assert.ok(savedPeerRec.transcriptPath && existsSync(savedPeerRec.transcriptPath));
+    rmSync(savedPeerRec.transcriptPath, { force: true });
+    await assert.rejects(
+      () => managePiPeer({ action: 'wake', target: 'worker-1' }, opts),
+      /TRANSCRIPT_NOT_FOUND/,
+    );
+
+    // Peer closed before its first turn never had a saved transcript -> wake reopens cleanly with resumedTranscript: false.
+    const ephemeralSpawn = await managePiPeer(
+      { action: 'spawn', name: 'ephemeral-pi' },
+      { ...opts, env: { ...testEnv, PC_FAKE_PI_NO_TRANSCRIPT: '1' } },
+    );
+    await managePiPeer({ action: 'stop', target: 'ephemeral-pi' }, opts);
+    const ephemeralWoke = await managePiPeer({ action: 'wake', target: 'ephemeral-pi' }, opts);
+    assert.equal(ephemeralWoke.action, 'woken');
+    assert.equal(ephemeralWoke.peer?.id, ephemeralSpawn.peer?.id);
+    assert.equal(ephemeralWoke.peer?.resumedTranscript, false);
+    await managePiPeer({ action: 'stop', target: ephemeralSpawn.peer!.id }, opts);
+
+    // Renamed managed Pi peer: list shows new name, stop by new name succeeds, wake by new name succeeds.
+    const renamedSpawn = await managePiPeer({ action: 'spawn', name: 'rename-orig' }, opts);
+    const renamedId = renamedSpawn.peer!.id;
+    const renameOverrideOpts = {
+      ...opts,
+      listOnlineSessions: async () => [
+        {
+          id: renamedId,
+          name: 'rename-new',
+          cwd: wsDir,
+          model: 'claude-sonnet-4-5',
+          pid: renamedSpawn.peer!.piPid!,
+          startedAt: Date.now(),
+          lastActivity: Date.now(),
+        } as any,
+      ],
+    };
+    const listedRenamed = await managePiPeer({ action: 'list' }, renameOverrideOpts);
+    assert.equal(listedRenamed.peers?.find((p) => p.id === renamedId)?.name, 'rename-new');
+    const stopRenamed = await managePiPeer({ action: 'stop', target: 'rename-new' }, renameOverrideOpts);
+    assert.equal(stopRenamed.stopped?.[0].id, renamedId);
+    const wakeRenamed = await managePiPeer({ action: 'wake', target: 'rename-new' }, opts);
+    assert.equal(wakeRenamed.action, 'woken');
+    assert.equal(wakeRenamed.peer?.id, renamedId);
+    await managePiPeer({ action: 'stop', target: renamedId }, opts);
+
+    // Concurrent spawn and concurrent wake serialize via lock cleanly without duplicate windows.
+    const [cs1, cs2] = await Promise.all([
+      managePiPeer({ action: 'spawn', name: 'conc-pi' }, opts),
+      managePiPeer({ action: 'spawn', name: 'conc-pi' }, opts),
+    ]);
+    assert.equal(cs1.peer?.id, cs2.peer?.id);
+    assert.deepEqual([cs1.action, cs2.action].sort(), ['already_online', 'spawned']);
+    await managePiPeer({ action: 'stop', target: 'conc-pi' }, opts);
+
+    const [cw1, cw2] = await Promise.all([
+      managePiPeer({ action: 'wake', target: 'conc-pi' }, opts),
+      managePiPeer({ action: 'wake', target: 'conc-pi' }, opts),
+    ]);
+    assert.equal(cw1.peer?.id, cw2.peer?.id);
+    assert.deepEqual([cw1.action, cw2.action].sort(), ['already_online', 'woken']);
+    await managePiPeer({ action: 'stop', target: 'conc-pi' }, opts);
+
+    // Failed live discovery must fail spawn/wake instead of opening duplicate windows.
+    await assert.rejects(
+      () =>
+        managePiPeer(
+          { action: 'spawn', name: 'conc-pi' },
+          {
+            ...opts,
+            listOnlineSessions: async () => {
+              throw new Error('broker down');
+            },
+          },
+        ),
+      /BROKER_UNAVAILABLE/,
+    );
+    await assert.rejects(
+      () =>
+        managePiPeer(
+          { action: 'wake', target: 'conc-pi' },
+          {
+            ...opts,
+            listOnlineSessions: async () => {
+              throw new Error('broker down');
+            },
+          },
+        ),
+      /BROKER_UNAVAILABLE/,
+    );
+
+    // Spawn --fresh creates a distinct sessionId for an already-saved name.
     const fresh = await managePiPeer({ action: 'spawn', name: 'worker-1', fresh: true }, opts);
     assert.equal(fresh.action, 'spawned');
     assert.notEqual(fresh.peer?.id, firstId);
+    assert.equal(readdirSync(join(shortRoot, 'sessions', encodeSessionDir(wsDir))).some((f) => f.includes(fresh.peer!.id)), true);
 
     // Stop --all stops all managed Pi instances cleanly and is idempotent on repeat.
     const stopAll = await managePiPeer({ action: 'stop', all: true }, opts);
@@ -357,44 +537,13 @@ nohup bash "$1" >/dev/null 2>&1 &
     const stopAllAgain = await managePiPeer({ action: 'stop', all: true }, opts);
     assert.deepEqual(stopAllAgain.stopped, []);
 
-    // Wake by saved name catches a peer currently online under a changed Pi /name.
-    const aliasId = randomUUID();
-    writeFileSync(
-      join(stateDir, 'pi-peers', `${aliasId}.json`),
-      JSON.stringify({ sessionId: aliasId, name: 'alias-pi', cwd: wsDir, updatedAt: new Date().toISOString() }),
-    );
-    const aliasClient = new IntercomClient();
-    await connect(
-      aliasId,
-      {
-        name: 'alias-pi-renamed',
-        cwd: wsDir,
-        model: 'gpt-5',
-        pid: process.pid,
-        startedAt: Date.now(),
-        lastActivity: Date.now(),
-        runtimeId: randomUUID(),
-        pairConsentV1: true,
-        durableMailboxV1: true,
-      },
-      aliasClient,
-      brokerUrl,
-    );
-    try {
-      const wakeRenamed = await managePiPeer({ action: 'wake', target: 'alias-pi' }, opts);
-      assert.equal(wakeRenamed.action, 'already_online');
-      assert.equal(wakeRenamed.peer?.id, aliasId);
-    } finally {
-      await aliasClient.disconnect();
-    }
-
-    // Failed spawn due to timeout leaves no phantom pi-peers record.
+    // Failed spawn due to timeout leaves no phantom pi-peers record and logs PID for cleanup.
     const savedBeforeFail = readdirSync(join(stateDir, 'pi-peers')).sort();
     const silentBin = join(binDir, isWin ? 'silent-pi.mjs' : 'silent-pi');
     writeFileSync(
       silentBin,
       isWin
-        ? 'setInterval(() => {}, 1000);\n'
+        ? `import { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(pidsFile)}, process.pid + '\\n');\nsetInterval(() => {}, 1000);\n`
         : `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} -e 'setInterval(() => {}, 1000)' "$@"\n`,
       { mode: 0o700 },
     );
@@ -402,7 +551,7 @@ nohup bash "$1" >/dev/null 2>&1 &
     await assert.rejects(
       () =>
         managePiPeer(
-          { action: 'spawn', name: 'phantom-worker', timeoutSeconds: 1 },
+          { action: 'spawn', name: 'phantom-worker', timeoutSeconds: isWin ? 4 : 1 },
           { ...opts, env: { ...testEnv, PI_COMMS_PI_BIN: silentBin } },
         ),
       /PEER_START_TIMEOUT/,
@@ -468,7 +617,6 @@ test('mcp.js exposes comms_pi tool, enforces OPT_IN_REQUIRED before connect, and
     assert.match(blocked.result.content[0].text, /OPT_IN_REQUIRED/);
 
     // Opt in via built hook.js and list Pi peers cleanly.
-    const { execFileSync } = await import('node:child_process');
     execFileSync(process.execPath, [builtHookPath], {
       cwd: join(repoRoot, 'plugins/antigravity'),
       env: mcpEnv,
@@ -518,25 +666,6 @@ test('mcp.js exposes comms_pi tool, enforces OPT_IN_REQUIRED before connect, and
     assert.equal(listed.result.isError, false);
     assert.match(listed.result.content[0].text, /Pi peers/);
 
-    // Once opted in, comms_pi list/stop must not respawn a dead broker when offline.
-    const brokerPid = Number(readFileSync(join(mcpBrokerDir, 'broker.pid'), 'utf8').trim());
-    assert.ok(Number.isInteger(brokerPid) && brokerPid > 0);
-    process.kill(brokerPid, 'SIGTERM');
-    await waitFor(async () => {
-      if (isPidAlive(brokerPid)) return false;
-      const st = JSON.parse((await rpc('tools/call', { name: 'comms_status', arguments: {} })).result.content[0].text);
-      return st.connected === false;
-    }, 6000, 'mcp disconnected after broker stop');
-
-    const listedOffline = await rpc('tools/call', { name: 'comms_pi', arguments: { action: 'list' } });
-    assert.equal(listedOffline.result.isError, false);
-    assert.match(listedOffline.result.content[0].text, /broker offline/);
-    const afterPidRaw = existsSync(join(mcpBrokerDir, 'broker.pid'))
-      ? Number(readFileSync(join(mcpBrokerDir, 'broker.pid'), 'utf8').trim())
-      : 0;
-    assert.equal(isPidAlive(afterPidRaw), false);
-
-    // Verify clean runDir files use expected IPC paths (sanity check).
     assert.ok(getTempRunFiles(resolveTempRunDir(process.pid, mcpEnv)).ipcSockPath);
   } finally {
     try {

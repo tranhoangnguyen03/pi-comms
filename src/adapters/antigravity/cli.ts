@@ -20,7 +20,7 @@ import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { INTERCOM_PACKAGE_VERSION } from '../../transport/broker/runtime-claim.ts';
 import { cleanSubprocessEnv } from './ls.ts';
-import { cmdSpawn, cmdStatus, cmdStop, cmdWake } from './launcher.ts';
+import { cmdSpawn, cmdStatus, cmdStop, cmdWake, inspectProcess } from './launcher.ts';
 import {
   getEnvPath,
   getHomeDir,
@@ -947,10 +947,14 @@ async function main() {
 
   if (instanceFile && child.pid) {
     try {
+      const launcherStartMarker = inspectProcess(process.pid).startMarker ?? undefined;
+      const agyStartMarker = inspectProcess(child.pid).startMarker ?? undefined;
       writeAtomicPrivateJson(instanceFile, {
         ...(existingInstance ?? { cwd: process.cwd(), startedAt: new Date().toISOString() }),
         launcherPid: process.pid,
+        ...(launcherStartMarker ? { launcherStartMarker } : {}),
         agyPid: child.pid,
+        ...(agyStartMarker ? { agyStartMarker } : {}),
         pgid: process.pid,
         updatedAt: new Date().toISOString(),
       });

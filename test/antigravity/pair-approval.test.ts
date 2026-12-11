@@ -53,8 +53,8 @@ if (process.platform !== 'win32') {
 
 after(async () => {
   await new Promise((r) => setTimeout(r, 120));
-  rmSync(root, { recursive: true, force: true });
-  rmSync(shortRunRoot, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  rmSync(shortRunRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 8000, label = 'condition') {
@@ -173,7 +173,7 @@ function createMcpNode(agentDir: string, brokerDir: string, runParent: string): 
       child.stdout.on('data', (d) => (stdout += d.toString('utf8')));
       child.stderr.on('data', (d) => (stderr += d.toString('utf8')));
       child.on('error', rejectHook);
-      child.on('exit', (code) => {
+      child.on('close', (code) => {
         let parsed = {};
         try {
           parsed = JSON.parse(stdout.trim() || '{}');

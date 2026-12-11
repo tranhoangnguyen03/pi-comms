@@ -24,9 +24,9 @@ In Antigravity CLI, `pi-comms` MCP tools are normally lazy MCP tools under `Serv
 
 ## Managing Pi Peers from Antigravity
 
-- **Spawn a Pi peer:** `comms_pi({ action: "spawn", name: "worker-1" })` opens a visible terminal window running Pi in the workspace and waits until it joins the broker (or wakes an existing saved offline Pi peer with that name unless `fresh: true`).
-- **Approve before first message:** Spawning a Pi peer does **not** auto-approve communication. Ask the user to run `/pi-comms:comms-approve <peer>` here (or `/comms approve` in Pi) before sending.
-- **Auto-wake offline Pi peers:** If a saved Pi peer is offline, check `comms_pi({ action: "list" })` and wake it with `comms_pi({ action: "wake", target: "<name|uuid>" })` before sending (`wake` preserves the exact Pi `sessionId` and history).
+- **Spawn a Pi peer:** `comms_pi({ action: "spawn", name: "worker-1" })` opens a visible terminal window running Pi in the workspace and waits until it joins the broker (or wakes an existing saved offline Pi peer recorded under `agy-state/pi-peers/` unless `fresh: true`). Spawned Pi windows run interactive Pi with `pi-comms` installed (not auto-installed); human approval is still required.
+- **Approve before first message:** Spawning a Pi peer does **not** auto-approve communication. Ask the user to run `/pi-comms:comms-approve <uuid>` here (or `/comms approve` in Pi) before sending.
+- **Auto-wake offline Pi peers:** If a saved Pi peer in `comms_pi({ action: "list" })` is offline and needs a live reply via `comms_ask`, wake it with `comms_pi({ action: "wake", target: "<name|uuid>" })` before asking (`wake` always reopens in its saved workspace and resumes its saved transcript when present on disk). Note: an async `comms_message` that returns `queued` is already saved by the broker — wake optionally so the peer handles it, do **not** resend.
 - **Stop managed windows:** `comms_pi({ action: "stop", target: "<name|uuid>" })` or `{ action: "stop", all: true }` closes Pi windows spawned by `comms_pi`.
 
 ## Operational Rules
@@ -37,5 +37,5 @@ In Antigravity CLI, `pi-comms` MCP tools are normally lazy MCP tools under `Serv
 - Unapproved sends fail immediately with `CONTACT_NOT_APPROVED` and send nothing: ask the user to run `/pi-comms:comms-approve <peer>` here (or `/comms approve` in Pi) and retry afterward.
 - When working on a delegated request, send linked updates or completion back via `call_mcp_tool(ServerName="pi-comms_pi-comms", ToolName="comms_message", Arguments={ respondTo, text, report: { request, state } })`.
 - Avoid courtesy, formality, or acknowledgement-only messages (`thanks`, `understood`, `standing by`); send only requested information, necessary questions, corrections, or material updates, then stop.
-- Transport acceptance (`accepted` or offline `queued`) is not proof of delivery or completion, and a peer's `report.state: "complete"` is its statement rather than requester acceptance. Inspect via `comms_inspect` before retrying uncertain sends.
+- Transport acceptance (`accepted` or offline `queued`) is not proof of delivery or completion, and a peer's `report.state: "complete"` is its statement rather than requester acceptance. Inspect via `comms_inspect` before retrying uncertain sends; do **not** resend an already `queued` async message (only wake an offline peer first when you need a live `comms_ask` reply or want it to process queued mail immediately).
 - **Show message previews in chat:** Antigravity hides incoming peer messages and collapses MCP tool arguments behind `Ctrl+O`. Whenever you send or receive a peer message, briefly quote the sender/recipient, subject, and message text (or the first ~5 lines with a truncation note if long) in your reply to the user.

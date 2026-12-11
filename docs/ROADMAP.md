@@ -1,13 +1,13 @@
 # Feature proposals and milestones
 
-> **Shipped progress (`v0.1.4`–`v0.7.0`):** While the sections below preserve the original milestone proposals and pre-F10 baseline notes, the major capabilities have since shipped on `main` / the release branch.
+> **Shipped progress (`v0.1.4`–`v0.5.0`):** While the sections below preserve the original milestone proposals and pre-F10 baseline notes, the major capabilities have since shipped on `main` / the release branch.
 
 | Milestone | Status | Shipped in | Notes |
 | --- | --- | --- | --- |
 | **M1–M2** (`F01`–`F07`: presence, inspection, `workRef`, `report`/`structured`, outcome delivery) | **Shipped** | `v0.1.4`–`v0.1.6` | Verified in core, Pi, and Antigravity |
 | **M3** (`F08`–`F09`: organizer API & `handoverFrom`) | **Shipped** | `v0.1.7`–`v0.1.8` | Shared event-bus API and explicit handovers |
 | **M4** (`F10`–`F12`: saved recovery, pair continuity, F12 offline mailbox, cross-home broker) | **Shipped** | `v0.1.9`–`v0.2.0` | Survives restarts & `/resume` |
-| **M5** (`F13`–`F14`: Antigravity adapter, `agy ↔ agy`, Pi-driven `comms_agy` & Antigravity-driven `comms_pi` visible launchers, Windows support) | **Shipped** | `v0.3.0`–`v0.7.0` | Cross-platform on Windows, macOS, and Linux |
+| **M5** (`F13`–`F14`: Antigravity adapter, `agy ↔ agy`, Pi-driven `comms_agy` & Antigravity-driven `comms_pi` visible launchers, Windows support) | **Shipped** | `v0.3.0`–`v0.5.0` | Cross-platform on Windows, macOS, and Linux |
 | **M6** (leaner harmonized core) | **Incremental** | Ongoing | Adapter/core/transport layering enforced in CI |
 
 ---

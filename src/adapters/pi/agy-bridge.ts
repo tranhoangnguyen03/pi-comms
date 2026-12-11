@@ -52,6 +52,12 @@ export const AgyManageInput = Type.Object(
         description: 'For spawn: open a brand-new Antigravity conversation even if a saved offline peer uses that name.',
       }),
     ),
+    askPermissions: Type.Optional(
+      Type.Boolean({
+        description:
+          'For spawn or wake: pass --ask-permissions so the spawned Antigravity window prompts before tool actions instead of running autonomously with --dangerously-skip-permissions (default false).',
+      }),
+    ),
     timeoutSeconds: Type.Optional(
       Type.Number({
         minimum: 5,
@@ -169,6 +175,7 @@ export function buildAgyCliArgs(input: AgyManageInput, defaultCwd: string): stri
         `--cwd=${input.cwd ?? defaultCwd}`,
         ...(input.model ? [`--model=${input.model}`] : []),
         ...(input.fresh ? ['--fresh'] : []),
+        ...(input.askPermissions ? ['--ask-permissions'] : []),
         ...(input.timeoutSeconds !== undefined ? [`--timeout=${input.timeoutSeconds}`] : []),
         '--json',
       ];
@@ -178,6 +185,7 @@ export function buildAgyCliArgs(input: AgyManageInput, defaultCwd: string): stri
         `--target=${input.target!}`,
         ...(input.cwd ? [`--cwd=${input.cwd}`] : []),
         ...(input.model ? [`--model=${input.model}`] : []),
+        ...(input.askPermissions ? ['--ask-permissions'] : []),
         ...(input.timeoutSeconds !== undefined ? [`--timeout=${input.timeoutSeconds}`] : []),
         '--json',
       ];
@@ -289,6 +297,7 @@ export function formatAgyManageResult(data: unknown): string {
   const obj = data as {
     action?: string;
     pluginState?: string;
+    permissionMode?: string;
     peer?: { id?: string; name?: string; cwd?: string; status?: string };
     peers?: Array<{ id: string; name?: string; cwd?: string; status: string; managed: boolean }>;
     stopped?: Array<{ launchId?: string; id?: string; name?: string; forcedKill?: boolean }>;
@@ -305,7 +314,13 @@ export function formatAgyManageResult(data: unknown): string {
           ? 'Woke visible Antigravity peer window'
           : 'Antigravity peer is already online';
     const pluginNote = obj.pluginState === 'installed' ? ' Installed Antigravity pi-comms plugin automatically.' : '';
-    return `${verb}: ${label}${peer.cwd ? ` [${peer.cwd}]` : ''}.${pluginNote} You can contact it directly with comms_message or comms_ask.`;
+    const permNote =
+      obj.action !== 'already_online'
+        ? obj.permissionMode === 'ask'
+          ? ' Tool permissions: interactive (--ask-permissions).'
+          : ' Tool permissions: autonomous (--dangerously-skip-permissions).'
+        : '';
+    return `${verb}: ${label}${peer.cwd ? ` [${peer.cwd}]` : ''}.${pluginNote}${permNote} You can contact it directly with comms_message or comms_ask.`;
   }
 
   if (obj.action === 'stopped') {

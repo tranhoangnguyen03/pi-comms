@@ -77,8 +77,8 @@ comms_agy({action: "wake", target: "researcher"})            // reopens a saved 
 comms_agy({action: "stop", target: "researcher"})            // closes a Pi-spawned window (or {action: "stop", all: true})
 ```
 
-- **First-time plugin install & trust:** `spawn` and `wake` automatically install the `pi-comms` Antigravity plugin if missing and pass session-only workspace trust for the workspace without editing user Antigravity settings. The user must have `agy` CLI installed and signed in (`agy login`).
-- **Auto-wake offline peers:** When the user asks you to contact an Antigravity peer that is currently offline (or `comms_message` queues offline / `comms_ask` returns `TARGET_UNAVAILABLE`), call `comms_agy({action: "list"})` and wake saved offline peers with `comms_agy({action: "wake", target})` before sending.
+- **First-time plugin install, trust & permissions:** `spawn` and `wake` automatically install the `pi-comms` Antigravity plugin if missing and pass session-only workspace trust (`--settings`) without editing `~/.gemini/antigravity-cli/settings.json`. Spawned Antigravity windows run autonomously (`--dangerously-skip-permissions`) by default unless `askPermissions: true` is passed to prompt before tool actions. The user must have `agy` CLI installed and signed in (`agy login`).
+- **Auto-wake offline peers:** When an offline Antigravity peer needs a live reply via `comms_ask` (or shows offline in discovery), call `comms_agy({action: "list"})` and wake saved offline peers with `comms_agy({action: "wake", target})` before asking. Note: an async `comms_message` returning `delivery: "queued"` is already stored by the broker — wake optionally so the peer processes it, do **not** resend.
 - **Spawn vs resume:** Calling `spawn` with a `name` already used by a saved offline peer wakes that existing peer unless `fresh: true` is passed. If the peer is already online, `spawn` returns it without opening a duplicate window.
 
 ## Explicit handover without changing identities

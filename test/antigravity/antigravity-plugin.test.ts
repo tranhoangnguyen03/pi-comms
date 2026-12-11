@@ -47,6 +47,7 @@ const [
     isWithinDir,
     pathsEqual,
     psSingleQuote,
+    resolveAgyBin,
     resolveSystemBin,
     resolveTempRunDir,
     resolveWinSpawnSpec,
@@ -85,8 +86,8 @@ after(async () => {
   else process.env.PI_COMMS_BROKER_DIR = prevBrokerDir;
   if (prevAgyName === undefined) delete process.env.PI_COMMS_AGY_NAME;
   else process.env.PI_COMMS_AGY_NAME = prevAgyName;
-  rmSync(root, { recursive: true, force: true });
-  rmSync(shortRunRoot, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  rmSync(shortRunRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 6000, label = 'condition') {
@@ -110,7 +111,7 @@ async function runHook(stdinObj: unknown, envExtra: Record<string, string> = {})
     child.stdout.on('data', (d) => (stdout += d.toString('utf8')));
     child.stderr.on('data', (d) => (stderr += d.toString('utf8')));
     child.on('error', rejectPromise);
-    child.on('exit', (code) => resolvePromise({ stdout, stderr, code }));
+    child.on('close', (code) => resolvePromise({ stdout, stderr, code }));
     child.stdin.end(JSON.stringify(stdinObj));
   });
 }
@@ -1022,6 +1023,17 @@ test('paths, store, and CLI installer security boundaries', async (t) => {
     formatWinCmdCommandLine('C:\\Program Files\\bin\\pi-comms-agy.cmd', ['--title=Hello World', 'plain']),
     '""C:\\Program Files\\bin\\pi-comms-agy.cmd" "--title=Hello World" plain"',
   );
+  assert.equal(
+    formatWinCmdCommandLine('C:\\Program Files (x86)\\bin\\agy.cmd', ['--cwd=C:\\dir\\']),
+    '""C:\\Program Files (x86)\\bin\\agy.cmd" "--cwd=C:\\dir\\\\""',
+  );
+  for (const unsafe of ['hello " & echo INJECTED & rem "', '%PATH%', '!SECRET!', 'line1\nline2', 'a\0b', 'x'.repeat(8001)]) {
+    assert.throws(() => formatWinCmdCommandLine('C:\\temp\\agy.cmd', [unsafe]), /UNSAFE_CMD_WRAPPER/);
+  }
+  const winFakeBin = join(root, 'win-bin');
+  mkdirSync(winFakeBin, { recursive: true });
+  writeFileSync(join(winFakeBin, 'agy.cmd'), '@echo off\r\n');
+  assert.equal(resolveAgyBin({ PATH: winFakeBin, USERPROFILE: join(root, 'empty-home') }, 'win32'), join(winFakeBin, 'agy.cmd'));
   assert.deepEqual(resolveWinSpawnSpec('C:\\temp\\fake-agy.mjs', ['--flag', 'a\nb'], 'win32'), {
     command: process.execPath,
     args: ['C:\\temp\\fake-agy.mjs', '--flag', 'a\nb'],
@@ -2391,4 +2403,33 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   await new Promise((r) => setTimeout(r, 80));
   assert.equal((await mcpDef.getStatus()).busy, false, 'duplicate defPreId over IPC must stay deduplicated');
   await mcpDef.close();
+});
+
+test('AgyCommsAdapter toolPi list/stop works offline after opt-in without spawning a broker', async (t) => {
+  const isoRoot = join(shortRunRoot, `tp-off-${randomUUID()}`);
+  const isoState = join(isoRoot, 'agy-state');
+  mkdirSync(isoState, { recursive: true, mode: 0o700 });
+  const convId = randomUUID();
+  const brokerUrl = pathToFileURL(join(repoRoot, 'plugins/antigravity/dist/transport/broker/broker.js'));
+  const adapter = new AgyCommsAdapter({
+    stateDir: isoState,
+    brokerUrl,
+    getConversationMetadata: async () => ({ title: 'offline-test', runState: 'RUN_STATE_IDLE' }),
+    waitUntilConversationIdle: async () => true,
+  });
+  t.after(async () => {
+    await adapter.stop();
+  });
+
+  await adapter.handleHookEvent({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot });
+  new PeerRegistry(isoState).upsert(convId, { enabled: true, name: 'agy-lead', cwd: repoRoot });
+  const listOffline = await adapter.toolPi({ action: 'list' });
+  assert.equal(listOffline.ok, true);
+  assert.match(listOffline.text, /broker offline/);
+  assert.equal(existsSync(join(isoRoot, 'broker.pid')), false, 'list offline must not spawn a broker');
+
+  const stopOffline = await adapter.toolPi({ action: 'stop', all: true });
+  assert.equal(stopOffline.ok, true);
+  assert.match(stopOffline.text, /No running managed Pi peers/);
+  assert.equal(existsSync(join(isoRoot, 'broker.pid')), false, 'stop all offline must not spawn a broker');
 });

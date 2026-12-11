@@ -168,13 +168,14 @@ if (cmd === 'wake' && args.some((a) => a === '--target=slow')) {
     assert.equal(spawnRes.details.data.action, 'spawned');
     assert.match(spawnRes.content[0].text, /Opened visible Antigravity peer window: researcher/);
     assert.match(spawnRes.content[0].text, /Installed Antigravity pi-comms plugin automatically/);
+    assert.match(spawnRes.content[0].text, /--dangerously-skip-permissions/);
 
     const listRes: any = await execTool({ action: 'list' });
     assert.equal(listRes.details.ok, true);
     assert.match(listRes.content[0].text, /saved offline/);
     assert.match(listRes.content[0].text, /comms_agy\(\{ action: "wake"/);
 
-    const wakeRes: any = await execTool({ action: 'wake', target: 'researcher' });
+    const wakeRes: any = await execTool({ action: 'wake', target: 'researcher', askPermissions: true });
     assert.equal(wakeRes.details.ok, true);
     assert.match(wakeRes.content[0].text, /Woke visible Antigravity peer window: researcher/);
 
@@ -212,7 +213,7 @@ if (cmd === 'wake' && args.some((a) => a === '--target=slow')) {
     assert.equal(calls[0].cwd, realpathSync(sessionWorkDir));
     assert.equal(calls[0].brokerDir, join(root, 'comms'));
     assert.deepEqual(calls[1].args, ['status', '--json']);
-    assert.deepEqual(calls[2].args, ['wake', '--target=researcher', '--json']);
+    assert.deepEqual(calls[2].args, ['wake', '--target=researcher', '--ask-permissions', '--json']);
     assert.deepEqual(calls[3].args, ['stop', '--target=researcher', '--json']);
     assert.deepEqual(calls[6].args, ['stop', '--target=--all', '--json']);
   } finally {
