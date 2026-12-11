@@ -408,13 +408,13 @@ const TOOL_DEFINITIONS = [
   {
     name: 'comms_message',
     description:
-      'Send {to,subject,text,refs?,corrects?,workRef?,recipientLabel?,handoverFrom?,structured?} for a new exchange, or reply/report with {respondTo,text,refs?,corrects?,structured?,report?:{request,state}} where state is progress|needs-input|blocked|complete.',
+      'Send {to,subject,text,refs?,corrects?,workRef?,recipientLabel?,handoverFrom?,structured?} for a new exchange, or reply/report with {respondTo,text,refs?,corrects?,structured?,report?:{request,state}} where state is progress|needs-input|blocked|complete. In your reply to the user, briefly quote the recipient, subject, and message sent (first ~5 lines if long) since Antigravity collapses MCP calls.',
     inputSchema: MessageInput,
   },
   {
     name: 'comms_ask',
     description:
-      'Ask 1–30 existing peers in parallel: {requests:[{to,subject,text,...}],timeoutSeconds?}. Waits for the first linked reply per item.',
+      'Ask 1–30 existing peers in parallel: {requests:[{to,subject,text,...}],timeoutSeconds?}. Waits for the first linked reply per item. In your reply to the user, briefly quote the question sent and each peer reply received (first ~5 lines if long) since Antigravity collapses MCP calls.',
     inputSchema: AskInput,
   },
   {

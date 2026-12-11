@@ -911,7 +911,8 @@ export class AgyCommsAdapter {
     const mcpFooter =
       `\n\nMessage ID: ${m.id} (use as report.request when reporting on this request)\n` +
       `Reply with respondTo: "${entry.returnHandle}" (reusable)\n` +
-      `When finished or reporting progress/input needed, call comms_message via call_mcp_tool (ServerName: "pi-comms_pi-comms", ToolName: "comms_message", Arguments: { respondTo: "${entry.returnHandle}", text: "...", report: { request: "${m.id}", state: "complete" } }) (or call comms_message directly if eager-loaded); skip courtesy acknowledgements.`;
+      `When finished or reporting progress/input needed, call comms_message via call_mcp_tool (ServerName: "pi-comms_pi-comms", ToolName: "comms_message", Arguments: { respondTo: "${entry.returnHandle}", text: "...", report: { request: "${m.id}", state: "complete" } }) (or call comms_message directly if eager-loaded); skip courtesy acknowledgements.\n` +
+      `Visibility: incoming peer messages and collapsed MCP calls are hidden in the Antigravity TUI—in your reply to the user, briefly quote the incoming message (sender, subject, and body or first ~5 lines if long) and any outgoing message/reply you send.`;
 
     const full =
       `From ${fromName} · ${subject}\n` +
