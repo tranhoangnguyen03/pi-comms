@@ -197,10 +197,10 @@ export function isPeerProcessCommand(
   if (!cmd || /transport[\\/]broker[\\/]broker\.js|\bbroker\.js\b/i.test(cmd)) {
     return false;
   }
-  if (rec.launchId && cmd.includes(rec.launchId)) {
-    return true;
-  }
   if (role === 'launcher') {
+    if (rec.launchId && cmd.includes(rec.launchId)) {
+      return true;
+    }
     return /(?:^|[\\/\s"'])(?:pi-comms-agy(?:\.(?:cmd|bat|exe|js|mjs))?|antigravity[\\/]cli\.(?:js|ts))(?:[\s"'`]|$)/i.test(
       cmd,
     );
@@ -214,6 +214,9 @@ export function isPeerProcessCommand(
   );
   if (resumeMatch && (!rec.conversationId || resumeMatch[1].toLowerCase() !== rec.conversationId.toLowerCase())) {
     return false;
+  }
+  if (rec.launchId && cmd.includes(rec.launchId)) {
+    return true;
   }
   if (rec.conversationId && cmd.includes(rec.conversationId)) {
     return true;
@@ -1658,8 +1661,10 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
 }> {
   const instanceFile = getInstanceFilePath(stateDir, inst.launchId);
   const cancelFile = `${instanceFile}.cancel`;
+  let cancelWritten = false;
   try {
     writeFileSync(cancelFile, String(Date.now()), { mode: 0o600 });
+    cancelWritten = true;
   } catch {}
   const latest = readJsonSafe<ManagedInstanceRecord>(instanceFile) ?? inst;
 
@@ -1678,13 +1683,18 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
   const allCandidates = [...tracked, ...unconfirmed];
 
   if (tracked.length === 0 && unconfirmed.length > 0) {
-    rmSync(cancelFile, { force: true });
+    if (cancelWritten) rmSync(cancelFile, { force: true });
     throw new Error(
       `STOP_FAILED: managed Antigravity process (${unconfirmed.map((u) => u.pid).join(', ')}) could not be verified for termination; instance record retained.`,
     );
   }
 
   if (allCandidates.length === 0) {
+    if (!cancelWritten) {
+      throw new Error(
+        `STOP_FAILED: could not publish cancellation marker for pending Antigravity launch (${latest.launchId}); instance record retained.`,
+      );
+    }
     cleanupInstanceFiles(stateDir, latest, true);
     return { launchId: latest.launchId, id: latest.conversationId, name: latest.name, forcedKill: false };
   }
@@ -1732,7 +1742,11 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
       .filter((t) => checkManagedPeerPid(t.pid, latest, t.role) !== 'dead')
       .map((t) => t.pid);
     if (remaining.length > 0) {
-      rmSync(cancelFile, { force: true });
+      if (cancelWritten) {
+        try {
+          rmSync(cancelFile, { force: true });
+        } catch {}
+      }
       throw new Error(
         `STOP_FAILED: managed Antigravity process (${remaining.join(', ')}) did not exit; instance record retained.`,
       );
@@ -1777,7 +1791,11 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
     .filter((t) => checkManagedPeerPid(t.pid, latest, t.role) !== 'dead')
     .map((t) => t.pid);
   if (remaining.length > 0) {
-    rmSync(cancelFile, { force: true });
+    if (cancelWritten) {
+      try {
+        rmSync(cancelFile, { force: true });
+      } catch {}
+    }
     throw new Error(
       `STOP_FAILED: managed Antigravity process (${remaining.join(', ')}) did not exit; instance record retained.`,
     );

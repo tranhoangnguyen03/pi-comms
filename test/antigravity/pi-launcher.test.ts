@@ -11,6 +11,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -46,7 +47,7 @@ process.env.PI_COMMS_BROKER_DIR = brokerDir;
 delete process.env.PI_CODING_AGENT_SESSION_DIR;
 
 const [
-  { PiManageInput, managePiPeer, validatePiManageInput, verifyPiBinary },
+  { PiManageInput, checkManagedPiPid, managePiPeer, pruneStalePiInstances, validatePiManageInput, verifyPiBinary },
   { isPidAlive },
   { formatWinCmdCommandLine, getTempRunFiles, resolveTempRunDir },
   { PeerRegistry },
@@ -637,6 +638,91 @@ nohup bash "$1" >/dev/null 2>&1 &
     assert.ok(silentPidsAfter.length >= 1, 'expected silent-pi to log its PID before timeout');
     for (const silentPid of silentPidsAfter) {
       await waitFor(() => !isPidAlive(silentPid), 2500, `silent-pi ${silentPid} killed on timeout`);
+    }
+
+    // Failed wake (immediate crash/exit before connect) after controlled empty_at_stop consumes authorization.
+    const exitBin = join(binDir, isWin ? 'exit-pi.mjs' : 'exit-pi');
+    writeFileSync(
+      exitBin,
+      isWin ? 'process.exit(1);\n' : '#!/usr/bin/env bash\nexit 1\n',
+      { mode: 0o700 },
+    );
+    if (!isWin) chmodSync(exitBin, 0o700);
+    const ephFailWake = await managePiPeer(
+      { action: 'spawn', name: 'eph-failwake' },
+      { ...opts, env: { ...testEnv, PC_FAKE_PI_NO_TRANSCRIPT: '1' } },
+    );
+    await managePiPeer({ action: 'stop', target: 'eph-failwake' }, opts);
+    await assert.rejects(
+      () =>
+        managePiPeer(
+          { action: 'wake', target: 'eph-failwake', timeoutSeconds: isWin ? 4 : 1 },
+          { ...opts, env: { ...testEnv, PI_COMMS_PI_BIN: exitBin } },
+        ),
+      /PEER_START_TIMEOUT/,
+    );
+    await assert.rejects(
+      () => managePiPeer({ action: 'wake', target: ephFailWake.peer!.id }, opts),
+      /TRANSCRIPT_NOT_FOUND/,
+    );
+    rmSync(join(stateDir, 'pi-peers', `${ephFailWake.peer!.id}.json`), { force: true });
+
+    // Bare "pi" startup PID before shellStartMarker capture stays protected during grace (never pruned or silently dropped).
+    const barePiDir = join(shortRoot, 'bare-pi-bin');
+    mkdirSync(barePiDir, { recursive: true });
+    const barePiBin = join(barePiDir, isWin ? 'pi.exe' : 'pi');
+    let barePiLinked = false;
+    try {
+      symlinkSync(process.execPath, barePiBin);
+      barePiLinked = true;
+    } catch {
+      try {
+        const fsSync = await import('node:fs');
+        fsSync.linkSync(process.execPath, barePiBin);
+        barePiLinked = true;
+      } catch {}
+    }
+    if (barePiLinked) {
+      const bareChild = spawn(barePiBin, [], { stdio: ['pipe', 'ignore', 'ignore'] });
+      bareChild.stdin!.write('setInterval(() => {}, 1000);\n');
+      assert.ok(bareChild.pid);
+      const bareLaunchId = randomUUID();
+      const bareSessionId = randomUUID();
+      const barePidFile = join(stateDir, 'pi-launchers', `${bareLaunchId}.pid`);
+      mkdirSync(join(stateDir, 'pi-launchers'), { recursive: true });
+      writeFileSync(barePidFile, String(bareChild.pid), 'utf8');
+      const bareInstFile = join(stateDir, 'pi-instances', `${bareLaunchId}.json`);
+      const bareRec = {
+        launchId: bareLaunchId,
+        sessionId: bareSessionId,
+        name: 'bare-pi-startup',
+        cwd: wsDir,
+        pidFilePath: barePidFile,
+        startedAt: new Date().toISOString(),
+      };
+      writeFileSync(bareInstFile, JSON.stringify(bareRec), 'utf8');
+      try {
+        await waitFor(
+          () => checkManagedPiPid(bareChild.pid, bareRec, 'shell') === 'unknown',
+          2500,
+          'bare pi process command classified unknown during grace',
+        );
+        await managePiPeer({ action: 'list' }, opts);
+        assert.equal(existsSync(bareInstFile), true, 'list must not prune bare pi before marker capture');
+        await assert.rejects(
+          () => managePiPeer({ action: 'stop', target: 'bare-pi-startup' }, opts),
+          /STOP_FAILED/,
+        );
+        assert.equal(existsSync(bareInstFile), true, 'STOP_FAILED must preserve instance tracking');
+        pruneStalePiInstances(stateDir, Date.now() + 20_000);
+        assert.equal(existsSync(bareInstFile), false);
+        assert.equal(isPidAlive(bareChild.pid), true, 'expired grace pruning must not kill bare process');
+      } finally {
+        try {
+          bareChild.stdin!.end();
+          process.kill(bareChild.pid, 'SIGKILL');
+        } catch {}
+      }
     }
 
     // Crashed peer without controlled stop + missing transcript throws TRANSCRIPT_NOT_FOUND on wake.

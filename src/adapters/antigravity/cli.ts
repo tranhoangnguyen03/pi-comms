@@ -942,6 +942,7 @@ async function main() {
   let agyBin: string;
   const agyArgs: string[] = [];
   let tempSettingsFilePath: string | undefined;
+  let spawnSpec: ReturnType<typeof resolveWinSpawnSpec>;
   try {
     parsed = parseLaunchArgs(argv);
     agyBin = resolveAgyBin();
@@ -975,14 +976,16 @@ async function main() {
       }
     }
     agyArgs.push(...parsed.passArgs);
+
+    if (isLaunchCancelled()) {
+      cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
+      return;
+    }
+
+    spawnSpec = resolveWinSpawnSpec(agyBin, agyArgs);
   } catch (err) {
     cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
     throw err;
-  }
-
-  if (isLaunchCancelled()) {
-    cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
-    return;
   }
 
   const extraEnv: Record<string, string> = {};
@@ -996,12 +999,17 @@ async function main() {
   delete childEnv.PI_COMMS_AGY_SETTINGS_JSON;
 
   const launcherStartMarker = instanceFile ? inspectProcess(process.pid).startMarker ?? undefined : undefined;
-  const spawnSpec = resolveWinSpawnSpec(agyBin, agyArgs);
-  const child = spawn(spawnSpec.command, spawnSpec.args, {
-    stdio: 'inherit',
-    env: childEnv,
-    ...(spawnSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-  });
+  let child: ChildProcess;
+  try {
+    child = spawn(spawnSpec.command, spawnSpec.args, {
+      stdio: 'inherit',
+      env: childEnv,
+      ...(spawnSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    });
+  } catch (err) {
+    cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
+    throw err;
+  }
 
   if (isLaunchCancelled()) {
     await killCancelledChild(child);

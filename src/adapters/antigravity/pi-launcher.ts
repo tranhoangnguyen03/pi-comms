@@ -438,14 +438,28 @@ function readPidFromFile(pidFilePath: string | undefined): number | undefined {
 }
 
 function isBarePiExecutableCommand(cmd: string): boolean {
-  const firstToken = cmd.trim().split(/\s+/)[0] || '';
-  return /(?:^|[\\/])pi(?:\.(?:exe|cmd|bat))?$/i.test(firstToken) && cmd.trim() === firstToken;
+  const trimmed = cmd.trim();
+  if (!trimmed) return false;
+  const isDoubleQuoted =
+    trimmed.length >= 2 &&
+    trimmed.startsWith('"') &&
+    trimmed.endsWith('"') &&
+    trimmed.indexOf('"', 1) === trimmed.length - 1;
+  const isSingleQuoted =
+    trimmed.length >= 2 &&
+    trimmed.startsWith("'") &&
+    trimmed.endsWith("'") &&
+    trimmed.indexOf("'", 1) === trimmed.length - 1;
+  const target = isDoubleQuoted || isSingleQuoted ? trimmed.slice(1, -1) : trimmed;
+  if (!isDoubleQuoted && !isSingleQuoted && /\s/.test(target)) return false;
+  return /(?:^|[\\/])pi(?:\.(?:exe|cmd|bat))?$/i.test(target);
 }
 
-function checkManagedPiPid(
+export function checkManagedPiPid(
   pid: number | undefined,
   rec: ManagedPiInstanceRecord,
   role: 'pi' | 'shell',
+  now = Date.now(),
 ): PidCheckState {
   if (typeof pid !== 'number' || pid <= 1 || pid === process.pid) {
     return 'dead';
@@ -467,8 +481,14 @@ function checkManagedPiPid(
   if (info.cmd.includes(rec.launchId) || info.cmd.includes(rec.sessionId)) {
     return 'alive';
   }
-  if (isBarePiExecutableCommand(info.cmd) && expectedMarkers.length > 0 && info.startMarker && expectedMarkers.includes(info.startMarker)) {
-    return 'alive';
+  if (isBarePiExecutableCommand(info.cmd)) {
+    if (expectedMarkers.length > 0) {
+      return info.startMarker && expectedMarkers.includes(info.startMarker) ? 'alive' : 'dead';
+    }
+    const started = Date.parse(rec.startedAt);
+    if (!Number.isNaN(started) && now - started < NEW_INSTANCE_GRACE_MS) {
+      return 'unknown';
+    }
   }
   return 'dead';
 }
@@ -476,9 +496,9 @@ function checkManagedPiPid(
 function isManagedPiInstanceLive(rec: ManagedPiInstanceRecord, now = Date.now()): boolean {
   const filePid = readPidFromFile(rec.pidFilePath);
   if (
-    checkManagedPiPid(rec.piPid, rec, 'pi') !== 'dead' ||
-    checkManagedPiPid(filePid, rec, 'shell') !== 'dead' ||
-    checkManagedPiPid(rec.shellPid, rec, 'shell') !== 'dead'
+    checkManagedPiPid(rec.piPid, rec, 'pi', now) !== 'dead' ||
+    checkManagedPiPid(filePid, rec, 'shell', now) !== 'dead' ||
+    checkManagedPiPid(rec.shellPid, rec, 'shell', now) !== 'dead'
   ) {
     return true;
   }
@@ -489,7 +509,7 @@ function isManagedPiInstanceLive(rec: ManagedPiInstanceRecord, now = Date.now())
   return false;
 }
 
-function pruneStalePiInstances(stateDir: string, now = Date.now()): ManagedPiInstanceRecord[] {
+export function pruneStalePiInstances(stateDir: string, now = Date.now()): ManagedPiInstanceRecord[] {
   const live: ManagedPiInstanceRecord[] = [];
   for (const rec of readManagedPiInstances(stateDir)) {
     if (isManagedPiInstanceLive(rec, now)) {
@@ -833,7 +853,7 @@ async function stopSinglePiInstance(
   stateDir: string,
   inst: ManagedPiInstanceRecord,
   env: NodeJS.ProcessEnv = process.env,
-  options: { allowEmptyCleanup?: boolean } = {},
+  options: { allowEmptyCleanup?: boolean; recordEmptyAtStop?: boolean } = {},
 ): Promise<{
   launchId: string;
   id: string;
@@ -888,7 +908,12 @@ async function stopSinglePiInstance(
           updatedAt: new Date().toISOString(),
         });
       }
-    } else if (!saved.transcriptPath && saved.transcriptState !== 'present' && saved.transcriptState !== 'empty_at_stop') {
+    } else if (
+      options.recordEmptyAtStop !== false &&
+      !saved.transcriptPath &&
+      saved.transcriptState !== 'present' &&
+      saved.transcriptState !== 'empty_at_stop'
+    ) {
       writeManagedPiPeer(stateDir, {
         ...saved,
         transcriptState: 'empty_at_stop',
@@ -1215,7 +1240,10 @@ async function runWakeLocked(
   } catch (err) {
     const latestRec = readJsonSafe<ManagedPiInstanceRecord>(launched.instanceFile) ?? launched.record;
     try {
-      await stopSinglePiInstance(opts.stateDir, latestRec, env, { allowEmptyCleanup: true });
+      await stopSinglePiInstance(opts.stateDir, latestRec, env, {
+        allowEmptyCleanup: true,
+        recordEmptyAtStop: false,
+      });
     } catch (stopErr) {
       const baseMsg = err instanceof Error ? err.message : String(err);
       const stopMsg = stopErr instanceof Error ? stopErr.message : String(stopErr);
@@ -1416,7 +1444,10 @@ export async function managePiPeer(
       } catch (err) {
         const latestRec = readJsonSafe<ManagedPiInstanceRecord>(launched.instanceFile) ?? launched.record;
         try {
-          await stopSinglePiInstance(opts.stateDir, latestRec, env, { allowEmptyCleanup: true });
+          await stopSinglePiInstance(opts.stateDir, latestRec, env, {
+            allowEmptyCleanup: true,
+            recordEmptyAtStop: false,
+          });
         } catch (stopErr) {
           const baseMsg = err instanceof Error ? err.message : String(err);
           const stopMsg = stopErr instanceof Error ? stopErr.message : String(stopErr);

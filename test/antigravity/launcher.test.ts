@@ -149,6 +149,14 @@ test('isPeerProcessCommand rejects mismatched --resume before substring match an
   );
   assert.equal(
     isPeerProcessCommand(
+      `agy --resume ${otherId} --settings C:\\Users\\Alice\\launchers\\launch-1.settings.json`,
+      { launchId: 'launch-1', conversationId: expectedId, cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
       `cat ${expectedId}`,
       { launchId: 'launch-1', conversationId: expectedId, cwd: wsDir, startedAt: new Date().toISOString() },
       'agy',
@@ -614,25 +622,68 @@ nohup bash "$1" >/dev/null 2>&1 &
     assert.equal(readFileSync(invocationsFile, 'utf8').trim().split('\n').filter(Boolean).length, invCountBeforeCancel);
     assert.equal(existsSync(pendingInstanceFile), false);
 
+    // If pre-PID stop cannot write the .cancel marker, STOP_FAILED is thrown and the instance record stays on disk.
+    const blockedCancelLaunchId = randomUUID();
+    const blockedInstPath = join(brokerDir, 'agy-state', 'instances', `${blockedCancelLaunchId}.json`);
+    mkdirSync(`${blockedInstPath}.cancel`, { recursive: true });
+    writeFileSync(
+      blockedInstPath,
+      JSON.stringify({
+        launchId: blockedCancelLaunchId,
+        name: 'blocked-cancel-peer',
+        cwd: wsDir,
+        startedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+    try {
+      const stopBlocked = await runCliJson(['stop', blockedCancelLaunchId, '--json'], testEnv);
+      assert.notEqual(stopBlocked.code, 0);
+      assert.equal(stopBlocked.json?.error?.code, 'STOP_FAILED');
+      assert.equal(existsSync(blockedInstPath), true);
+    } finally {
+      rmSync(`${blockedInstPath}.cancel`, { recursive: true, force: true });
+      rmSync(blockedInstPath, { force: true });
+    }
+
     if (isWin) {
+      const winCmdTmpDir = join(shortRoot, 'win-cmd-tmp');
+      mkdirSync(winCmdTmpDir, { recursive: true });
       const winCmdMarker = join(shortRoot, 'win-cmd-settings.json');
       const dummyAgyCmd = join(binDir, 'fake-agy-wrapper.cmd');
       const dummyTarget = join(binDir, 'fake-agy-cmd-target.mjs');
       writeFileSync(
         dummyTarget,
-        `import { copyFileSync } from 'node:fs';\nconst i = process.argv.indexOf('--settings');\nif (i >= 0 && process.argv[i + 1]) copyFileSync(process.argv[i + 1], ${JSON.stringify(winCmdMarker)});\n`,
+        `import { readFileSync, writeFileSync } from 'node:fs';\nconst i = process.argv.indexOf('--settings');\nif (i >= 0 && process.argv[i + 1]) {\n  const p = process.argv[i + 1];\n  writeFileSync(${JSON.stringify(winCmdMarker)}, JSON.stringify({ settingsPath: p, settings: JSON.parse(readFileSync(p, 'utf8')) }));\n}\n`,
         'utf8',
       );
       writeFileSync(dummyAgyCmd, `@echo off\r\n"${process.execPath}" "${dummyTarget}" %*\r\n`, 'utf8');
+      const winTmpEnv = {
+        ...testEnv,
+        TMP: winCmdTmpDir,
+        TEMP: winCmdTmpDir,
+        TMPDIR: winCmdTmpDir,
+        PI_COMMS_AGY_BIN: dummyAgyCmd,
+        PI_COMMS_AGY_SETTINGS_JSON: '{"trustedWorkspaces":["C:\\\\ws"]}',
+      };
       await execFileAsync(process.execPath, ['--import', tsxLoader, srcCliPath], {
-        env: {
-          ...testEnv,
-          PI_COMMS_AGY_BIN: dummyAgyCmd,
-          PI_COMMS_AGY_SETTINGS_JSON: '{"trustedWorkspaces":["C:\\\\ws"]}',
-        },
+        env: winTmpEnv,
         encoding: 'utf8',
       });
-      assert.deepEqual(JSON.parse(readFileSync(winCmdMarker, 'utf8')).trustedWorkspaces, ['C:\\ws']);
+      const markerData = JSON.parse(readFileSync(winCmdMarker, 'utf8'));
+      assert.deepEqual(markerData.settings.trustedWorkspaces, ['C:\\ws']);
+      assert.equal(existsSync(markerData.settingsPath), false);
+      assert.deepEqual(readdirSync(winCmdTmpDir), []);
+
+      await assert.rejects(
+        () =>
+          execFileAsync(process.execPath, ['--import', tsxLoader, srcCliPath, '-i', 'bad%PATH%'], {
+            env: winTmpEnv,
+            encoding: 'utf8',
+          }),
+        /UNSAFE_CMD_WRAPPER/,
+      );
+      assert.deepEqual(readdirSync(winCmdTmpDir), []);
     }
 
     const stopByUuid = await runCliJson(['stop', nowaitOnline.id, '--json'], testEnv);
