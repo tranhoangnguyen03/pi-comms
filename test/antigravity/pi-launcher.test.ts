@@ -9,6 +9,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -47,7 +48,7 @@ delete process.env.PI_CODING_AGENT_SESSION_DIR;
 const [
   { PiManageInput, managePiPeer, validatePiManageInput, verifyPiBinary },
   { isPidAlive },
-  { getTempRunFiles, resolveTempRunDir },
+  { formatWinCmdCommandLine, getTempRunFiles, resolveTempRunDir },
   { PeerRegistry },
   { IntercomClient },
   { connect },
@@ -475,10 +476,55 @@ nohup bash "$1" >/dev/null 2>&1 &
     assert.equal(listedRenamed.peers?.find((p) => p.id === renamedId)?.name, 'rename-new');
     const stopRenamed = await managePiPeer({ action: 'stop', target: 'rename-new' }, renameOverrideOpts);
     assert.equal(stopRenamed.stopped?.[0].id, renamedId);
+    assert.equal(stopRenamed.stopped?.[0].name, 'rename-new');
+    await assert.rejects(() => managePiPeer({ action: 'stop', target: 'rename-orig' }, renameOverrideOpts), /PEER_NOT_FOUND/);
     const wakeRenamed = await managePiPeer({ action: 'wake', target: 'rename-new' }, opts);
     assert.equal(wakeRenamed.action, 'woken');
     assert.equal(wakeRenamed.peer?.id, renamedId);
     await managePiPeer({ action: 'stop', target: renamedId }, opts);
+
+    // Wake discovers session transcripts via project .pi/settings.json and global agentDir/settings.json sessionDir.
+    const renamedPeerPath = join(stateDir, 'pi-peers', `${renamedId}.json`);
+    const renamedPeerJson = JSON.parse(readFileSync(renamedPeerPath, 'utf8'));
+    const origSessDir = join(shortRoot, 'sessions', encodeSessionDir(wsDir));
+    const origSessFile = readdirSync(origSessDir).find((f) => f.includes(renamedId));
+    assert.ok(origSessFile, 'expected session file for renamed peer');
+    const projSessWs = join(shortRoot, 'proj-sess-ws');
+    const projSessDir = join(shortRoot, 'custom-proj-sessions');
+    mkdirSync(join(projSessWs, '.pi'), { recursive: true });
+    mkdirSync(projSessDir, { recursive: true });
+    writeFileSync(join(projSessWs, '.pi', 'settings.json'), JSON.stringify({ sessionDir: projSessDir }), 'utf8');
+    renameSync(join(origSessDir, origSessFile), join(projSessDir, origSessFile));
+    writeFileSync(
+      renamedPeerPath,
+      JSON.stringify({ ...renamedPeerJson, cwd: projSessWs, transcriptPath: undefined, transcriptState: undefined }),
+      'utf8',
+    );
+    const wakeFromProjSettings = await managePiPeer({ action: 'wake', target: renamedId }, opts);
+    assert.equal(wakeFromProjSettings.action, 'woken');
+    assert.equal(wakeFromProjSettings.peer?.id, renamedId);
+    await managePiPeer({ action: 'stop', target: renamedId }, opts);
+
+    const customAgentDir = join(shortRoot, 'custom-agent-dir');
+    const globalSessDir = join(shortRoot, 'custom-global-sessions');
+    mkdirSync(customAgentDir, { recursive: true });
+    mkdirSync(globalSessDir, { recursive: true });
+    writeFileSync(join(customAgentDir, 'settings.json'), JSON.stringify({ sessionDir: globalSessDir }), 'utf8');
+    renameSync(join(projSessDir, origSessFile), join(globalSessDir, origSessFile));
+    writeFileSync(
+      renamedPeerPath,
+      JSON.stringify({ ...renamedPeerJson, cwd: wsDir, transcriptPath: undefined, transcriptState: undefined }),
+      'utf8',
+    );
+    const wakeFromGlobalSettings = await managePiPeer(
+      { action: 'wake', target: renamedId },
+      { ...opts, env: { ...testEnv, PI_CODING_AGENT_DIR: customAgentDir } },
+    );
+    assert.equal(wakeFromGlobalSettings.action, 'woken');
+    assert.equal(wakeFromGlobalSettings.peer?.id, renamedId);
+    await managePiPeer({ action: 'stop', target: renamedId }, opts);
+    rmSync(renamedPeerPath, { force: true });
+    rmSync(join(globalSessDir, origSessFile), { force: true });
 
     // Concurrent spawn and concurrent wake serialize via lock cleanly without duplicate windows.
     const [cs1, cs2] = await Promise.all([
@@ -544,10 +590,21 @@ nohup bash "$1" >/dev/null 2>&1 &
       silentBin,
       isWin
         ? `import { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(pidsFile)}, process.pid + '\\n');\nsetInterval(() => {}, 1000);\n`
-        : `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} -e 'setInterval(() => {}, 1000)' "$@"\n`,
+        : `#!/usr/bin/env bash\necho $$ >> ${JSON.stringify(pidsFile)}\nexec ${JSON.stringify(process.execPath)} -e 'setInterval(() => {}, 1000)' "$@"\n`,
       { mode: 0o700 },
     );
     if (!isWin) chmodSync(silentBin, 0o700);
+    const readLoggedPids = (): number[] => {
+      try {
+        return readFileSync(pidsFile, 'utf8')
+          .split(/\r?\n/)
+          .map((s) => Number(s.trim()))
+          .filter((n) => Number.isInteger(n) && n > 0);
+      } catch {
+        return [];
+      }
+    };
+    const silentPidsBefore = readLoggedPids();
     await assert.rejects(
       () =>
         managePiPeer(
@@ -557,6 +614,89 @@ nohup bash "$1" >/dev/null 2>&1 &
       /PEER_START_TIMEOUT/,
     );
     assert.deepEqual(readdirSync(join(stateDir, 'pi-peers')).sort(), savedBeforeFail);
+    const silentPidsAfter = readLoggedPids().slice(silentPidsBefore.length);
+    assert.ok(silentPidsAfter.length >= 1, 'expected silent-pi to log its PID before timeout');
+    for (const silentPid of silentPidsAfter) {
+      await waitFor(() => !isPidAlive(silentPid), 2500, `silent-pi ${silentPid} killed on timeout`);
+    }
+
+    // Crashed peer without controlled stop + missing transcript throws TRANSCRIPT_NOT_FOUND on wake.
+    const crashSpawn = await managePiPeer({ action: 'spawn', name: 'crash-worker' }, opts);
+    const crashId = crashSpawn.peer!.id;
+    const crashPid = crashSpawn.peer!.piPid!;
+    try {
+      process.kill(crashPid, 'SIGKILL');
+    } catch {}
+    await waitFor(() => !isPidAlive(crashPid), 2500, 'crashed pi dead');
+    for (const f of readdirSync(join(shortRoot, 'sessions', encodeSessionDir(wsDir)))) {
+      if (f.includes(crashId)) rmSync(join(shortRoot, 'sessions', encodeSessionDir(wsDir), f), { force: true });
+    }
+    const crashSavedPath = join(stateDir, 'pi-peers', `${crashId}.json`);
+    const crashSaved = JSON.parse(readFileSync(crashSavedPath, 'utf8'));
+    if (crashSaved.transcriptPath) rmSync(crashSaved.transcriptPath, { force: true });
+    await assert.rejects(() => managePiPeer({ action: 'wake', target: crashId }, opts), /TRANSCRIPT_NOT_FOUND/);
+    // Also verify cleared transcriptPath with unset transcriptState (unstopped crash) rejects with TRANSCRIPT_NOT_FOUND.
+    writeFileSync(
+      crashSavedPath,
+      JSON.stringify({ ...crashSaved, transcriptPath: undefined, transcriptState: undefined }),
+      'utf8',
+    );
+    await assert.rejects(() => managePiPeer({ action: 'wake', target: crashId }, opts), /TRANSCRIPT_NOT_FOUND/);
+    rmSync(crashSavedPath, { force: true });
+    for (const f of readdirSync(join(stateDir, 'pi-instances'))) {
+      if (f.includes(crashSpawn.peer!.launchId!)) rmSync(join(stateDir, 'pi-instances', f), { force: true });
+    }
+
+    // Recycled PID with mismatched startMarker is pruned and never killed even if cmdline contains sessionId.
+    const markerBystanderSessionId = randomUUID();
+    const markerBystander = spawn(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000)', '--', '--session-id', markerBystanderSessionId],
+      { stdio: 'ignore' },
+    );
+    assert.ok(markerBystander.pid);
+    try {
+      const staleLaunchFile = join(stateDir, 'pi-instances', 'bystander-launch.json');
+      writeFileSync(
+        staleLaunchFile,
+        JSON.stringify({
+          launchId: 'bystander-launch',
+          sessionId: markerBystanderSessionId,
+          name: 'bystander-peer',
+          cwd: wsDir,
+          piPid: markerBystander.pid,
+          piStartMarker: 'mismatched-start-marker',
+          startedAt: new Date(Date.now() - 60_000).toISOString(),
+        }),
+        'utf8',
+      );
+      await managePiPeer({ action: 'list' }, opts);
+      assert.equal(existsSync(staleLaunchFile), false);
+      assert.equal(isPidAlive(markerBystander.pid), true);
+    } finally {
+      try {
+        process.kill(markerBystander.pid, 'SIGKILL');
+      } catch {}
+    }
+
+    // Windows .cmd wrapper validates outer-quoted command lines and rejects unsafe chars with UNSAFE_CMD_WRAPPER.
+    assert.equal(formatWinCmdCommandLine('C:\\Tools\\pi.cmd', ['--name', 'good-worker']), '""C:\\Tools\\pi.cmd" --name good-worker"');
+    assert.equal(formatWinCmdCommandLine('C:\\Tools\\pi.cmd', ['--name', 'my worker&1']), '""C:\\Tools\\pi.cmd" --name "my worker&1""');
+    for (const bad of ['bad"quote', '%PATH%', '!SECRET!', 'line1\nline2']) {
+      assert.throws(() => formatWinCmdCommandLine('C:\\Tools\\pi.cmd', ['--name', bad]), /UNSAFE_CMD_WRAPPER/);
+    }
+    if (isWin) {
+      const dummyCmd = join(binDir, 'fake-pi.cmd');
+      writeFileSync(dummyCmd, '@echo off\r\nexit /b 0\r\n', 'utf8');
+      await assert.rejects(
+        () =>
+          managePiPeer(
+            { action: 'spawn', name: 'bad%PATH%' },
+            { ...opts, env: { ...testEnv, PI_COMMS_PI_BIN: dummyCmd } },
+          ),
+        /UNSAFE_CMD_WRAPPER/,
+      );
+    }
   } finally {
     await agyClient.disconnect();
   }
@@ -670,7 +810,19 @@ test('mcp.js exposes comms_pi tool, enforces OPT_IN_REQUIRED before connect, and
   } finally {
     try {
       const pid = Number(readFileSync(join(mcpBrokerDir, 'broker.pid'), 'utf8').trim());
-      if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGTERM');
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          process.kill(pid, 'SIGTERM');
+        } catch {}
+        await waitFor(() => {
+          try {
+            process.kill(pid, 0);
+            return false;
+          } catch (err) {
+            return (err as NodeJS.ErrnoException)?.code !== 'EPERM';
+          }
+        }, 2500, `mcp broker ${pid} exited`).catch(() => {});
+      }
     } catch {}
     if (proc.exitCode === null && proc.signalCode === null) {
       proc.stdin!.end();

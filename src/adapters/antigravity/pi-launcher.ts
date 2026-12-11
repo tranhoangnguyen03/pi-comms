@@ -37,6 +37,7 @@ import {
 import { cleanSubprocessEnv } from './ls.ts';
 import {
   ensurePrivateDir,
+  formatWinCmdCommandLine,
   getHomeDir,
   isWithinDir,
   pathsEqual,
@@ -110,6 +111,7 @@ export interface ManagedPiPeerRecord {
   cwd: string;
   model?: string;
   transcriptPath?: string;
+  transcriptState?: 'present' | 'empty_at_stop';
   updatedAt: string;
 }
 
@@ -266,6 +268,15 @@ function encodePiSessionDirName(cwd: string): string {
   return `--${cwd.replace(/^[/\\]/, '').replace(/[/\\:]/g, '-')}--`;
 }
 
+function expandTildePath(targetPath: string, home: string): string {
+  const trimmed = targetPath.trim();
+  if (trimmed === '~') return home;
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return join(home, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
 function readPiSessionHeaderId(filePath: string): string | null {
   try {
     const fd = openSync(filePath, 'r');
@@ -296,12 +307,21 @@ function findPiSessionFile(
     return preferredPath;
   }
 
+  const home = getHomeDir(env);
+  const agentDir = getAgentDirPath(env);
   const candidateDirs: string[] = [];
   const customDir = env.PI_CODING_AGENT_SESSION_DIR?.trim();
   if (customDir) {
-    candidateDirs.push(resolve(customDir));
+    candidateDirs.push(resolve(cwd, expandTildePath(customDir, home)));
   } else {
-    const agentDir = getAgentDirPath(env);
+    const projectSettings = readJsonSafe<{ sessionDir?: unknown }>(join(resolve(cwd), '.pi', 'settings.json'));
+    if (typeof projectSettings?.sessionDir === 'string' && projectSettings.sessionDir.trim()) {
+      candidateDirs.push(resolve(cwd, expandTildePath(projectSettings.sessionDir, home)));
+    }
+    const globalSettings = readJsonSafe<{ sessionDir?: unknown }>(join(agentDir, 'settings.json'));
+    if (typeof globalSettings?.sessionDir === 'string' && globalSettings.sessionDir.trim()) {
+      candidateDirs.push(resolve(cwd, expandTildePath(globalSettings.sessionDir, home)));
+    }
     const cwds = [...new Set([resolve(cwd), realpathOrResolve(cwd)])];
     for (const c of cwds) {
       candidateDirs.push(join(agentDir, 'sessions', encodePiSessionDirName(c)));
@@ -489,32 +509,67 @@ function syncSavedPeersFromOnline(
   stateDir: string,
   onlineSessions: SessionInfo[],
   savedPeers: ManagedPiPeerRecord[],
+  liveInstances: ManagedPiInstanceRecord[],
   env: NodeJS.ProcessEnv,
-): ManagedPiPeerRecord[] {
+): { savedPeers: ManagedPiPeerRecord[]; liveInstances: ManagedPiInstanceRecord[] } {
   const savedById = new Map(savedPeers.map((p) => [p.sessionId, p]));
-  let updated = false;
+  const nextInstances = [...liveInstances];
+  let savedChanged = false;
+  let instChanged = false;
+
   for (const s of onlineSessions) {
     if (!UUID_RE.test(s.id)) continue;
     const saved = savedById.get(s.id);
-    if (!saved) continue;
-    const nextName = s.name && s.name !== s.id ? s.name : saved.name;
-    const foundTranscript = saved.transcriptPath
-      ? saved.transcriptPath
-      : findPiSessionFile(s.id, s.cwd ?? saved.cwd, env) ?? undefined;
-    if (nextName !== saved.name || (foundTranscript && foundTranscript !== saved.transcriptPath)) {
-      const nextRec: ManagedPiPeerRecord = {
-        ...saved,
-        ...(nextName ? { name: nextName } : {}),
-        ...(foundTranscript ? { transcriptPath: foundTranscript } : {}),
-        updatedAt: new Date().toISOString(),
-      };
-      writeManagedPiPeer(stateDir, nextRec);
-      savedById.set(s.id, nextRec);
-      updated = true;
+    const nextName = s.name && s.name !== s.id ? s.name : saved?.name;
+    if (saved) {
+      const foundTranscript =
+        saved.transcriptPath ?? findPiSessionFile(s.id, s.cwd ?? saved.cwd, env) ?? undefined;
+      const nextState: 'present' | 'empty_at_stop' | undefined = foundTranscript
+        ? 'present'
+        : saved.transcriptState === 'present'
+          ? 'present'
+          : undefined;
+      if (
+        nextName !== saved.name ||
+        (foundTranscript && foundTranscript !== saved.transcriptPath) ||
+        (nextState && nextState !== saved.transcriptState)
+      ) {
+        const nextRec: ManagedPiPeerRecord = {
+          ...saved,
+          ...(nextName ? { name: nextName } : {}),
+          ...(foundTranscript ? { transcriptPath: foundTranscript } : {}),
+          ...(nextState ? { transcriptState: nextState } : {}),
+          updatedAt: new Date().toISOString(),
+        };
+        writeManagedPiPeer(stateDir, nextRec);
+        savedById.set(s.id, nextRec);
+        savedChanged = true;
+      }
+    }
+
+    if (s.name && s.name !== s.id) {
+      for (let i = 0; i < nextInstances.length; i++) {
+        const inst = nextInstances[i];
+        if (inst.sessionId === s.id && inst.name !== s.name) {
+          const updatedInst: ManagedPiInstanceRecord = {
+            ...inst,
+            name: s.name,
+            updatedAt: new Date().toISOString(),
+          };
+          writeAtomicPrivateJson(getPiInstanceFilePath(stateDir, inst.launchId), updatedInst);
+          nextInstances[i] = updatedInst;
+          instChanged = true;
+        }
+      }
     }
   }
-  if (!updated) return savedPeers;
-  return [...savedById.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  return {
+    savedPeers: savedChanged
+      ? [...savedById.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      : savedPeers,
+    liveInstances: instChanged ? nextInstances : liveInstances,
+  };
 }
 
 async function queryPiState(
@@ -527,15 +582,15 @@ async function queryPiState(
   liveInstances: ManagedPiInstanceRecord[];
 }> {
   const env = options.env ?? opts.env ?? process.env;
-  const liveInstances = pruneStalePiInstances(opts.stateDir);
+  let liveInstances = pruneStalePiInstances(opts.stateDir);
   let savedPeers = readManagedPiPeers(opts.stateDir);
 
   if (opts.listOnlineSessions) {
     try {
       const all = await opts.listOnlineSessions();
       const onlineSessions = all.filter((s) => !isAgySession(s, opts.agyRegistry));
-      savedPeers = syncSavedPeersFromOnline(opts.stateDir, onlineSessions, savedPeers, env);
-      return { brokerOnline: true, onlineSessions, savedPeers, liveInstances };
+      const synced = syncSavedPeersFromOnline(opts.stateDir, onlineSessions, savedPeers, liveInstances, env);
+      return { brokerOnline: true, onlineSessions, savedPeers: synced.savedPeers, liveInstances: synced.liveInstances };
     } catch (err) {
       if (options.requireBroker) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -550,11 +605,31 @@ async function queryPiState(
     { ...env, PI_COMMS_BROKER_DIR: opts.intercomDir },
     { startBrokerIfMissing: false },
   );
-  const onlineSessions = res.sessions.filter((s) => !isAgySession(s, opts.agyRegistry));
-  if (res.brokerOnline) {
-    savedPeers = syncSavedPeersFromOnline(opts.stateDir, onlineSessions, savedPeers, env);
+  let onlineSessions = res.sessions.filter((s) => !isAgySession(s, opts.agyRegistry));
+  let brokerOnline = res.brokerOnline;
+
+  if (!brokerOnline && options.requireBroker) {
+    const ensureId = randomUUID();
+    let ensureClient: IntercomClient | undefined;
+    try {
+      ensureClient = await connectBrokerProbe(ensureId, opts.intercomDir, opts.defaultCwd, opts.brokerUrl, env);
+      const all = (await ensureClient.listSessions()).filter((s) => s.id !== ensureId);
+      onlineSessions = all.filter((s) => !isAgySession(s, opts.agyRegistry));
+      brokerOnline = true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`BROKER_UNAVAILABLE: failed to query pi-comms broker (${msg}).`);
+    } finally {
+      await ensureClient?.disconnect().catch(() => undefined);
+    }
   }
-  return { brokerOnline: res.brokerOnline, onlineSessions, savedPeers, liveInstances };
+
+  if (brokerOnline) {
+    const synced = syncSavedPeersFromOnline(opts.stateDir, onlineSessions, savedPeers, liveInstances, env);
+    savedPeers = synced.savedPeers;
+    liveInstances = synced.liveInstances;
+  }
+  return { brokerOnline, onlineSessions, savedPeers, liveInstances };
 }
 
 function findNextAutoPiName(online: SessionInfo[], saved: ManagedPiPeerRecord[]): string {
@@ -663,6 +738,9 @@ async function launchPiTerminalWindow(opts: {
   });
 
   if (process.platform === 'win32') {
+    const isJsBin = /\.(?:mjs|js|cjs)$/i.test(opts.piBin);
+    const isCmdBin = /\.(?:cmd|bat)$/i.test(opts.piBin);
+    const winCmdLine = isCmdBin ? formatWinCmdCommandLine(opts.piBin, piArgs) : null;
     const psLines = [
       `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(title)}`,
       `Set-Location -LiteralPath ${psSingleQuote(resolvedCwd)} -ErrorAction Stop`,
@@ -680,11 +758,16 @@ async function launchPiTerminalWindow(opts: {
       const val = cleanEnv[key]?.trim();
       if (val) psLines.push(`$env:${key} = ${psSingleQuote(val)}`);
     }
+    if (winCmdLine !== null) {
+      psLines.push(`$env:PI_COMMS_WIN_CMD = ${psSingleQuote(winCmdLine)}`);
+    }
     psLines.push(
       `Set-Content -LiteralPath ${psSingleQuote(pidFilePath)} -Value $PID -NoNewline -Encoding ASCII`,
-      /\.(?:mjs|js|cjs)$/i.test(opts.piBin)
+      isJsBin
         ? `& ${psSingleQuote(nodeBin)} ${[opts.piBin, ...piArgs].map(psSingleQuote).join(' ')}`
-        : `& ${psSingleQuote(opts.piBin)} ${piArgs.map(psSingleQuote).join(' ')}`,
+        : winCmdLine !== null
+          ? `& ${psSingleQuote(nodeBin)} -e ${psSingleQuote("const cmd=process.env.PI_COMMS_WIN_CMD;delete process.env.PI_COMMS_WIN_CMD;const c=require('node:child_process').spawnSync(process.env.ComSpec||'cmd.exe',['/d','/s','/c',cmd],{stdio:'inherit',windowsVerbatimArguments:true});process.exit(c.status??1)")}`
+          : `& ${psSingleQuote(opts.piBin)} ${piArgs.map(psSingleQuote).join(' ')}`,
       '',
     );
     writeFileSync(launcherScriptPath, '\uFEFF' + psLines.join('\r\n'), 'utf8');
@@ -745,26 +828,68 @@ async function launchPiTerminalWindow(opts: {
   return { launchId, instanceFile, record };
 }
 
-async function stopSinglePiInstance(stateDir: string, inst: ManagedPiInstanceRecord): Promise<{
+async function stopSinglePiInstance(
+  stateDir: string,
+  inst: ManagedPiInstanceRecord,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{
   launchId: string;
   id: string;
   name?: string;
   forcedKill: boolean;
 }> {
   const filePid = readPidFromFile(inst.pidFilePath);
-  const piPid = checkManagedPiPid(inst.piPid, inst, 'pi') === 'alive' ? inst.piPid : undefined;
-  const shellPid =
-    checkManagedPiPid(filePid, inst, 'shell') === 'alive'
-      ? filePid
-      : checkManagedPiPid(inst.shellPid, inst, 'shell') === 'alive'
-        ? inst.shellPid
-        : undefined;
+  const piState = checkManagedPiPid(inst.piPid, inst, 'pi');
+  const fileState = checkManagedPiPid(filePid, inst, 'shell');
+  const shellState = checkManagedPiPid(inst.shellPid, inst, 'shell');
   const tracked: Array<{ pid: number; role: 'pi' | 'shell' }> = [];
-  if (piPid) tracked.push({ pid: piPid, role: 'pi' });
-  if (shellPid && shellPid !== piPid) tracked.push({ pid: shellPid, role: 'shell' });
+  const unconfirmed: Array<{ pid: number; role: 'pi' | 'shell' }> = [];
+
+  if (inst.piPid) {
+    if (piState === 'alive') tracked.push({ pid: inst.piPid, role: 'pi' });
+    else if (piState === 'unknown') unconfirmed.push({ pid: inst.piPid, role: 'pi' });
+  }
+  const addShellCandidate = (pid: number | undefined, st: PidCheckState) => {
+    if (!pid || tracked.some((t) => t.pid === pid) || unconfirmed.some((u) => u.pid === pid)) return;
+    if (st === 'alive') tracked.push({ pid, role: 'shell' });
+    else if (st === 'unknown') unconfirmed.push({ pid, role: 'shell' });
+  };
+  addShellCandidate(filePid, fileState);
+  addShellCandidate(inst.shellPid, shellState);
+  const allCandidates = [...tracked, ...unconfirmed];
+
+  if (tracked.length === 0 && unconfirmed.length > 0) {
+    throw new Error(
+      `STOP_FAILED: managed Pi process (${unconfirmed.map((u) => u.pid).join(', ')}) could not be verified for termination; instance record retained.`,
+    );
+  }
+
+  const recordTranscriptStateOnStop = () => {
+    const peerPath = join(stateDir, 'pi-peers', `${inst.sessionId}.json`);
+    const saved = readJsonSafe<ManagedPiPeerRecord>(peerPath);
+    if (!saved) return;
+    const found = findPiSessionFile(inst.sessionId, saved.cwd, env, saved.transcriptPath);
+    if (found) {
+      if (saved.transcriptPath !== found || saved.transcriptState !== 'present') {
+        writeManagedPiPeer(stateDir, {
+          ...saved,
+          transcriptPath: found,
+          transcriptState: 'present',
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    } else if (!saved.transcriptPath && saved.transcriptState !== 'present' && saved.transcriptState !== 'empty_at_stop') {
+      writeManagedPiPeer(stateDir, {
+        ...saved,
+        transcriptState: 'empty_at_stop',
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  };
 
   if (process.platform === 'win32') {
-    const primaryPid = shellPid ?? piPid;
+    const primaryPid =
+      tracked.find((t) => t.role === 'shell')?.pid ?? tracked.find((t) => t.role === 'pi')?.pid;
     let forcedKill = false;
     if (primaryPid) {
       forcedKill = true;
@@ -779,14 +904,15 @@ async function stopSinglePiInstance(stateDir: string, inst: ManagedPiInstanceRec
 
     const deadline = Date.now() + 2500;
     while (Date.now() < deadline) {
-      if (tracked.every((t) => !isPidAlive(t.pid))) {
+      if (allCandidates.every((t) => !isPidAlive(t.pid))) {
+        recordTranscriptStateOnStop();
         cleanupPiInstanceFiles(stateDir, inst);
         return { launchId: inst.launchId, id: inst.sessionId, ...(inst.name ? { name: inst.name } : {}), forcedKill };
       }
       await sleep(50);
     }
 
-    for (const item of tracked) {
+    for (const item of allCandidates) {
       if (checkManagedPiPid(item.pid, inst, item.role) === 'alive') {
         forcedKill = true;
         try {
@@ -799,18 +925,21 @@ async function stopSinglePiInstance(stateDir: string, inst: ManagedPiInstanceRec
       }
     }
     const verifyDeadline = Date.now() + 500;
-    while (Date.now() < verifyDeadline && tracked.some((t) => isPidAlive(t.pid))) {
+    while (Date.now() < verifyDeadline && allCandidates.some((t) => isPidAlive(t.pid))) {
       await sleep(50);
     }
-    const remaining = tracked.filter((t) => checkManagedPiPid(t.pid, inst, t.role) === 'alive').map((t) => t.pid);
+    const remaining = allCandidates
+      .filter((t) => checkManagedPiPid(t.pid, inst, t.role) !== 'dead')
+      .map((t) => t.pid);
     if (remaining.length > 0) {
       throw new Error(`STOP_FAILED: managed Pi process (${remaining.join(', ')}) did not exit; instance record retained.`);
     }
+    recordTranscriptStateOnStop();
     cleanupPiInstanceFiles(stateDir, inst);
     return { launchId: inst.launchId, id: inst.sessionId, ...(inst.name ? { name: inst.name } : {}), forcedKill };
   }
 
-  const targetPid = piPid ?? shellPid;
+  const targetPid = tracked.find((t) => t.role === 'pi')?.pid ?? tracked.find((t) => t.role === 'shell')?.pid;
   if (targetPid) {
     try {
       process.kill(targetPid, 'SIGTERM');
@@ -819,7 +948,8 @@ async function stopSinglePiInstance(stateDir: string, inst: ManagedPiInstanceRec
 
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
-    if (tracked.every((t) => !isPidAlive(t.pid))) {
+    if (allCandidates.every((t) => !isPidAlive(t.pid))) {
+      recordTranscriptStateOnStop();
       cleanupPiInstanceFiles(stateDir, inst);
       return { launchId: inst.launchId, id: inst.sessionId, ...(inst.name ? { name: inst.name } : {}), forcedKill: false };
     }
@@ -827,7 +957,7 @@ async function stopSinglePiInstance(stateDir: string, inst: ManagedPiInstanceRec
   }
 
   let forcedKill = false;
-  for (const item of tracked) {
+  for (const item of allCandidates) {
     if (checkManagedPiPid(item.pid, inst, item.role) === 'alive') {
       forcedKill = true;
       try {
@@ -836,13 +966,16 @@ async function stopSinglePiInstance(stateDir: string, inst: ManagedPiInstanceRec
     }
   }
   const verifyDeadline = Date.now() + 500;
-  while (Date.now() < verifyDeadline && tracked.some((t) => isPidAlive(t.pid))) {
+  while (Date.now() < verifyDeadline && allCandidates.some((t) => isPidAlive(t.pid))) {
     await sleep(50);
   }
-  const remaining = tracked.filter((t) => checkManagedPiPid(t.pid, inst, t.role) === 'alive').map((t) => t.pid);
+  const remaining = allCandidates
+    .filter((t) => checkManagedPiPid(t.pid, inst, t.role) !== 'dead')
+    .map((t) => t.pid);
   if (remaining.length > 0) {
     throw new Error(`STOP_FAILED: managed Pi process (${remaining.join(', ')}) did not exit; instance record retained.`);
   }
+  recordTranscriptStateOnStop();
   cleanupPiInstanceFiles(stateDir, inst);
   return { launchId: inst.launchId, id: inst.sessionId, ...(inst.name ? { name: inst.name } : {}), forcedKill };
 }
@@ -871,7 +1004,13 @@ async function waitForPiPeerOnline(opts: ManagePiPeerOptions & {
         const filePid = readPidFromFile(opts.record.pidFilePath);
         if (filePid) {
           const fileInfo = inspectProcess(filePid);
-          if (fileInfo.alive && fileInfo.cmd && (fileInfo.cmd.includes(opts.record.launchId) || fileInfo.cmd.includes(opts.record.sessionId))) {
+          if (
+            fileInfo.alive &&
+            fileInfo.cmd &&
+            (fileInfo.cmd.includes(opts.record.launchId) ||
+              fileInfo.cmd.includes(opts.record.sessionId) ||
+              isBarePiExecutableCommand(fileInfo.cmd))
+          ) {
             capturedShellPid = filePid;
             capturedShellStartMarker = fileInfo.startMarker ?? undefined;
             const cur = readJsonSafe<ManagedPiInstanceRecord>(opts.instanceFile);
@@ -951,11 +1090,6 @@ async function runWakeLocked(
   initialState?: Awaited<ReturnType<typeof queryPiState>>,
 ): Promise<PiManageResult> {
   const state = initialState ?? (await queryPiState(opts, { requireBroker: true, env }));
-  if (!state.brokerOnline && !opts.listOnlineSessions) {
-    const ensureId = randomUUID();
-    const ensureClient = await connectBrokerProbe(ensureId, opts.intercomDir, opts.defaultCwd, opts.brokerUrl, env);
-    await ensureClient.disconnect().catch(() => undefined);
-  }
 
   const target = rawInput.target!.trim();
   const isUuid = UUID_RE.test(target);
@@ -998,9 +1132,11 @@ async function runWakeLocked(
 
   const resolvedModel = rawInput.model?.trim() || saved.model;
   const transcriptPath = findPiSessionFile(saved.sessionId, targetCwd, env, saved.transcriptPath);
-  if (!transcriptPath && saved.transcriptPath) {
+  const allowNoTranscript = saved.transcriptState === 'empty_at_stop' && !saved.transcriptPath;
+  if (!transcriptPath && !allowNoTranscript) {
+    const lastLocation = saved.transcriptPath ? ` (last seen at ${saved.transcriptPath})` : '';
     throw new Error(
-      `TRANSCRIPT_NOT_FOUND: saved Pi transcript for "${saved.name || saved.sessionId}" (${saved.sessionId}) was not found (last seen at ${saved.transcriptPath}). Use comms_pi({ action: "spawn", name: "${saved.name || 'pi-1'}", fresh: true }) to start a fresh Pi session.`,
+      `TRANSCRIPT_NOT_FOUND: saved Pi transcript for "${saved.name || saved.sessionId}" (${saved.sessionId}) could not be verified on disk${lastLocation}. Use comms_pi({ action: "spawn", name: "${saved.name || 'pi-1'}", fresh: true }) to start a fresh Pi session.`,
     );
   }
 
@@ -1028,12 +1164,18 @@ async function runWakeLocked(
       transcriptPath ?? findPiSessionFile(saved.sessionId, targetCwd, env) ?? undefined;
     const finalName =
       onlineSession.name && onlineSession.name !== onlineSession.id ? onlineSession.name : saved.name;
+    const nextState: 'present' | 'empty_at_stop' | undefined = observedTranscript
+      ? 'present'
+      : allowNoTranscript
+        ? 'empty_at_stop'
+        : undefined;
     const updatedRecord: ManagedPiPeerRecord = {
       sessionId: saved.sessionId,
       ...(finalName ? { name: finalName } : {}),
       cwd: targetCwd,
       ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(observedTranscript ? { transcriptPath: observedTranscript } : {}),
+      ...(nextState ? { transcriptState: nextState } : {}),
       updatedAt: new Date().toISOString(),
     };
     writeManagedPiPeer(opts.stateDir, updatedRecord);
@@ -1054,7 +1196,14 @@ async function runWakeLocked(
       },
     };
   } catch (err) {
-    await stopSinglePiInstance(opts.stateDir, launched.record).catch(() => undefined);
+    const latestRec = readJsonSafe<ManagedPiInstanceRecord>(launched.instanceFile) ?? launched.record;
+    try {
+      await stopSinglePiInstance(opts.stateDir, latestRec, env);
+    } catch (stopErr) {
+      const baseMsg = err instanceof Error ? err.message : String(err);
+      const stopMsg = stopErr instanceof Error ? stopErr.message : String(stopErr);
+      throw new Error(`${baseMsg} Cleanup also failed (${stopMsg}).`);
+    }
     throw err;
   }
 }
@@ -1080,19 +1229,21 @@ export async function managePiPeer(
   }
 
   if (rawInput.action === 'stop') {
-    const liveInstances = pruneStalePiInstances(opts.stateDir);
+    const state = await queryPiState(opts, { env });
+    const allKnown = buildPiStatusItems(state.onlineSessions, state.savedPeers, state.liveInstances);
+    const knownById = new Map(allKnown.map((p) => [p.id, p]));
     if (rawInput.all) {
       const stopped = [];
-      for (const inst of liveInstances) {
-        stopped.push(await stopSinglePiInstance(opts.stateDir, inst));
+      for (const inst of state.liveInstances) {
+        const res = await stopSinglePiInstance(opts.stateDir, inst, env);
+        const currentName = knownById.get(inst.sessionId)?.name;
+        stopped.push({ ...res, ...(currentName ? { name: currentName } : {}) });
       }
       return { ok: true, action: 'stopped', stopped };
     }
 
     const target = rawInput.target!.trim();
     const isUuid = UUID_RE.test(target);
-    const state = await queryPiState(opts, { env });
-    const allKnown = buildPiStatusItems(state.onlineSessions, state.savedPeers, state.liveInstances);
     const knownMatches = allKnown.filter((p) => (isUuid ? p.id === target : p.name === target));
     if (knownMatches.length > 1) {
       throw new Error(
@@ -1100,10 +1251,14 @@ export async function managePiPeer(
       );
     }
 
-    const targetId = knownMatches[0]?.id;
-    const matches = targetId
-      ? state.liveInstances.filter((inst) => inst.sessionId === targetId)
-      : state.liveInstances.filter((inst) => (isUuid ? inst.sessionId === target : inst.name === target));
+    const matches =
+      knownMatches.length > 0
+        ? state.liveInstances.filter((inst) => inst.sessionId === knownMatches[0].id)
+        : state.liveInstances.filter(
+            (inst) =>
+              (isUuid ? inst.sessionId === target : inst.name === target) &&
+              !knownById.get(inst.sessionId)?.name,
+          );
 
     if (matches.length > 1) {
       throw new Error(
@@ -1111,10 +1266,12 @@ export async function managePiPeer(
       );
     }
     if (matches.length === 1) {
+      const res = await stopSinglePiInstance(opts.stateDir, matches[0], env);
+      const currentName = knownMatches[0]?.name ?? knownById.get(matches[0].sessionId)?.name;
       return {
         ok: true,
         action: 'stopped',
-        stopped: [await stopSinglePiInstance(opts.stateDir, matches[0])],
+        stopped: [{ ...res, ...(currentName ? { name: currentName } : {}) }],
       };
     }
 
@@ -1136,12 +1293,6 @@ export async function managePiPeer(
 
       if (rawInput.action === 'wake') {
         return runWakeLocked(rawInput, opts, env, piBin, timeoutMs, state);
-      }
-
-      if (!state.brokerOnline && !opts.listOnlineSessions) {
-        const ensureId = randomUUID();
-        const ensureClient = await connectBrokerProbe(ensureId, opts.intercomDir, opts.defaultCwd, opts.brokerUrl, env);
-        await ensureClient.disconnect().catch(() => undefined);
       }
 
       const targetName = rawInput.name?.trim() || findNextAutoPiName(state.onlineSessions, state.savedPeers);
@@ -1226,7 +1377,7 @@ export async function managePiPeer(
           name: finalName,
           cwd: targetCwd,
           ...(resolvedModel ? { model: resolvedModel } : {}),
-          ...(observedTranscript ? { transcriptPath: observedTranscript } : {}),
+          ...(observedTranscript ? { transcriptPath: observedTranscript, transcriptState: 'present' } : {}),
           updatedAt: new Date().toISOString(),
         };
         writeManagedPiPeer(opts.stateDir, peerRecord);
@@ -1246,7 +1397,14 @@ export async function managePiPeer(
           },
         };
       } catch (err) {
-        await stopSinglePiInstance(opts.stateDir, launched.record).catch(() => undefined);
+        const latestRec = readJsonSafe<ManagedPiInstanceRecord>(launched.instanceFile) ?? launched.record;
+        try {
+          await stopSinglePiInstance(opts.stateDir, latestRec, env);
+        } catch (stopErr) {
+          const baseMsg = err instanceof Error ? err.message : String(err);
+          const stopMsg = stopErr instanceof Error ? stopErr.message : String(stopErr);
+          throw new Error(`${baseMsg} Cleanup also failed (${stopMsg}).`);
+        }
         throw err;
       }
     },

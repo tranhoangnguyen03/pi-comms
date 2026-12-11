@@ -342,7 +342,7 @@ export function formatAgyManageResult(data: unknown): string {
     });
     const hasOffline = obj.peers.some((p) => p.status === 'offline');
     if (hasOffline) {
-      lines.push('Tip: use comms_agy({ action: "wake", target: "<name>" }) to wake an offline Antigravity peer before messaging.');
+      lines.push('Tip: use comms_agy({ action: "wake", target: "<name|uuid>" }) to wake an offline Antigravity peer before asking for a live reply.');
     }
     return `Antigravity peers (${obj.peers.length}):\n${lines.join('\n')}`;
   }

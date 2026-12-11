@@ -487,6 +487,29 @@ nohup bash "$1" >/dev/null 2>&1 &
     const statusNoDup = await runCliJson(['status', '--json'], testEnv);
     assert.equal(statusNoDup.json.peers.filter((p: any) => p.name === 'nowait-peer').length, 1);
 
+    // Concurrent --no-wait launches for the same peer share one pending launch and never open a duplicate window.
+    const [concA, concB] = await Promise.all([
+      runCliJson(['spawn', '--name', 'conc-nowait', '--no-wait', '--json'], testEnv),
+      runCliJson(['spawn', '--name', 'conc-nowait', '--no-wait', '--json'], testEnv),
+    ]);
+    assert.equal(concA.code, 0, concA.stderr || concA.stdout);
+    assert.equal(concB.code, 0, concB.stderr || concB.stdout);
+    const concALaunchId = concA.json.launchId ?? concA.json.peer?.launchId;
+    const concBLaunchId = concB.json.launchId ?? concB.json.peer?.launchId;
+    assert.ok(concALaunchId);
+    assert.equal(concALaunchId, concBLaunchId);
+    const concDeadline = Date.now() + 8000;
+    while (Date.now() < concDeadline) {
+      const st = await runCliJson(['status', '--json'], testEnv);
+      if (st.json.peers.find((p: any) => p.name === 'conc-nowait')?.state === 'online') break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    const statusConc = await runCliJson(['status', '--json'], testEnv);
+    assert.equal(statusConc.json.peers.filter((p: any) => p.name === 'conc-nowait').length, 1);
+    const stopConc = await runCliJson(['stop', 'conc-nowait', '--json'], testEnv);
+    assert.equal(stopConc.code, 0, stopConc.stderr || stopConc.stdout);
+    assert.equal(stopConc.json.stopped.length, 1);
+
     const stopByUuid = await runCliJson(['stop', nowaitOnline.id, '--json'], testEnv);
     assert.equal(stopByUuid.code, 0, stopByUuid.stderr || stopByUuid.stdout);
     assert.equal(stopByUuid.json.stopped.length, 1);

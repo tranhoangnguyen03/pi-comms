@@ -179,7 +179,7 @@ export function formatWinCmdCommandLine(bin: string, args: string[]): string {
   for (const part of [bin, ...args]) {
     if (/["%\r\n\0!]/.test(part)) {
       throw new Error(
-        'UNSAFE_CMD_WRAPPER: Windows .cmd/.bat wrappers cannot safely accept quotes, %, !, newlines, NUL bytes, or >8000-char arguments; configure PI_COMMS_AGY_BIN or ANTIGRAVITY_AGENTAPI_EXE to point directly to the native .exe or .js/.mjs binary.',
+        'UNSAFE_CMD_WRAPPER: Windows .cmd/.bat wrappers cannot safely accept quotes, %, !, newlines, NUL bytes, or >8000-char arguments; configure PI_COMMS_AGY_BIN, PI_COMMS_PI_BIN, or ANTIGRAVITY_AGENTAPI_EXE to point directly to the native .exe or .js/.mjs binary.',
       );
     }
   }
@@ -195,7 +195,7 @@ export function formatWinCmdCommandLine(bin: string, args: string[]): string {
   const full = `"${joined}"`;
   if (full.length > 8000) {
     throw new Error(
-      'UNSAFE_CMD_WRAPPER: Windows .cmd/.bat wrappers cannot safely accept quotes, %, !, newlines, NUL bytes, or >8000-char arguments; configure PI_COMMS_AGY_BIN or ANTIGRAVITY_AGENTAPI_EXE to point directly to the native .exe or .js/.mjs binary.',
+      'UNSAFE_CMD_WRAPPER: Windows .cmd/.bat wrappers cannot safely accept quotes, %, !, newlines, NUL bytes, or >8000-char arguments; configure PI_COMMS_AGY_BIN, PI_COMMS_PI_BIN, or ANTIGRAVITY_AGENTAPI_EXE to point directly to the native .exe or .js/.mjs binary.',
     );
   }
   return full;

@@ -82,6 +82,8 @@ try {
   const pluginManifest = JSON.parse(readFileSync(join(installed, 'plugins/antigravity/plugin.json'), 'utf8'));
   assert.equal(manifest.version, sourceManifest.version);
   assert.equal(pluginManifest.version, manifest.version);
+  assert.equal(readFileSync(join(installed, 'dist/VERSION'), 'utf8').trim(), manifest.version);
+  assert.equal(readFileSync(join(installed, 'plugins/antigravity/dist/VERSION'), 'utf8').trim(), manifest.version);
   assert.equal(manifest.bin?.['pi-comms-agy'], './dist/antigravity/cli.js');
   assert.equal(readFileSync(join(installed, 'dist/antigravity/cli.js'), 'utf8').startsWith('#!/usr/bin/env node\n'), true);
   assert.deepEqual(manifest.pi.extensions, ['./dist/extension.js']); assert.deepEqual(manifest.pi.skills, ['./skills']);

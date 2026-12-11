@@ -787,9 +787,9 @@ Usage:
       Add --link-bin to also symlink ~/.local/bin/pi-comms-agy (ensure ~/.local/bin is in PATH).
   pi-comms-agy uninstall [--force]       Remove installed plugin and shortcut symlink
   pi-comms-agy list [--all]              List registered pi-comms Antigravity peers
-  pi-comms-agy spawn [--name <label>] [--cwd <dir>] [--model <model>] [--fresh] [--no-wait] [--json]
+  pi-comms-agy spawn [--name <label>] [--cwd <dir>] [--model <model>] [--fresh] [--ask-permissions] [--timeout <sec>] [--no-wait] [--json]
       Launch a visible Antigravity terminal window (or wake saved peer) and wait until connected
-  pi-comms-agy wake <name|uuid> [--cwd <dir>] [--model <model>] [--no-wait] [--json]
+  pi-comms-agy wake <name|uuid> [--cwd <dir>] [--model <model>] [--ask-permissions] [--timeout <sec>] [--no-wait] [--json]
       Reopen a saved offline Antigravity peer in a visible terminal window
   pi-comms-agy stop <name|uuid> | --all [--json]
       Stop managed Antigravity peer window(s)
@@ -938,6 +938,7 @@ async function main() {
   delete childEnv.PI_COMMS_AGY_INSTANCE_FILE;
   delete childEnv.PI_COMMS_AGY_SETTINGS_JSON;
 
+  const launcherStartMarker = instanceFile ? inspectProcess(process.pid).startMarker ?? undefined : undefined;
   const spawnSpec = resolveWinSpawnSpec(agyBin, agyArgs);
   const child = spawn(spawnSpec.command, spawnSpec.args, {
     stdio: 'inherit',
@@ -947,17 +948,34 @@ async function main() {
 
   if (instanceFile && child.pid) {
     try {
-      const launcherStartMarker = inspectProcess(process.pid).startMarker ?? undefined;
-      const agyStartMarker = inspectProcess(child.pid).startMarker ?? undefined;
+      const readLatest = () => {
+        try {
+          if (existsSync(instanceFile)) {
+            return JSON.parse(readFileSync(instanceFile, 'utf8')) as Record<string, unknown>;
+          }
+        } catch {}
+        return existingInstance ?? { cwd: process.cwd(), startedAt: new Date().toISOString() };
+      };
       writeAtomicPrivateJson(instanceFile, {
-        ...(existingInstance ?? { cwd: process.cwd(), startedAt: new Date().toISOString() }),
+        ...readLatest(),
         launcherPid: process.pid,
         ...(launcherStartMarker ? { launcherStartMarker } : {}),
         agyPid: child.pid,
-        ...(agyStartMarker ? { agyStartMarker } : {}),
         pgid: process.pid,
         updatedAt: new Date().toISOString(),
       });
+      const agyStartMarker = inspectProcess(child.pid).startMarker ?? undefined;
+      if (agyStartMarker && existsSync(instanceFile)) {
+        writeAtomicPrivateJson(instanceFile, {
+          ...readLatest(),
+          launcherPid: process.pid,
+          ...(launcherStartMarker ? { launcherStartMarker } : {}),
+          agyPid: child.pid,
+          agyStartMarker,
+          pgid: process.pid,
+          updatedAt: new Date().toISOString(),
+        });
+      }
     } catch {}
   }
 

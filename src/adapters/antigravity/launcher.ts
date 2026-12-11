@@ -6,6 +6,7 @@ import {
   constants,
   existsSync,
   lstatSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -131,23 +132,24 @@ export function inspectProcess(pid: number): ProcessInspection {
   }
   if (process.platform === 'win32') {
     try {
-      const out = execFileSync(
+      const raw = execFileSync(
         'powershell.exe',
         [
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          `$p = Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}"; if ($p) { $t = if ($p.CreationDate) { $p.CreationDate.ToUniversalTime().Ticks } else { '' }; ($t + [char]9 + $p.CommandLine) }`,
+          `$p = Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}"; if ($p) { $t = if ($p.CreationDate) { $p.CreationDate.ToUniversalTime().Ticks.ToString() } else { '' }; ($t + [char]9 + [string]$p.CommandLine) }`,
         ],
         { encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
-      ).trim();
+      );
+      const out = raw.replace(/[\r\n]+$/, '');
       if (!out) {
         return isPidAlive(pid)
           ? { alive: true, cmd: null, startMarker: null, lookupFailed: true }
           : { alive: false, cmd: null, startMarker: null, lookupFailed: false };
       }
       const tab = out.indexOf('\t');
-      if (tab < 0) return { alive: true, cmd: out || null, startMarker: null, lookupFailed: !out };
+      if (tab < 0) return { alive: true, cmd: null, startMarker: null, lookupFailed: true };
       const startMarker = out.slice(0, tab).trim() || null;
       const cmd = out.slice(tab + 1).trim() || null;
       return { alive: true, cmd, startMarker, lookupFailed: cmd === null };
@@ -185,11 +187,15 @@ export function readProcessCommand(pid: number): string | null {
   return inspectProcess(pid).cmd;
 }
 
-function isPeerProcessCommand(cmd: string | null, launchId?: string, role: 'launcher' | 'agy' = 'agy'): boolean {
+function isPeerProcessCommand(
+  cmd: string | null,
+  rec: ManagedInstanceRecord,
+  role: 'launcher' | 'agy' = 'agy',
+): boolean {
   if (!cmd || /transport[\\/]broker[\\/]broker\.js|\bbroker\.js\b/i.test(cmd)) {
     return false;
   }
-  if (launchId && cmd.includes(launchId)) {
+  if (rec.launchId && cmd.includes(rec.launchId)) {
     return true;
   }
   if (role === 'launcher') {
@@ -197,9 +203,18 @@ function isPeerProcessCommand(cmd: string | null, launchId?: string, role: 'laun
       cmd,
     );
   }
-  return /(?:^|[\\/\s"'])(?:agy(?:\.(?:exe|cmd|bat|mjs|js))?|fake-agy(?:-[a-z0-9]+)*(?:\.(?:mjs|ts|js))?|sig-child-agy(?:\.(?:mjs|ts|js))?|antigravity-cli)(?:[\s"'`]|$)|--agentapi|--resume/i.test(
+  if (rec.conversationId && cmd.includes(rec.conversationId)) {
+    return true;
+  }
+  const resumeMatch = /--resume(?:=|\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(cmd);
+  if (resumeMatch && rec.conversationId && resumeMatch[1].toLowerCase() !== rec.conversationId.toLowerCase()) {
+    return false;
+  }
+  const matchesAgyBin = /(?:^|[\\/\s"'])(?:agy(?:\.(?:exe|cmd|bat|mjs|js))?|fake-agy(?:-[a-z0-9]+)*(?:\.(?:mjs|ts|js))?|sig-child-agy(?:\.(?:mjs|ts|js))?|antigravity-cli)(?:[\s"'`]|$)/i.test(
     cmd,
   );
+  if (!matchesAgyBin) return false;
+  return Boolean(rec.agyStartMarker);
 }
 
 function checkManagedPeerPid(
@@ -217,7 +232,7 @@ function checkManagedPeerPid(
     return 'dead';
   }
   if (info.lookupFailed || !info.cmd) return 'unknown';
-  return isPeerProcessCommand(info.cmd, rec.launchId, role) ? 'alive' : 'dead';
+  return isPeerProcessCommand(info.cmd, rec, role) ? 'alive' : 'dead';
 }
 
 export function isExecutableFile(filePath: string): boolean {
@@ -475,13 +490,20 @@ export async function queryOnlineSessions(
   }
 }
 
-function pickAutoPeerName(online: SessionInfo[], saved: PeerRegistryRecord[]): string {
+function pickAutoPeerName(
+  online: SessionInfo[],
+  saved: PeerRegistryRecord[],
+  managed: ManagedInstanceRecord[] = [],
+): string {
   const used = new Set<string>();
   for (const s of online) {
     if (s.name) used.add(s.name);
   }
   for (const p of saved) {
     if (p.enabled && p.name) used.add(p.name);
+  }
+  for (const m of managed) {
+    if (m.name) used.add(m.name);
   }
   for (let i = 1; ; i++) {
     const candidate = `agy-${i}`;
@@ -720,19 +742,46 @@ export async function openScriptInVisibleTerminal(opts: OpenVisibleTerminalOptio
   return term.label;
 }
 
-function tryReclaimStaleLock(lockPath: string): void {
+function isLaunchLockStale(lockPath: string): boolean {
+  if (!existsSync(lockPath)) return false;
   try {
-    const [pidLine = '', tsLine = '0'] = readFileSync(lockPath, 'utf8').trim().split('\n');
+    const [pidLine = ''] = readFileSync(lockPath, 'utf8').trim().split('\n');
     const ownerPid = Number.parseInt(pidLine, 10);
-    const ts = Number.parseInt(tsLine, 10);
     if (Number.isSafeInteger(ownerPid) && ownerPid > 0) {
-      if (!isPidAlive(ownerPid)) rmSync(lockPath, { force: true });
-      return;
+      return !isPidAlive(ownerPid);
     }
-    if (!Number.isFinite(ts) || Date.now() - ts > 15_000) {
+    const st = statSync(lockPath);
+    return Date.now() - st.mtimeMs > 5_000;
+  } catch {
+    return false;
+  }
+}
+
+function tryReclaimStaleLock(lockPath: string): void {
+  const reclaimDir = `${lockPath}.reclaim`;
+  let acquired = false;
+  try {
+    mkdirSync(reclaimDir, { mode: 0o700 });
+    acquired = true;
+  } catch {
+    try {
+      if (Date.now() - statSync(reclaimDir).mtimeMs > 5_000) {
+        rmSync(reclaimDir, { recursive: true, force: true });
+      }
+    } catch {}
+    return;
+  }
+  try {
+    if (isLaunchLockStale(lockPath)) {
       rmSync(lockPath, { force: true });
     }
-  } catch {}
+  } catch {} finally {
+    if (acquired) {
+      try {
+        rmSync(reclaimDir, { recursive: true, force: true });
+      } catch {}
+    }
+  }
 }
 
 /**
@@ -748,7 +797,9 @@ export async function withLaunchLock<T>(lockPath: string, fn: () => Promise<T>, 
       writeFileSync(lockPath, `${process.pid}\n${Date.now()}\n${token}\n`, { flag: 'wx', mode: 0o600 });
       acquired = true;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const retryable = code === 'EEXIST' || (process.platform === 'win32' && (code === 'EACCES' || code === 'EPERM'));
+      if (!retryable) throw err;
       tryReclaimStaleLock(lockPath);
       if (Date.now() >= deadline) {
         throw new Error(`LAUNCH_BUSY: another peer launch is still in progress (${lockPath}).`);
@@ -1162,6 +1213,45 @@ async function launchAndAwaitWake(opts: {
     };
   }
 
+  const permissionMode = opts.extraArgs.includes('--ask-permissions') ? 'ask' : 'autonomous';
+  const pending = opts.managedInstances.find((m) => m.conversationId === opts.targetId);
+  if (pending) {
+    if (!opts.wait) {
+      return {
+        ok: true,
+        action: 'launching' as const,
+        pluginState: opts.pluginState,
+        permissionMode,
+        launchId: pending.launchId,
+        peer: {
+          id: opts.targetId,
+          ...(opts.name ? { name: opts.name } : pending.name ? { name: pending.name } : {}),
+          cwd: pending.cwd,
+          status: 'offline' as const,
+          managed: true,
+          launchId: pending.launchId,
+        },
+      };
+    }
+    const session = await waitForPeerOnline({
+      brokerEntryUrl: opts.brokerEntryUrl,
+      env: opts.env,
+      targetId: opts.targetId,
+      targetName: opts.name ?? pending.name,
+      preExistingIds: new Set(opts.onlineSessions.map((s) => s.id)),
+      instanceFile: getInstanceFilePath(opts.stateDir, pending.launchId),
+      timeoutMs: opts.timeoutMs,
+    });
+    const latest = readJsonSafe<ManagedInstanceRecord>(getInstanceFilePath(opts.stateDir, pending.launchId)) ?? pending;
+    return {
+      ok: true,
+      action: 'woken' as const,
+      pluginState: opts.pluginState,
+      permissionMode,
+      peer: toPeerItem(session, latest, opts.savedPeer),
+    };
+  }
+
   const preExistingIds = new Set(opts.onlineSessions.map((s) => s.id));
   const launched = await launchInVisibleTerminal({
     stateDir: opts.stateDir,
@@ -1176,7 +1266,6 @@ async function launchAndAwaitWake(opts: {
     env: opts.env,
   });
 
-  const permissionMode = opts.extraArgs.includes('--ask-permissions') ? 'ask' : 'autonomous';
   if (!opts.wait) {
     return {
       ok: true,
@@ -1236,7 +1325,7 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
     const savedPeers = registry.list();
     const savedById = new Map(savedPeers.map((p) => [p.conversationId, p]));
     const onlineAgySessions = onlineSessions.filter((s) => isAgySession(s, savedById));
-    const label = opts.name ?? pickAutoPeerName(onlineAgySessions, savedPeers);
+    const label = opts.name ?? pickAutoPeerName(onlineAgySessions, savedPeers, managedInstances);
 
     if (!opts.fresh) {
       const onlineMatches = onlineAgySessions.filter((s) => s.name === label);
@@ -1287,6 +1376,45 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
           savedPeer: saved,
           managedInstances,
         });
+      }
+
+      const pendingMatches = managedInstances.filter((m) => !m.conversationId && m.name === label);
+      if (pendingMatches.length > 1) {
+        throw new Error(
+          `AMBIGUOUS_PEER: multiple pending Antigravity launches share "${label}": ${pendingMatches.map((m) => m.launchId).join(', ')}. Pass --fresh.`,
+        );
+      }
+      if (pendingMatches.length === 1) {
+        const pending = pendingMatches[0];
+        const permissionMode = opts.extraArgs.includes('--ask-permissions') ? 'ask' : 'autonomous';
+        if (!opts.wait) {
+          return {
+            ok: true,
+            action: 'launching' as const,
+            pluginState,
+            permissionMode,
+            launchId: pending.launchId,
+            name: label,
+            cwd: pending.cwd,
+          };
+        }
+        const session = await waitForPeerOnline({
+          brokerEntryUrl,
+          env,
+          targetName: label,
+          preExistingIds: new Set(onlineSessions.map((s) => s.id)),
+          instanceFile: getInstanceFilePath(stateDir, pending.launchId),
+          timeoutMs: opts.timeoutMs,
+        });
+        const latest = readJsonSafe<ManagedInstanceRecord>(getInstanceFilePath(stateDir, pending.launchId)) ?? pending;
+        const saved = registry.get(session.id);
+        return {
+          ok: true,
+          action: 'spawned' as const,
+          pluginState,
+          permissionMode,
+          peer: toPeerItem(session, latest, saved),
+        };
       }
     }
 
@@ -1481,14 +1609,28 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
   name?: string;
   forcedKill: boolean;
 }> {
-  const launcherAlive = checkManagedPeerPid(inst.launcherPid, inst, 'launcher') === 'alive';
-  const agyAlive = checkManagedPeerPid(inst.agyPid, inst, 'agy') === 'alive';
+  const launcherState = checkManagedPeerPid(inst.launcherPid, inst, 'launcher');
+  const agyState = checkManagedPeerPid(inst.agyPid, inst, 'agy');
   const tracked: Array<{ pid: number; role: 'launcher' | 'agy' }> = [];
-  if (launcherAlive && inst.launcherPid) tracked.push({ pid: inst.launcherPid, role: 'launcher' });
-  if (agyAlive && inst.agyPid && inst.agyPid !== inst.launcherPid) tracked.push({ pid: inst.agyPid, role: 'agy' });
+  const unconfirmed: Array<{ pid: number; role: 'launcher' | 'agy' }> = [];
+  if (inst.launcherPid) {
+    if (launcherState === 'alive') tracked.push({ pid: inst.launcherPid, role: 'launcher' });
+    else if (launcherState === 'unknown') unconfirmed.push({ pid: inst.launcherPid, role: 'launcher' });
+  }
+  if (inst.agyPid && inst.agyPid !== inst.launcherPid) {
+    if (agyState === 'alive') tracked.push({ pid: inst.agyPid, role: 'agy' });
+    else if (agyState === 'unknown') unconfirmed.push({ pid: inst.agyPid, role: 'agy' });
+  }
+  const allCandidates = [...tracked, ...unconfirmed];
+
+  if (tracked.length === 0 && unconfirmed.length > 0) {
+    throw new Error(
+      `STOP_FAILED: managed Antigravity process (${unconfirmed.map((u) => u.pid).join(', ')}) could not be verified for termination; instance record retained.`,
+    );
+  }
 
   if (process.platform === 'win32') {
-    const primaryPid = launcherAlive ? inst.launcherPid : agyAlive ? inst.agyPid : undefined;
+    const primaryPid = launcherState === 'alive' ? inst.launcherPid : agyState === 'alive' ? inst.agyPid : undefined;
     let forcedKill = false;
     if (primaryPid) {
       forcedKill = true;
@@ -1503,14 +1645,14 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
 
     const deadline = Date.now() + 2500;
     while (Date.now() < deadline) {
-      if (tracked.every((t) => !isPidAlive(t.pid))) {
+      if (allCandidates.every((t) => !isPidAlive(t.pid))) {
         cleanupInstanceFiles(stateDir, inst);
         return { launchId: inst.launchId, id: inst.conversationId, name: inst.name, forcedKill };
       }
       await sleep(50);
     }
 
-    for (const item of tracked) {
+    for (const item of allCandidates) {
       if (checkManagedPeerPid(item.pid, inst, item.role) === 'alive') {
         forcedKill = true;
         try {
@@ -1523,10 +1665,12 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
       }
     }
     const verifyDeadline = Date.now() + 500;
-    while (Date.now() < verifyDeadline && tracked.some((t) => isPidAlive(t.pid))) {
+    while (Date.now() < verifyDeadline && allCandidates.some((t) => isPidAlive(t.pid))) {
       await sleep(50);
     }
-    const remaining = tracked.filter((t) => checkManagedPeerPid(t.pid, inst, t.role) === 'alive').map((t) => t.pid);
+    const remaining = allCandidates
+      .filter((t) => checkManagedPeerPid(t.pid, inst, t.role) !== 'dead')
+      .map((t) => t.pid);
     if (remaining.length > 0) {
       throw new Error(
         `STOP_FAILED: managed Antigravity process (${remaining.join(', ')}) did not exit; instance record retained.`,
@@ -1536,11 +1680,11 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
     return { launchId: inst.launchId, id: inst.conversationId, name: inst.name, forcedKill };
   }
 
-  if (launcherAlive && inst.launcherPid) {
+  if (launcherState === 'alive' && inst.launcherPid) {
     try {
       process.kill(inst.launcherPid, 'SIGTERM');
     } catch {}
-  } else if (agyAlive && inst.agyPid) {
+  } else if (agyState === 'alive' && inst.agyPid) {
     try {
       process.kill(inst.agyPid, 'SIGTERM');
     } catch {}
@@ -1548,7 +1692,7 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
 
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
-    if (tracked.every((t) => !isPidAlive(t.pid))) {
+    if (allCandidates.every((t) => !isPidAlive(t.pid))) {
       cleanupInstanceFiles(stateDir, inst);
       return { launchId: inst.launchId, id: inst.conversationId, name: inst.name, forcedKill: false };
     }
@@ -1556,7 +1700,7 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
   }
 
   let forcedKill = false;
-  for (const item of tracked) {
+  for (const item of allCandidates) {
     if (checkManagedPeerPid(item.pid, inst, item.role) === 'alive') {
       forcedKill = true;
       try {
@@ -1565,10 +1709,12 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
     }
   }
   const verifyDeadline = Date.now() + 500;
-  while (Date.now() < verifyDeadline && tracked.some((t) => isPidAlive(t.pid))) {
+  while (Date.now() < verifyDeadline && allCandidates.some((t) => isPidAlive(t.pid))) {
     await sleep(50);
   }
-  const remaining = tracked.filter((t) => checkManagedPeerPid(t.pid, inst, t.role) === 'alive').map((t) => t.pid);
+  const remaining = allCandidates
+    .filter((t) => checkManagedPeerPid(t.pid, inst, t.role) !== 'dead')
+    .map((t) => t.pid);
   if (remaining.length > 0) {
     throw new Error(
       `STOP_FAILED: managed Antigravity process (${remaining.join(', ')}) did not exit; instance record retained.`,

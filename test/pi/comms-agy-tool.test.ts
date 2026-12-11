@@ -29,10 +29,27 @@ const prevCliOverride = process.env.PI_COMMS_AGY_CLI_OVERRIDE;
 process.env.PI_CODING_AGENT_DIR = root;
 process.env.PI_COMMS_BROKER_DIR = join(root, 'comms');
 
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
 after(async () => {
   try {
     const pid = Number(readFileSync(join(root, 'comms', 'broker.pid'), 'utf8').trim());
-    if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGTERM');
+    if (Number.isInteger(pid) && pid > 0) {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {}
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && isPidAlive(pid)) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+    }
   } catch {}
   if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
@@ -40,8 +57,7 @@ after(async () => {
   else process.env.PI_COMMS_BROKER_DIR = prevBrokerDir;
   if (prevCliOverride === undefined) delete process.env.PI_COMMS_AGY_CLI_OVERRIDE;
   else process.env.PI_COMMS_AGY_CLI_OVERRIDE = prevCliOverride;
-  await new Promise((r) => setTimeout(r, 120));
-  rmSync(root, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test('AgyManageInput provider schemas stay flat and action validation is enforced', async () => {
