@@ -704,7 +704,7 @@ nohup bash "$1" >/dev/null 2>&1 &
       try {
         await waitFor(
           () => checkManagedPiPid(bareChild.pid, bareRec, 'shell') === 'unknown',
-          2500,
+          isWin ? 8000 : 2500,
           'bare pi process command classified unknown during grace',
         );
         await managePiPeer({ action: 'list' }, opts);

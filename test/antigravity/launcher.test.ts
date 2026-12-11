@@ -173,6 +173,46 @@ test('isPeerProcessCommand rejects mismatched --resume before substring match an
   );
   assert.equal(
     isPeerProcessCommand(
+      `cat --arg agy launch-1 ${expectedId}`,
+      { launchId: 'launch-1', conversationId: expectedId, cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      'node -e "console.log(\'agy launch-1\')"',
+      { launchId: 'launch-1', conversationId: expectedId, cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      `agy --dangerously-skip-permissions -i "Please discuss --resume ${otherId}" launch-1`,
+      { launchId: 'launch-1', conversationId: expectedId, cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    true,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      `/opt/bin/agy --dangerously-skip-permissions -i /pi-comms:comms-connect Please discuss --resume ${otherId} --settings {"trustedWorkspaces":["/ws"]}`,
+      { launchId: 'launch-1', agyStartMarker: 'Fri Dec 11 10:00:00 2026', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    true,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      `cmd.exe /d /s /c ""C:\\Users\\Alice\\agy.cmd" --dangerously-skip-permissions -i /pi-comms:comms-connect --settings C:\\Users\\Alice\\launchers\\launch-1.settings.json"`,
+      { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    true,
+  );
+  assert.equal(
+    isPeerProcessCommand(
       'agy -i /pi-comms:comms-connect',
       { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
       'agy',
@@ -663,6 +703,7 @@ nohup bash "$1" >/dev/null 2>&1 &
         TMP: winCmdTmpDir,
         TEMP: winCmdTmpDir,
         TMPDIR: winCmdTmpDir,
+        TSX_DISABLE_CACHE: '1',
         PI_COMMS_AGY_BIN: dummyAgyCmd,
         PI_COMMS_AGY_SETTINGS_JSON: '{"trustedWorkspaces":["C:\\\\ws"]}',
       };

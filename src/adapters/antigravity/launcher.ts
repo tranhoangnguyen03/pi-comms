@@ -189,6 +189,181 @@ export function readProcessCommand(pid: number): string | null {
   return inspectProcess(pid).cmd;
 }
 
+interface CmdToken {
+  value: string;
+  quoted: boolean;
+}
+
+const AGY_VALUE_FLAGS = new Set([
+  '-i',
+  '--prompt-interactive',
+  '-p',
+  '--print',
+  '--prompt',
+  '--settings',
+  '--model',
+  '--mode',
+  '--effort',
+  '--add-dir',
+  '--agent',
+  '--project',
+  '--output-format',
+  '--input-format',
+  '--json-schema',
+  '--log-file',
+  '--print-timeout',
+]);
+
+function splitCommandTokens(rawCmd: string): CmdToken[] {
+  const tokens: CmdToken[] = [];
+  let i = 0;
+  const len = rawCmd.length;
+  while (i < len) {
+    while (i < len && /\s/.test(rawCmd[i])) i++;
+    if (i >= len) break;
+    let value = '';
+    let quoted = false;
+    let quoteChar: '"' | "'" | null = null;
+    while (i < len) {
+      const ch = rawCmd[i];
+      if (quoteChar) {
+        if (ch === '\\' && quoteChar === '"' && i + 1 < len && (rawCmd[i + 1] === '"' || rawCmd[i + 1] === '\\')) {
+          value += rawCmd[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === quoteChar) {
+          quoteChar = null;
+          i++;
+          continue;
+        }
+        value += ch;
+        i++;
+      } else {
+        if (/\s/.test(ch)) break;
+        if (ch === '"' || ch === "'") {
+          quoted = true;
+          quoteChar = ch;
+          i++;
+          continue;
+        }
+        value += ch;
+        i++;
+      }
+    }
+    tokens.push({ value, quoted });
+  }
+  return tokens;
+}
+
+function unwrapWinCmdSubcommand(rawCmd: string): string {
+  const m = /^\s*(?:"[^"]*[/\\]?cmd(?:\.exe)?"|cmd(?:\.exe)?)\s+(?:\/[a-z]\s+)*\/[ck]\s+([\s\S]+)$/i.exec(rawCmd);
+  if (!m) return rawCmd;
+  let inner = m[1].trim();
+  if (inner.length >= 2 && inner.startsWith('"') && inner.endsWith('"')) {
+    inner = inner.slice(1, -1);
+  }
+  return inner;
+}
+
+function baseFilename(tokenPath: string): string {
+  const parts = tokenPath.split(/[\\/]/);
+  return (parts[parts.length - 1] || '').toLowerCase();
+}
+
+function extractTargetInvocation(rawCmd: string): { target: string; args: CmdToken[] } | null {
+  const tokens = splitCommandTokens(unwrapWinCmdSubcommand(rawCmd));
+  if (tokens.length === 0) return null;
+  let idx = 0;
+  const execBase = baseFilename(tokens[0].value);
+  if (/^(?:node|nodejs|tsx|bun)(?:\.exe)?$/i.test(execBase)) {
+    idx = 1;
+    const runnerValueFlags = new Set(['-r', '--require', '--import', '--loader', '--conditions', '-C', '--env-file']);
+    while (idx < tokens.length && tokens[idx].value.startsWith('-')) {
+      const flag = tokens[idx].value;
+      if (flag === '--') {
+        idx++;
+        break;
+      }
+      if (
+        flag === '-e' ||
+        flag === '--eval' ||
+        flag === '-p' ||
+        flag === '--print' ||
+        flag === '--version' ||
+        flag === '-v' ||
+        flag === '--help' ||
+        flag === '-h'
+      ) {
+        return null;
+      }
+      if (runnerValueFlags.has(flag)) {
+        idx += 2;
+        continue;
+      }
+      idx++;
+    }
+  } else if (/^(?:bash|sh|zsh|dash)(?:\.exe)?$/i.test(execBase)) {
+    idx = 1;
+    const shellValueFlags = new Set(['--rcfile', '--init-file', '-o', '+o']);
+    while (idx < tokens.length && tokens[idx].value.startsWith('-')) {
+      const flag = tokens[idx].value;
+      if (flag === '--') {
+        idx++;
+        break;
+      }
+      if (flag === '-c' || flag === '-lc' || /^-[^-]*c/.test(flag)) {
+        return null;
+      }
+      if (shellValueFlags.has(flag)) {
+        idx += 2;
+        continue;
+      }
+      idx++;
+    }
+  }
+  if (idx >= tokens.length) return null;
+  return { target: tokens[idx].value, args: tokens.slice(idx + 1) };
+}
+
+function findExplicitResumeId(args: CmdToken[]): string | null {
+  for (let i = 0; i < args.length; i++) {
+    const v = args[i].value;
+    const eq = /^(?:--resume|--conversation|-r)=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(v);
+    if (eq) return eq[1];
+    if (v === '--resume' || v === '--conversation' || v === '-r') {
+      const next = args[i + 1]?.value;
+      if (next && UUID_RE.test(next)) return next;
+      i++;
+      continue;
+    }
+    if (AGY_VALUE_FLAGS.has(v)) {
+      if (
+        (v === '-i' || v === '--prompt-interactive') &&
+        i + 1 < args.length &&
+        !args[i + 1].quoted &&
+        args[i + 1].value.startsWith('/pi-comms:comms-connect')
+      ) {
+        let j = i + 2;
+        let settingsIdx = -1;
+        while (j < args.length) {
+          if (args[j].value === '--settings' || args[j].value.startsWith('--settings=')) {
+            settingsIdx = j;
+            break;
+          }
+          j++;
+        }
+        if (settingsIdx >= 0) {
+          i = settingsIdx - 1;
+          continue;
+        }
+      }
+      i++;
+    }
+  }
+  return null;
+}
+
 export function isPeerProcessCommand(
   cmd: string | null,
   rec: ManagedInstanceRecord,
@@ -197,28 +372,26 @@ export function isPeerProcessCommand(
   if (!cmd || /transport[\\/]broker[\\/]broker\.js|\bbroker\.js\b/i.test(cmd)) {
     return false;
   }
+  const inv = extractTargetInvocation(cmd);
+  if (!inv) return false;
   if (role === 'launcher') {
-    if (rec.launchId && cmd.includes(rec.launchId)) {
-      return true;
-    }
-    return /(?:^|[\\/\s"'])(?:pi-comms-agy(?:\.(?:cmd|bat|exe|js|mjs))?|antigravity[\\/]cli\.(?:js|ts))(?:[\s"'`]|$)/i.test(
-      cmd,
+    return /(?:^|[\\/])(?:pi-comms-agy(?:\.(?:cmd|bat|exe|js|mjs))?|antigravity[\\/]cli\.(?:js|ts))$/i.test(
+      inv.target,
     );
   }
-  const matchesAgyBin = /(?:^|[\\/\s"'])(?:agy(?:\.(?:exe|cmd|bat|mjs|js))?|fake-agy(?:-[a-z0-9]+)*(?:\.(?:mjs|ts|js))?|sig-child-agy(?:\.(?:mjs|ts|js))?|antigravity-cli)(?:[\s"'`]|$)/i.test(
-    cmd,
+  const isAgyTarget = /(?:^|[\\/])(?:agy(?:\.(?:exe|cmd|bat|mjs|js))?|fake-agy(?:-[a-z0-9]+)*(?:\.(?:mjs|ts|js))?|sig-child-agy(?:\.(?:mjs|ts|js))?|antigravity-cli)$/i.test(
+    inv.target,
   );
-  if (!matchesAgyBin) return false;
-  const resumeMatch = /(?:^|\s)(?:--resume|--conversation|-r)(?:=|\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(
-    cmd,
-  );
-  if (resumeMatch && (!rec.conversationId || resumeMatch[1].toLowerCase() !== rec.conversationId.toLowerCase())) {
+  if (!isAgyTarget) return false;
+  const resumeId = findExplicitResumeId(inv.args);
+  if (resumeId && (!rec.conversationId || resumeId.toLowerCase() !== rec.conversationId.toLowerCase())) {
     return false;
   }
-  if (rec.launchId && cmd.includes(rec.launchId)) {
+  const rawArgs = inv.args.map((a) => a.value).join(' ');
+  if (rec.launchId && rawArgs.includes(rec.launchId)) {
     return true;
   }
-  if (rec.conversationId && cmd.includes(rec.conversationId)) {
+  if (rec.conversationId && rawArgs.includes(rec.conversationId)) {
     return true;
   }
   return Boolean(rec.agyStartMarker);
@@ -1683,7 +1856,11 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
   const allCandidates = [...tracked, ...unconfirmed];
 
   if (tracked.length === 0 && unconfirmed.length > 0) {
-    if (cancelWritten) rmSync(cancelFile, { force: true });
+    if (cancelWritten) {
+      try {
+        rmSync(cancelFile, { force: true });
+      } catch {}
+    }
     throw new Error(
       `STOP_FAILED: managed Antigravity process (${unconfirmed.map((u) => u.pid).join(', ')}) could not be verified for termination; instance record retained.`,
     );
