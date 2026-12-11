@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -50,7 +51,7 @@ process.env.PI_COMMS_BROKER_DIR = brokerDir;
 const [
   { IntercomClient },
   { connect },
-  { buildTrustedWorkspaceSettingsArg, isPeerProcessCommand, isPidAlive },
+  { buildTrustedWorkspaceSettingsArg, checkManagedPeerPid, isPeerProcessCommand, isPidAlive },
   { pathsEqual, resolveWinSpawnSpec },
 ] = await Promise.all([
   import('../../src/transport/broker/client.ts'),
@@ -197,16 +198,146 @@ test('isPeerProcessCommand rejects mismatched --resume before substring match an
   );
   assert.equal(
     isPeerProcessCommand(
+      'agy -i /pi-comms:comms-connect',
+      {
+        launchId: 'launch-1',
+        conversationId: expectedId,
+        cwd: wsDir,
+        startedAt: new Date().toISOString(),
+      },
+      'agy',
+      [
+        '/opt/bin/agy',
+        '--dangerously-skip-permissions',
+        '-i',
+        `/pi-comms:comms-connect\n\nPlease discuss --resume ${otherId}`,
+        '--settings',
+        '{"trustedWorkspaces":["/ws"]}',
+      ],
+    ),
+    false, // without agyStartMarker/launchId/conversationId in args, needs_marker returns false on direct check
+  );
+  assert.equal(
+    isPeerProcessCommand(
       `/opt/bin/agy --dangerously-skip-permissions -i /pi-comms:comms-connect Please discuss --resume ${otherId} --settings {"trustedWorkspaces":["/ws"]}`,
+      {
+        launchId: 'launch-1',
+        agyStartMarker: 'Fri Dec 11 10:00:00 2026',
+        cwd: wsDir,
+        startedAt: new Date().toISOString(),
+      },
+      'agy',
+      [
+        '/opt/bin/agy',
+        '--dangerously-skip-permissions',
+        '-i',
+        `/pi-comms:comms-connect\n\nPlease discuss --resume ${otherId}`,
+        '--settings',
+        '{"trustedWorkspaces":["/ws"]}',
+      ],
+    ),
+    true,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      `/opt/bin/agy -i /pi-comms:comms-connect --resume ${otherId} --settings launch-1.json`,
       { launchId: 'launch-1', agyStartMarker: 'Fri Dec 11 10:00:00 2026', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      `/opt/bin/agy --dangerously-skip-permissions -i /pi-comms:comms-connect Don't stop --settings {"trustedWorkspaces":["/ws"]} --resume ${otherId}`,
+      { launchId: 'launch-1', agyStartMarker: 'Fri Dec 11 10:00:00 2026', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      'agy -i "inspect broker.js" launch-1',
+      { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
       'agy',
     ),
     true,
   );
   assert.equal(
     isPeerProcessCommand(
+      'node /path/to/transport/broker/broker.js launch-1',
+      { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      'node --eval=0 agy launch-1',
+      { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      '"C:\\tools\\othercmd.exe" /c agy launch-1',
+      { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
       `cmd.exe /d /s /c ""C:\\Users\\Alice\\agy.cmd" --dangerously-skip-permissions -i /pi-comms:comms-connect --settings C:\\Users\\Alice\\launchers\\launch-1.settings.json"`,
       { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    true,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      `C:\\Windows\\system32\\cmd.exe /d /s /c ""C:\\Users\\Alice\\agy.cmd" --dangerously-skip-permissions -i /pi-comms:comms-connect --settings C:\\Users\\Alice\\launchers\\launch-1.settings.json"`,
+      { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    true,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      `cmd.exe /c "C:\\Users\\Alice\\agy.cmd" "--resume=${expectedId}"`,
+      { launchId: 'launch-1', conversationId: expectedId, cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    true,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      `/Users/Alice Smith/.local/bin/agy --resume ${expectedId}`,
+      { launchId: 'launch-1', conversationId: expectedId, cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    true,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      'node /Users/Alice Smith/proj/dist/antigravity/cli.js --name=peer-1',
+      { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
+      'launcher',
+    ),
+    true,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      '/bin/cat foo/agy launch-1',
+      { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      `/usr/bin/env bash /tmp/bin/fake-agy --dangerously-skip-permissions -i /pi-comms:comms-connect`,
+      { launchId: 'launch-1', agyStartMarker: 'Fri Dec 11 10:00:00 2026', cwd: wsDir, startedAt: new Date().toISOString() },
       'agy',
     ),
     true,
@@ -229,6 +360,47 @@ test('isPeerProcessCommand rejects mismatched --resume before substring match an
   );
   assert.equal(winSpec.windowsVerbatimArguments, true);
   assert.match(winSpec.args.join(' '), /test\.settings\.json/);
+});
+
+test('checkManagedPeerPid keeps pre-marker agy process unknown during startup grace and dead after grace', async () => {
+  const isWin = process.platform === 'win32';
+  const graceDir = join(shortRoot, 'grace-agy-bin');
+  mkdirSync(graceDir, { recursive: true });
+  const graceAgyBin = join(graceDir, isWin ? 'agy.exe' : 'agy');
+  let graceLinked = false;
+  try {
+    symlinkSync(process.execPath, graceAgyBin);
+    graceLinked = true;
+  } catch {
+    try {
+      linkSync(process.execPath, graceAgyBin);
+      graceLinked = true;
+    } catch {}
+  }
+  if (!graceLinked) return;
+
+  const graceChild = spawn(graceAgyBin, [], { stdio: ['pipe', 'ignore', 'ignore'] });
+  graceChild.stdin!.write('setInterval(() => {}, 1000);\n');
+  assert.ok(graceChild.pid);
+  const rec = {
+    launchId: randomUUID(),
+    cwd: wsDir,
+    agyPid: graceChild.pid,
+    startedAt: new Date().toISOString(),
+  };
+  try {
+    await waitFor(
+      () => checkManagedPeerPid(graceChild.pid, rec, 'agy') === 'unknown',
+      isWin ? 8000 : 2500,
+      'pre-marker agy classified unknown during grace',
+    );
+    assert.equal(checkManagedPeerPid(graceChild.pid, rec, 'agy', Date.now() + 20_000), 'dead');
+  } finally {
+    try {
+      graceChild.stdin!.end();
+      process.kill(graceChild.pid, 'SIGKILL');
+    } catch {}
+  }
 });
 
 test('cli.ts forwards SIGTERM to child agy and cleans instance files without leaving orphans', { skip: process.platform === 'win32' }, async () => {

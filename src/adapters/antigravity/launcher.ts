@@ -56,6 +56,7 @@ export type PidCheckState = 'alive' | 'dead' | 'unknown';
 export interface ProcessInspection {
   alive: boolean;
   cmd: string | null;
+  argv?: string[] | null;
   startMarker: string | null;
   lookupFailed: boolean;
 }
@@ -120,12 +121,14 @@ export function inspectProcess(pid: number): ProcessInspection {
   }
   if (process.platform === 'linux') {
     try {
-      const cmd = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0+/g, ' ').trim() || null;
+      const rawCmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+      const argv = rawCmdline.split('\0').filter((s) => s.length > 0);
+      const cmd = argv.join(' ').trim() || null;
       const statRaw = readFileSync(`/proc/${pid}/stat`, 'utf8');
       const rparen = statRaw.lastIndexOf(')');
       const after = rparen >= 0 ? statRaw.slice(rparen + 2).trim().split(/\s+/) : [];
       const startMarker = after[19]?.trim() || null;
-      return { alive: true, cmd, startMarker, lookupFailed: cmd === null };
+      return { alive: true, cmd, argv: argv.length > 0 ? argv : null, startMarker, lookupFailed: cmd === null };
     } catch {
       return isPidAlive(pid)
         ? { alive: true, cmd: null, startMarker: null, lookupFailed: true }
@@ -215,52 +218,92 @@ const AGY_VALUE_FLAGS = new Set([
 ]);
 
 function splitCommandTokens(rawCmd: string): CmdToken[] {
-  const tokens: CmdToken[] = [];
-  let i = 0;
-  const len = rawCmd.length;
-  while (i < len) {
-    while (i < len && /\s/.test(rawCmd[i])) i++;
-    if (i >= len) break;
-    let value = '';
-    let quoted = false;
-    let quoteChar: '"' | "'" | null = null;
+  const literalIndices = new Set<number>();
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const tokens: CmdToken[] = [];
+    let i = 0;
+    const len = rawCmd.length;
+    let unclosedIdx = -1;
     while (i < len) {
-      const ch = rawCmd[i];
-      if (quoteChar) {
-        if (ch === '\\' && quoteChar === '"' && i + 1 < len && (rawCmd[i + 1] === '"' || rawCmd[i + 1] === '\\')) {
-          value += rawCmd[i + 1];
-          i += 2;
-          continue;
-        }
-        if (ch === quoteChar) {
-          quoteChar = null;
+      while (i < len && /\s/.test(rawCmd[i])) i++;
+      if (i >= len) break;
+      let value = '';
+      let quoted = false;
+      let quoteChar: '"' | "'" | null = null;
+      let quoteStart = -1;
+      while (i < len) {
+        const ch = rawCmd[i];
+        if (quoteChar) {
+          if (ch === '\\' && quoteChar === '"' && i + 1 < len && (rawCmd[i + 1] === '"' || rawCmd[i + 1] === '\\')) {
+            value += rawCmd[i + 1];
+            i += 2;
+            continue;
+          }
+          if (ch === quoteChar) {
+            quoteChar = null;
+            quoteStart = -1;
+            i++;
+            continue;
+          }
+          value += ch;
           i++;
-          continue;
-        }
-        value += ch;
-        i++;
-      } else {
-        if (/\s/.test(ch)) break;
-        if (ch === '"' || ch === "'") {
-          quoted = true;
-          quoteChar = ch;
+        } else {
+          if (/\s/.test(ch)) break;
+          const isMidWordApostrophe = ch === "'" && i > 0 && /[A-Za-z0-9]/.test(rawCmd[i - 1]);
+          if (!literalIndices.has(i) && !isMidWordApostrophe && (ch === '"' || ch === "'")) {
+            quoted = true;
+            quoteChar = ch;
+            quoteStart = i;
+            i++;
+            continue;
+          }
+          value += ch;
           i++;
-          continue;
         }
-        value += ch;
-        i++;
       }
+      if (quoteChar !== null && quoteStart >= 0) {
+        unclosedIdx = quoteStart;
+        break;
+      }
+      tokens.push({ value, quoted });
     }
-    tokens.push({ value, quoted });
+    if (unclosedIdx < 0) return tokens;
+    literalIndices.add(unclosedIdx);
   }
-  return tokens;
+  return rawCmd
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((value) => ({ value, quoted: false }));
 }
 
 function unwrapWinCmdSubcommand(rawCmd: string): string {
-  const m = /^\s*(?:"[^"]*[/\\]?cmd(?:\.exe)?"|cmd(?:\.exe)?)\s+(?:\/[a-z]\s+)*\/[ck]\s+([\s\S]+)$/i.exec(rawCmd);
-  if (!m) return rawCmd;
-  let inner = m[1].trim();
-  if (inner.length >= 2 && inner.startsWith('"') && inner.endsWith('"')) {
+  const trimmed = rawCmd.trimStart();
+  let cmdToken: string;
+  let restStart: number;
+  if (trimmed.startsWith('"')) {
+    const closeIdx = trimmed.indexOf('"', 1);
+    if (closeIdx < 0) return rawCmd;
+    cmdToken = trimmed.slice(1, closeIdx);
+    restStart = closeIdx + 1;
+  } else {
+    const m = /^([^\s"]+)/.exec(trimmed);
+    if (!m) return rawCmd;
+    cmdToken = m[1];
+    restStart = m[1].length;
+  }
+  const base = baseFilename(cmdToken);
+  if (base !== 'cmd' && base !== 'cmd.exe') return rawCmd;
+  const rest = trimmed.slice(restStart);
+  const subMatch = /^(?:\s+\/[a-z](?::[^\s]+)?)*\s+\/[ck]\s+([\s\S]+)$/i.exec(rest);
+  if (!subMatch) return rawCmd;
+  let inner = subMatch[1].trim();
+  if (
+    inner.length >= 2 &&
+    inner.startsWith('"') &&
+    inner.endsWith('"') &&
+    (inner.startsWith('""') || inner.indexOf('"', 1) === inner.length - 1)
+  ) {
     inner = inner.slice(1, -1);
   }
   return inner;
@@ -271,30 +314,86 @@ function baseFilename(tokenPath: string): string {
   return (parts[parts.length - 1] || '').toLowerCase();
 }
 
-function extractTargetInvocation(rawCmd: string): { target: string; args: CmdToken[] } | null {
-  const tokens = splitCommandTokens(unwrapWinCmdSubcommand(rawCmd));
+const LAUNCHER_TARGET_RE = /(?:^|[\\/])(?:pi-comms-agy(?:\.(?:cmd|bat|exe|js|mjs))?|antigravity[\\/]cli\.(?:js|ts))$/i;
+const AGY_TARGET_RE = /(?:^|[\\/])(?:agy(?:\.(?:exe|cmd|bat|mjs|js))?|fake-agy(?:-[a-z0-9]+)*(?:\.(?:mjs|ts|js))?|sig-child-agy(?:\.(?:mjs|ts|js))?|antigravity-cli)$/i;
+
+function extractTargetInvocation(
+  rawCmd: string,
+  role: 'launcher' | 'agy',
+  argv?: string[] | null,
+): { target: string; args: CmdToken[] } | null {
+  const hasExplicitArgv = Boolean(argv && argv.length > 0);
+  const tokens: CmdToken[] = hasExplicitArgv
+    ? argv!.map((value) => ({ value, quoted: true }))
+    : splitCommandTokens(unwrapWinCmdSubcommand(rawCmd));
   if (tokens.length === 0) return null;
   let idx = 0;
-  const execBase = baseFilename(tokens[0].value);
+  const envValueFlags = new Set(['-u', '--unset', '-C', '--chdir']);
+  while (idx < tokens.length && /^env(?:\.exe)?$/i.test(baseFilename(tokens[idx].value))) {
+    idx++;
+    while (idx < tokens.length) {
+      const t = tokens[idx].value;
+      if (t === '--') {
+        idx++;
+        break;
+      }
+      if (t.startsWith('-')) {
+        const eqIdx = t.indexOf('=');
+        const flagName = eqIdx >= 0 ? t.slice(0, eqIdx) : t;
+        if (flagName === '-S' || flagName === '--split-string' || /^-[^-]*S/.test(flagName)) {
+          return null;
+        }
+        if (envValueFlags.has(t)) {
+          idx += 2;
+          continue;
+        }
+        idx++;
+        continue;
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
+        idx++;
+        continue;
+      }
+      break;
+    }
+  }
+  if (idx >= tokens.length) return null;
+  const execBase = baseFilename(tokens[idx].value);
   if (/^(?:node|nodejs|tsx|bun)(?:\.exe)?$/i.test(execBase)) {
-    idx = 1;
-    const runnerValueFlags = new Set(['-r', '--require', '--import', '--loader', '--conditions', '-C', '--env-file']);
+    idx++;
+    const runnerValueFlags = new Set([
+      '-r',
+      '--require',
+      '--import',
+      '--loader',
+      '--conditions',
+      '-C',
+      '--env-file',
+      '--watch-path',
+    ]);
+    const disallowedNodeFlags = new Set([
+      '-e',
+      '--eval',
+      '-p',
+      '--print',
+      '-c',
+      '--check',
+      '-i',
+      '--interactive',
+      '-v',
+      '--version',
+      '-h',
+      '--help',
+    ]);
     while (idx < tokens.length && tokens[idx].value.startsWith('-')) {
       const flag = tokens[idx].value;
       if (flag === '--') {
         idx++;
         break;
       }
-      if (
-        flag === '-e' ||
-        flag === '--eval' ||
-        flag === '-p' ||
-        flag === '--print' ||
-        flag === '--version' ||
-        flag === '-v' ||
-        flag === '--help' ||
-        flag === '-h'
-      ) {
+      const eqIdx = flag.indexOf('=');
+      const flagName = eqIdx >= 0 ? flag.slice(0, eqIdx) : flag;
+      if (disallowedNodeFlags.has(flagName) || /^-[^-]*[epcivh]/.test(flagName)) {
         return null;
       }
       if (runnerValueFlags.has(flag)) {
@@ -304,7 +403,7 @@ function extractTargetInvocation(rawCmd: string): { target: string; args: CmdTok
       idx++;
     }
   } else if (/^(?:bash|sh|zsh|dash)(?:\.exe)?$/i.test(execBase)) {
-    idx = 1;
+    idx++;
     const shellValueFlags = new Set(['--rcfile', '--init-file', '-o', '+o']);
     while (idx < tokens.length && tokens[idx].value.startsWith('-')) {
       const flag = tokens[idx].value;
@@ -312,7 +411,9 @@ function extractTargetInvocation(rawCmd: string): { target: string; args: CmdTok
         idx++;
         break;
       }
-      if (flag === '-c' || flag === '-lc' || /^-[^-]*c/.test(flag)) {
+      const eqIdx = flag.indexOf('=');
+      const flagName = eqIdx >= 0 ? flag.slice(0, eqIdx) : flag;
+      if (flagName === '-c' || flagName === '--command' || flagName === '-s' || /^-[^-]*[cs]/.test(flagName)) {
         return null;
       }
       if (shellValueFlags.has(flag)) {
@@ -323,6 +424,29 @@ function extractTargetInvocation(rawCmd: string): { target: string; args: CmdTok
     }
   }
   if (idx >= tokens.length) return null;
+
+  const targetPredicate = role === 'launcher' ? LAUNCHER_TARGET_RE : AGY_TARGET_RE;
+  if (
+    !hasExplicitArgv &&
+    !targetPredicate.test(tokens[idx].value) &&
+    !tokens[idx].quoted &&
+    /^(?:[./\\]|[A-Za-z]:[\\/])/.test(tokens[idx].value) &&
+    !existsSync(tokens[idx].value)
+  ) {
+    let joined = tokens[idx].value;
+    const maxEnd = Math.min(tokens.length, idx + 7);
+    for (let k = idx + 1; k < maxEnd; k++) {
+      const part = tokens[k];
+      if (part.quoted || !part.value || part.value.startsWith('-') || /^(?:\/|[A-Za-z]:[\\/])/.test(part.value)) {
+        break;
+      }
+      joined = `${joined} ${part.value}`;
+      if (targetPredicate.test(joined)) {
+        return { target: joined, args: tokens.slice(k + 1) };
+      }
+    }
+  }
+
   return { target: tokens[idx].value, args: tokens.slice(idx + 1) };
 }
 
@@ -338,69 +462,58 @@ function findExplicitResumeId(args: CmdToken[]): string | null {
       continue;
     }
     if (AGY_VALUE_FLAGS.has(v)) {
-      if (
-        (v === '-i' || v === '--prompt-interactive') &&
-        i + 1 < args.length &&
-        !args[i + 1].quoted &&
-        args[i + 1].value.startsWith('/pi-comms:comms-connect')
-      ) {
-        let j = i + 2;
-        let settingsIdx = -1;
-        while (j < args.length) {
-          if (args[j].value === '--settings' || args[j].value.startsWith('--settings=')) {
-            settingsIdx = j;
-            break;
-          }
-          j++;
-        }
-        if (settingsIdx >= 0) {
-          i = settingsIdx - 1;
-          continue;
-        }
-      }
       i++;
     }
   }
   return null;
 }
 
+function matchPeerProcessCommand(
+  cmd: string | null,
+  rec: ManagedInstanceRecord,
+  role: 'launcher' | 'agy' = 'agy',
+  argv?: string[] | null,
+): 'matched' | 'needs_marker' | 'mismatch' {
+  if (!cmd && !(argv && argv.length > 0)) {
+    return 'mismatch';
+  }
+  const inv = extractTargetInvocation(cmd ?? '', role, argv);
+  if (!inv) return 'mismatch';
+  if (/(?:^|[\\/])broker\.js$/i.test(inv.target)) {
+    return 'mismatch';
+  }
+  if (role === 'launcher') {
+    return LAUNCHER_TARGET_RE.test(inv.target) ? 'matched' : 'mismatch';
+  }
+  if (!AGY_TARGET_RE.test(inv.target)) return 'mismatch';
+  const resumeId = findExplicitResumeId(inv.args);
+  if (resumeId && (!rec.conversationId || resumeId.toLowerCase() !== rec.conversationId.toLowerCase())) {
+    return 'mismatch';
+  }
+  const rawArgs = inv.args.map((a) => a.value).join(' ');
+  if (rec.launchId && rawArgs.includes(rec.launchId)) {
+    return 'matched';
+  }
+  if (rec.conversationId && rawArgs.includes(rec.conversationId)) {
+    return 'matched';
+  }
+  return rec.agyStartMarker ? 'matched' : 'needs_marker';
+}
+
 export function isPeerProcessCommand(
   cmd: string | null,
   rec: ManagedInstanceRecord,
   role: 'launcher' | 'agy' = 'agy',
+  argv?: string[] | null,
 ): boolean {
-  if (!cmd || /transport[\\/]broker[\\/]broker\.js|\bbroker\.js\b/i.test(cmd)) {
-    return false;
-  }
-  const inv = extractTargetInvocation(cmd);
-  if (!inv) return false;
-  if (role === 'launcher') {
-    return /(?:^|[\\/])(?:pi-comms-agy(?:\.(?:cmd|bat|exe|js|mjs))?|antigravity[\\/]cli\.(?:js|ts))$/i.test(
-      inv.target,
-    );
-  }
-  const isAgyTarget = /(?:^|[\\/])(?:agy(?:\.(?:exe|cmd|bat|mjs|js))?|fake-agy(?:-[a-z0-9]+)*(?:\.(?:mjs|ts|js))?|sig-child-agy(?:\.(?:mjs|ts|js))?|antigravity-cli)$/i.test(
-    inv.target,
-  );
-  if (!isAgyTarget) return false;
-  const resumeId = findExplicitResumeId(inv.args);
-  if (resumeId && (!rec.conversationId || resumeId.toLowerCase() !== rec.conversationId.toLowerCase())) {
-    return false;
-  }
-  const rawArgs = inv.args.map((a) => a.value).join(' ');
-  if (rec.launchId && rawArgs.includes(rec.launchId)) {
-    return true;
-  }
-  if (rec.conversationId && rawArgs.includes(rec.conversationId)) {
-    return true;
-  }
-  return Boolean(rec.agyStartMarker);
+  return matchPeerProcessCommand(cmd, rec, role, argv) === 'matched';
 }
 
-function checkManagedPeerPid(
+export function checkManagedPeerPid(
   pid: number | undefined,
   rec: ManagedInstanceRecord,
   role: 'launcher' | 'agy',
+  now = Date.now(),
 ): PidCheckState {
   if (typeof pid !== 'number' || pid <= 1 || pid === process.pid) {
     return 'dead';
@@ -411,8 +524,16 @@ function checkManagedPeerPid(
   if (expectedStart && info.startMarker && info.startMarker !== expectedStart) {
     return 'dead';
   }
-  if (info.lookupFailed || !info.cmd) return 'unknown';
-  return isPeerProcessCommand(info.cmd, rec, role) ? 'alive' : 'dead';
+  if (info.lookupFailed || (!info.cmd && !(info.argv && info.argv.length > 0))) return 'unknown';
+  const matched = matchPeerProcessCommand(info.cmd, rec, role, info.argv);
+  if (matched === 'matched') return 'alive';
+  if (matched === 'needs_marker') {
+    const started = Date.parse(rec.startedAt);
+    if (!Number.isNaN(started) && now - started < NEW_INSTANCE_GRACE_MS) {
+      return 'unknown';
+    }
+  }
+  return 'dead';
 }
 
 export function isExecutableFile(filePath: string): boolean {
@@ -600,8 +721,8 @@ export function readManagedInstances(stateDir: string): ManagedInstanceRecord[] 
 }
 
 function isManagedInstanceLive(rec: ManagedInstanceRecord, now = Date.now()): boolean {
-  const agyState = checkManagedPeerPid(rec.agyPid, rec, 'agy');
-  const launcherState = checkManagedPeerPid(rec.launcherPid, rec, 'launcher');
+  const agyState = checkManagedPeerPid(rec.agyPid, rec, 'agy', now);
+  const launcherState = checkManagedPeerPid(rec.launcherPid, rec, 'launcher', now);
   if (agyState !== 'dead' || launcherState !== 'dead') {
     return true;
   }
