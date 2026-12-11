@@ -78,7 +78,7 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on macOS or Linux. Even
    Ensure `~/.local/bin` is on your `PATH`. Avoid mixing `pi install npm:pi-comms` with a separate global `npm install -g pi-comms` so both harnesses run the same version.
 2. **Broker discovery:** Both Pi and Antigravity default to `~/.pi/agent/comms/broker.sock` automatically. If you run separate `PI_CODING_AGENT_DIR` homes or PiG-Agent, export the same **absolute** `PI_COMMS_BROKER_DIR` in every Pi, PiG, and `agy` shell while keeping each `PI_CODING_AGENT_DIR` private.
 3. **Start and approve:**
-   - Start your Pi session (e.g. `main`) and an Antigravity peer (`pi-comms-agy --name reviewer`, or `agy` + `/pi-comms:comms-connect`).
+   - Start your Pi session (e.g. `main`) and an Antigravity peer either directly (`pi-comms-agy --name reviewer`, or `agy` + `/pi-comms:comms-connect`) **or right from Pi chat** via `comms_agy` (on macOS/Linux, ask Pi: *"Spin up an Antigravity peer named reviewer"* — it opens a visible terminal window automatically, no terminal commands needed).
    - Approving from **either** side unlocks **both** directions:
      - **Pi sends first:** Pi opens its first-contact dialog (`Allow this session` default, or `Allow & remember`) and immediately sends upon approval.
      - **Antigravity sends first:** Run `/pi-comms:comms-approve main` in Antigravity (remembered by default; `--session` optional) — or `/comms approve <agy-conv-id>` in Pi — then send.
@@ -98,7 +98,7 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on macOS or Linux. Even
 | **First send to unapproved peer** | Opens human dialog and sends immediately if approved | Returns `CONTACT_NOT_APPROVED`; human runs `/pi-comms:comms-approve`, then retry |
 | **Revoke command** | `/comms revoke [id]` (either side ends both) | `/pi-comms:comms-revoke [peer]` (either side ends both; works offline) |
 | **Pause / Resume & Requests UI** | `/comms pause`, `/comms resume`, `/comms requests`, `/comms inspect` | Not available on AGY (Pi-side only; model uses `comms_inspect`) |
-| **Agent MCP / Pi tools** | 4 tools (`comms_peers`, `comms_message`, `comms_ask`, `comms_inspect`) | 5 tools (adds `comms_status` to check `connected`/`enabled`/bootstrap) |
+| **Agent MCP / Pi tools** | 5 tools (`comms_peers`, `comms_message`, `comms_ask`, `comms_inspect`, `comms_agy`) | 5 tools (adds `comms_status` to check `connected`/`enabled`/bootstrap) |
 | **History & F12 offline mail** | Saved Pi session records + broker mailbox | `<brokerDir>/agy-state/conversations/<uuid>.jsonl` + broker mailbox |
 | **`/clear` or fork** | New ID needs its own approval | `/clear` fences old handles (`E_CONVERSATION_FENCED`); run `/pi-comms:comms-connect` + approve again |
 | **Max message payload** | `900,000` serialized bytes | `900,000` outgoing / `96 KiB` CLI injection inline (larger bodies fetched via `comms_inspect`) |
@@ -187,7 +187,7 @@ Normal contact approval, revocation, Pause (on Pi), editor-draft priority, exact
 Tool results, message inspection and expanded cards use consistent labels for transport acceptance, receiver buffering, native posting, observed saving, responses and uncertain outcomes.
 
 **Bundled agent skills:**
-- **Pi:** `/skill:pi-comms` provides on-demand coordination recipes (`comms_message` vs `comms_ask`, clarifications, late replies, Pause, and deliberate handovers). Loading the skill is optional; the four Pi tools work without it.
+- **Pi:** `/skill:pi-comms` provides on-demand coordination recipes (`comms_message` vs `comms_ask`, `comms_agy`, clarifications, late replies, Pause, and deliberate handovers). Loading the skill is optional; the five Pi tools work without it.
 - **Antigravity:** Installs `/pi-comms:comms-connect`, `/pi-comms:comms-approve`, `/pi-comms:comms-revoke`, and the `pi-comms` coordination skill inside `~/.gemini/config/plugins/pi-comms`. `/pi-comms:comms-connect` handles session opt-in and `bootstrap.mjs` credential delivery; `/pi-comms:comms-approve` and `/pi-comms:comms-revoke` are intercepted directly by the `PreInvocation` hook before the model runs.
 
 ## Contact approval and trust model
@@ -235,6 +235,10 @@ Saved Pi sessions and opted-in Antigravity conversations (`<brokerDir>/agy-state
   - `pi-comms-agy install [--copy] [--link-bin] [--force]`
   - `pi-comms-agy uninstall [--force]`
   - `pi-comms-agy list [--all]`
+  - `pi-comms-agy spawn [--name <label>] [--cwd <dir>] [--model <model>] [--fresh] [--no-wait] [--json]`
+  - `pi-comms-agy wake <name|uuid> [--cwd <dir>] [--model <model>] [--no-wait] [--json]`
+  - `pi-comms-agy stop <name|uuid> | --all [--json]`
+  - `pi-comms-agy status [--json]`
   - `pi-comms-agy [--name <label>] [--ask-permissions] [--resume | -r [name|uuid]] [-i <prompt>] [agy args...]`
 - **In-TUI slash commands:**
   - `/pi-comms:comms-connect`: opt current conversation in and run `bootstrap.mjs` into `cred.fifo`.
@@ -252,6 +256,7 @@ Saved Pi sessions and opted-in Antigravity conversations (`<brokerDir>/agy-state
 - `comms_message({respondTo, text, refs?, corrects?, structured?, report?})`: reply on a **reusable** return handle (omit `to` and `subject`). `respondTo` handles persist in saved Pi sessions and `agy-state/` journals across restarts.
 - `comms_ask({requests:[messageInput,...], timeoutSeconds?})`: 1–30 independent requests in parallel. Wait clock (`0.1–600s`, default `60s`) starts per item after acceptance (excluding Pi approval dialog time). Returns first linked reply, timeout, or local ending per item.
 - `comms_inspect({}| {requests} | {peer,cursor?} | {workRef} | {exchange,cursor?} | {message} | {queue:"self",cursor?} | {outbox:"self",cursor?})`: non-consuming runtime evidence using one selector at a time. Never exposes withheld unapproved content/handles.
+- `comms_agy({action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, timeoutSeconds?})` *(Pi only, macOS/Linux)*: open or wake visible Antigravity (`agy`) terminal windows sharing the active `pi-comms` broker (auto-installing the plugin on first use and passing session-only workspace trust), inspect online/offline saved `agy` peers, or stop managed windows.
 - `comms_status({})` *(Antigravity only)*: inspect `conversationId`, `name`, `enabled`, `connected`, `hasLiveCreds`, `busy`, `paused`, `holdReason`, `approvedPeers`, and `bootstrapCommand`.
 
 ### Provider schema recovery

@@ -1,0 +1,313 @@
+import { spawn } from 'node:child_process';
+import { accessSync, constants, existsSync, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Type, type Static } from 'typebox';
+import { validate } from '../../core/schema.ts';
+import { getAgentDirPath, getIntercomDirPath } from '../../transport/broker/paths.ts';
+
+const NonEmptyText = Type.String({ minLength: 1, pattern: '\\S' });
+
+export const AgyManageInput = Type.Object(
+  {
+    action: Type.Union(
+      [Type.Literal('spawn'), Type.Literal('wake'), Type.Literal('list'), Type.Literal('stop')],
+      {
+        description:
+          'Lifecycle action: spawn opens a visible Antigravity window (or wakes matching saved peer), wake reopens an offline saved peer, list shows online/offline Antigravity peers, stop closes managed window(s).',
+      },
+    ),
+    name: Type.Optional(
+      Type.String({
+        ...NonEmptyText,
+        description: 'Friendly peer name for spawn (auto-generates agy-1, agy-2, ... if omitted).',
+      }),
+    ),
+    target: Type.Optional(
+      Type.String({
+        ...NonEmptyText,
+        description: 'Saved peer name or conversation UUID for wake or stop.',
+      }),
+    ),
+    all: Type.Optional(
+      Type.Boolean({
+        description: 'For stop: stop all currently managed Antigravity peer windows.',
+      }),
+    ),
+    cwd: Type.Optional(
+      Type.String({
+        ...NonEmptyText,
+        description: 'Workspace folder for spawn or wake (defaults to this Pi session workspace).',
+      }),
+    ),
+    model: Type.Optional(
+      Type.String({
+        ...NonEmptyText,
+        description: 'Optional Antigravity model ID override for spawn or wake.',
+      }),
+    ),
+    fresh: Type.Optional(
+      Type.Boolean({
+        description: 'For spawn: open a brand-new Antigravity conversation even if a saved offline peer uses that name.',
+      }),
+    ),
+    timeoutSeconds: Type.Optional(
+      Type.Number({
+        minimum: 5,
+        maximum: 180,
+        description: 'Seconds to wait for the spawned or woken peer to join pi-comms (default 60).',
+      }),
+    ),
+  },
+  { additionalProperties: false },
+);
+
+export type AgyManageInput = Static<typeof AgyManageInput>;
+
+export function validateAgyManageInput(input: AgyManageInput): void {
+  validate(AgyManageInput, input);
+  if (input.action === 'wake' && !input.target) {
+    throw new Error('INVALID_INPUT: action "wake" requires "target" (peer name or conversation UUID).');
+  }
+  if (input.action === 'stop' && !input.target && !input.all) {
+    throw new Error('INVALID_INPUT: action "stop" requires "target" or all: true.');
+  }
+  if (input.action === 'stop' && input.target && input.all) {
+    throw new Error('INVALID_INPUT: action "stop" accepts either "target" or all: true, not both.');
+  }
+}
+
+export function resolveAgyCliPath(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.PI_COMMS_AGY_CLI_OVERRIDE?.trim();
+  if (override) {
+    return resolve(override);
+  }
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    join(here, 'antigravity/cli.js'),
+    join(here, '../../../dist/antigravity/cli.js'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(
+    'AGY_CLI_UNAVAILABLE: built Antigravity CLI (dist/antigravity/cli.js) was not found. Run "npm run build" or reinstall pi-comms.',
+  );
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    accessSync(filePath, constants.X_OK);
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveBridgeNodeBin(env: NodeJS.ProcessEnv): string {
+  const execBase = basename(process.execPath).toLowerCase();
+  if ((execBase === 'node' || execBase === 'node.exe') && isExecutableFile(process.execPath)) {
+    return process.execPath;
+  }
+  for (const dir of (env.PATH || '').split(':').filter(Boolean)) {
+    const candidate = join(dir, 'node');
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  const home = env.HOME?.trim() || homedir();
+  const nvmDir = join(home, '.nvm/versions/node');
+  if (existsSync(nvmDir)) {
+    try {
+      for (const ver of readdirSync(nvmDir).sort().reverse()) {
+        const candidate = join(nvmDir, ver, 'bin/node');
+        if (isExecutableFile(candidate)) return candidate;
+      }
+    } catch {}
+  }
+  for (const candidate of [
+    join(home, '.volta/bin/node'),
+    join(home, '.local/share/mise/shims/node'),
+    '/opt/homebrew/bin/node',
+    '/usr/local/bin/node',
+    '/usr/bin/node',
+  ]) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return 'node';
+}
+
+export function buildAgyCliArgs(input: AgyManageInput, defaultCwd: string): string[] {
+  switch (input.action) {
+    case 'spawn':
+      return [
+        'spawn',
+        ...(input.name ? [`--name=${input.name}`] : []),
+        `--cwd=${input.cwd ?? defaultCwd}`,
+        ...(input.model ? [`--model=${input.model}`] : []),
+        ...(input.fresh ? ['--fresh'] : []),
+        ...(input.timeoutSeconds !== undefined ? [`--timeout=${input.timeoutSeconds}`] : []),
+        '--json',
+      ];
+    case 'wake':
+      return [
+        'wake',
+        `--target=${input.target!}`,
+        ...(input.cwd ? [`--cwd=${input.cwd}`] : []),
+        ...(input.model ? [`--model=${input.model}`] : []),
+        ...(input.timeoutSeconds !== undefined ? [`--timeout=${input.timeoutSeconds}`] : []),
+        '--json',
+      ];
+    case 'list':
+      return ['status', '--json'];
+    case 'stop':
+      return ['stop', ...(input.all ? ['--all'] : [`--target=${input.target!}`]), '--json'];
+  }
+}
+
+export async function runAgyManage(
+  input: AgyManageInput,
+  options: { defaultCwd?: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv } = {},
+): Promise<Record<string, unknown>> {
+  validateAgyManageInput(input);
+  if (options.signal?.aborted) {
+    throw new Error('CONTACT_CANCELLED: Antigravity peer operation was cancelled.');
+  }
+  const env = options.env ?? process.env;
+  const defaultCwd = options.defaultCwd || process.cwd();
+  const cliPath = resolveAgyCliPath(env);
+  const nodeBin = resolveBridgeNodeBin(env);
+  const intercomDir = getIntercomDirPath(getAgentDirPath(env), env);
+  const args = buildAgyCliArgs(input, defaultCwd);
+
+  return new Promise((resolvePromise, rejectPromise) => {
+    let tsxImport = 'tsx';
+    if (cliPath.endsWith('.ts')) {
+      try {
+        tsxImport = import.meta.resolve('tsx');
+      } catch {}
+    }
+    const nodeArgs = cliPath.endsWith('.ts') ? ['--import', tsxImport, cliPath, ...args] : [cliPath, ...args];
+    const child = spawn(nodeBin, nodeArgs, {
+      cwd: existsSync(defaultCwd) ? defaultCwd : process.cwd(),
+      env: { ...env, PI_COMMS_BROKER_DIR: intercomDir },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+
+    let aborted = false;
+    let settled = false;
+    const onAbort = () => {
+      aborted = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {}
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      options.signal?.removeEventListener('abort', onAbort);
+      fn();
+    };
+
+    child.on('error', (err) => {
+      finish(() => rejectPromise(err));
+    });
+
+    child.on('close', (code, sig) => {
+      finish(() => {
+        if (aborted) {
+          rejectPromise(new Error('CONTACT_CANCELLED: Antigravity peer operation was cancelled.'));
+          return;
+        }
+        let parsed: Record<string, unknown> | null = null;
+        if (stdout.trim()) {
+          try {
+            parsed = JSON.parse(stdout) as Record<string, unknown>;
+          } catch {
+            parsed = null;
+          }
+        }
+        if (code !== 0) {
+          const errObj = parsed?.error as { code?: unknown; message?: unknown } | undefined;
+          if (errObj && typeof errObj.message === 'string') {
+            const msg = errObj.message;
+            const errCode = typeof errObj.code === 'string' && errObj.code ? errObj.code : 'TARGET_UNAVAILABLE';
+            rejectPromise(new Error(msg.startsWith(`${errCode}:`) ? msg : `${errCode}: ${msg}`));
+            return;
+          }
+          const fallback = (stderr || stdout || `pi-comms-agy exited with ${sig ?? code}`).trim();
+          rejectPromise(new Error(fallback));
+          return;
+        }
+        if (!parsed || typeof parsed !== 'object') {
+          rejectPromise(new Error(`TARGET_UNAVAILABLE: invalid output from pi-comms-agy (${stdout.trim()})`));
+          return;
+        }
+        resolvePromise(parsed);
+      });
+    });
+  });
+}
+
+export function formatAgyManageResult(data: unknown): string {
+  if (!data || typeof data !== 'object') return String(data);
+  const obj = data as {
+    action?: string;
+    pluginState?: string;
+    peer?: { id?: string; name?: string; cwd?: string; status?: string };
+    peers?: Array<{ id: string; name?: string; cwd?: string; status: string; managed: boolean }>;
+    stopped?: Array<{ launchId?: string; id?: string; name?: string; forcedKill?: boolean }>;
+    brokerOnline?: boolean;
+  };
+
+  if (obj.action === 'spawned' || obj.action === 'woken' || obj.action === 'already_online') {
+    const peer = obj.peer ?? {};
+    const label = peer.name ? `${peer.name} (${peer.id ?? ''})` : peer.id ?? 'Antigravity peer';
+    const verb =
+      obj.action === 'spawned'
+        ? 'Opened visible Antigravity peer window'
+        : obj.action === 'woken'
+          ? 'Woke visible Antigravity peer window'
+          : 'Antigravity peer is already online';
+    const pluginNote = obj.pluginState === 'installed' ? ' Installed Antigravity pi-comms plugin automatically.' : '';
+    return `${verb}: ${label}${peer.cwd ? ` [${peer.cwd}]` : ''}.${pluginNote} You can contact it directly with comms_message or comms_ask.`;
+  }
+
+  if (obj.action === 'stopped') {
+    const list = obj.stopped ?? [];
+    if (list.length === 0) return 'No running managed Antigravity peers.';
+    return list
+      .map((item) => `Stopped ${item.name || item.id || item.launchId}${item.forcedKill ? ' (forced)' : ''}.`)
+      .join('\n');
+  }
+
+  if (Array.isArray(obj.peers)) {
+    if (obj.peers.length === 0) {
+      return `Antigravity peers (broker ${obj.brokerOnline ? 'online' : 'offline'}): none online or saved.`;
+    }
+    const lines = obj.peers.map((p) => {
+      const label = p.name ? `${p.name} (${p.id})` : p.id;
+      const scope = p.managed ? 'managed' : p.status === 'online' ? 'external window' : 'saved offline';
+      return `- ${label} · ${p.status} · ${scope}${p.cwd ? ` · ${p.cwd}` : ''}`;
+    });
+    const hasOffline = obj.peers.some((p) => p.status === 'offline');
+    if (hasOffline) {
+      lines.push('Tip: use comms_agy({ action: "wake", target: "<name>" }) to wake an offline Antigravity peer before messaging.');
+    }
+    return `Antigravity peers (${obj.peers.length}):\n${lines.join('\n')}`;
+  }
+
+  return JSON.stringify(obj);
+}

@@ -1,0 +1,222 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test, { after } from 'node:test';
+import { fauxProvider, fauxAssistantMessage } from '@earendil-works/pi-ai';
+import {
+  createAgentSessionFromServices,
+  createAgentSessionRuntime,
+  createAgentSessionServices,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+} from '@earendil-works/pi-coding-agent';
+import { Check } from 'typebox/value';
+import { AgyManageInput, validateAgyManageInput } from '../../src/adapters/pi/agy-bridge.ts';
+
+const repoRoot = resolve(import.meta.dirname, '../..');
+const srcExtensionPath = join(repoRoot, 'src/adapters/pi/extension.ts');
+
+const root = mkdtempSync(join(tmpdir(), 'pc-agy-tool-'));
+const sessionWorkDir = join(root, 'workspace');
+mkdirSync(sessionWorkDir, { recursive: true });
+
+const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+const prevBrokerDir = process.env.PI_COMMS_BROKER_DIR;
+const prevCliOverride = process.env.PI_COMMS_AGY_CLI_OVERRIDE;
+process.env.PI_CODING_AGENT_DIR = root;
+process.env.PI_COMMS_BROKER_DIR = join(root, 'comms');
+
+after(async () => {
+  try {
+    const pid = Number(readFileSync(join(root, 'comms', 'broker.pid'), 'utf8').trim());
+    if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGTERM');
+  } catch {}
+  if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+  if (prevBrokerDir === undefined) delete process.env.PI_COMMS_BROKER_DIR;
+  else process.env.PI_COMMS_BROKER_DIR = prevBrokerDir;
+  if (prevCliOverride === undefined) delete process.env.PI_COMMS_AGY_CLI_OVERRIDE;
+  else process.env.PI_COMMS_AGY_CLI_OVERRIDE = prevCliOverride;
+  await new Promise((r) => setTimeout(r, 120));
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('AgyManageInput provider schemas stay flat and action validation is enforced', async () => {
+  const { convertTools } = await import('../../node_modules/@earendil-works/pi-ai/dist/api/google-shared.js');
+  const { convertResponsesTools } = await import('../../node_modules/@earendil-works/pi-ai/dist/api/openai-responses-shared.js');
+  const toolSpec = [{ name: 'comms_agy', description: 'Manage AGY peers', parameters: AgyManageInput }];
+
+  for (const legacy of [false, true]) {
+    const decl = convertTools(toolSpec, legacy)![0].functionDeclarations[0] as any;
+    const schema = decl.parameters ?? decl.parametersJsonSchema;
+    assert.equal(schema.type, 'object');
+    assert.deepEqual(schema.required, ['action']);
+    for (const val of Object.values(schema.properties) as any[]) {
+      assert.ok(val.description);
+    }
+  }
+  const openaiSchema = convertResponsesTools(toolSpec)[0].parameters as any;
+  assert.deepEqual(openaiSchema.required, ['action']);
+  assert.ok(Check(AgyManageInput, { action: 'spawn', name: 'researcher' }));
+
+  assert.throws(() => validateAgyManageInput({ action: 'wake' }), /INVALID_INPUT.*requires "target"/);
+  assert.throws(() => validateAgyManageInput({ action: 'stop' }), /INVALID_INPUT.*requires "target" or all/);
+  assert.throws(() => validateAgyManageInput({ action: 'stop', target: 'a', all: true }), /INVALID_INPUT.*not both/);
+});
+
+test('extension comms_agy tool delegates lifecycle commands, forwards broker dir/cwd, and maps errors', async () => {
+  const fakeCliPath = join(root, 'fake-agy-cli.mjs');
+  const logPath = join(root, 'cli-calls.jsonl');
+  const peerId = '11111111-2222-4333-8444-555555555555';
+
+  writeFileSync(
+    fakeCliPath,
+    `import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({
+  args,
+  cwd: process.cwd(),
+  brokerDir: process.env.PI_COMMS_BROKER_DIR,
+}) + '\\n');
+
+const cmd = args[0];
+if (cmd === 'spawn' && args.some((a) => a === '--name=broken')) {
+  console.log(JSON.stringify({ ok: false, error: { code: 'AGY_NOT_INSTALLED', message: 'AGY_NOT_INSTALLED: missing agy' } }));
+  process.exit(1);
+}
+if (cmd === 'wake' && args.some((a) => a === '--target=slow')) {
+  setInterval(() => {}, 1000);
+} else if (cmd === 'spawn') {
+  console.log(JSON.stringify({
+    ok: true,
+    action: 'spawned',
+    pluginState: 'installed',
+    peer: { id: ${JSON.stringify(peerId)}, name: 'researcher', cwd: process.cwd(), status: 'online', managed: true },
+  }));
+} else if (cmd === 'status') {
+  console.log(JSON.stringify({
+    ok: true,
+    brokerOnline: true,
+    peers: [{ id: ${JSON.stringify(peerId)}, name: 'researcher', cwd: process.cwd(), status: 'offline', managed: false }],
+  }));
+} else if (cmd === 'wake') {
+  console.log(JSON.stringify({
+    ok: true,
+    action: 'woken',
+    pluginState: 'present',
+    peer: { id: ${JSON.stringify(peerId)}, name: 'researcher', cwd: process.cwd(), status: 'online', managed: true },
+  }));
+} else if (cmd === 'stop') {
+  console.log(JSON.stringify({
+    ok: true,
+    action: 'stopped',
+    stopped: [{ launchId: 'l1', id: ${JSON.stringify(peerId)}, name: 'researcher', forcedKill: false }],
+  }));
+}
+`,
+  );
+
+  process.env.PI_COMMS_AGY_CLI_OVERRIDE = fakeCliPath;
+
+  const faux = fauxProvider({ provider: 'comms-agy-tool-fixture' });
+  faux.setResponses([async () => fauxAssistantMessage('ok')]);
+  const models = await ModelRuntime.create({ authPath: join(root, 'auth.json'), modelsPath: null, refreshOnCreate: false });
+  models.registerNativeProvider(faux.provider);
+
+  const manager = SessionManager.create(sessionWorkDir, join(root, 'sessions'));
+  const factory = async ({ cwd, agentDir, sessionManager, sessionStartEvent }: any) => {
+    const services = await createAgentSessionServices({
+      cwd,
+      agentDir,
+      modelRuntime: models,
+      settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
+      resourceLoaderOptions: {
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+        additionalExtensionPaths: [srcExtensionPath],
+      },
+    });
+    const created = await createAgentSessionFromServices({
+      services,
+      sessionManager,
+      sessionStartEvent,
+      model: faux.getModel(),
+      noTools: 'builtin',
+    });
+    return { ...created, services, diagnostics: [] };
+  };
+
+  const runtime = await createAgentSessionRuntime(factory, { cwd: sessionWorkDir, agentDir: root, sessionManager: manager });
+  await runtime.session.bindExtensions({ mode: 'print' });
+
+  const runner = runtime.session.extensionRunner!;
+  const def = runner.getToolDefinition('comms_agy');
+  assert.ok(def, 'comms_agy tool must be registered on Pi extension');
+
+  const execTool = async (input: unknown, signal?: AbortSignal) =>
+    def.execute(randomUUID(), input, signal, undefined, runner.createToolContext(randomUUID(), signal));
+
+  try {
+    const spawnRes: any = await execTool({ action: 'spawn', name: 'researcher' });
+    assert.equal(spawnRes.details.ok, true);
+    assert.equal(spawnRes.details.data.action, 'spawned');
+    assert.match(spawnRes.content[0].text, /Opened visible Antigravity peer window: researcher/);
+    assert.match(spawnRes.content[0].text, /Installed Antigravity pi-comms plugin automatically/);
+
+    const listRes: any = await execTool({ action: 'list' });
+    assert.equal(listRes.details.ok, true);
+    assert.match(listRes.content[0].text, /saved offline/);
+    assert.match(listRes.content[0].text, /comms_agy\(\{ action: "wake"/);
+
+    const wakeRes: any = await execTool({ action: 'wake', target: 'researcher' });
+    assert.equal(wakeRes.details.ok, true);
+    assert.match(wakeRes.content[0].text, /Woke visible Antigravity peer window: researcher/);
+
+    const stopRes: any = await execTool({ action: 'stop', target: 'researcher' });
+    assert.equal(stopRes.details.ok, true);
+    assert.match(stopRes.content[0].text, /Stopped researcher/);
+
+    const errRes: any = await execTool({ action: 'spawn', name: 'broken' });
+    assert.equal(errRes.details.ok, false);
+    assert.equal(errRes.details.error.code, 'AGY_NOT_INSTALLED');
+    assert.match(errRes.details.error.nextAction, /agy login/);
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 80);
+    const abortRes: any = await execTool({ action: 'wake', target: 'slow' }, ac.signal);
+    assert.equal(abortRes.details.ok, false);
+    assert.equal(abortRes.details.error.code, 'CONTACT_CANCELLED');
+
+    const flagStopRes: any = await execTool({ action: 'stop', target: '--all' });
+    assert.equal(flagStopRes.details.ok, true);
+
+    const callsBeforePreAbort = readFileSync(logPath, 'utf8').trim().split('\n').length;
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preAbortRes: any = await execTool({ action: 'spawn', name: 'never-spawns' }, preAborted.signal);
+    assert.equal(preAbortRes.details.ok, false);
+    assert.equal(preAbortRes.details.error.code, 'CONTACT_CANCELLED');
+
+    const calls = readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(calls.length, callsBeforePreAbort, 'pre-aborted signal must not spawn CLI');
+    assert.deepEqual(calls[0].args, ['spawn', '--name=researcher', `--cwd=${sessionWorkDir}`, '--json']);
+    assert.equal(calls[0].cwd, realpathSync(sessionWorkDir));
+    assert.equal(calls[0].brokerDir, join(root, 'comms'));
+    assert.deepEqual(calls[1].args, ['status', '--json']);
+    assert.deepEqual(calls[2].args, ['wake', '--target=researcher', '--json']);
+    assert.deepEqual(calls[3].args, ['stop', '--target=researcher', '--json']);
+    assert.deepEqual(calls[6].args, ['stop', '--target=--all', '--json']);
+  } finally {
+    await runtime.session.abort();
+    await runtime.dispose();
+  }
+});

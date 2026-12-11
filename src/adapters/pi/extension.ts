@@ -12,6 +12,7 @@ import { IntercomClient } from '../../transport/broker/client.ts';
 import { randomUUID } from 'node:crypto';
 import { PAIR_APPROVAL_FEATURE, DURABLE_MAILBOX_FEATURE, type BrokerRuntimeInfo, type SessionInfo, type PairStatus, type Message as WireMessage } from '../../transport/types.ts';
 import { registerInlineCards, type CardMessage } from './inline-card.ts';
+import { AgyManageInput, formatAgyManageResult, runAgyManage } from './agy-bridge.ts';
 import { approvalPrompt, contactDecisionTitle, explicitApprovalTitle, CONTACT_SESSION, CONTACT_REMEMBER, CONTACT_CHOICES, CONTACT_GRANT_CHOICES, admissionDecisionStorageNotice, showInspection } from './human-view.ts';
 import { getAgentDirPath, getBrokerConnectTarget, getBrokerPidFilePath, getIntercomDirPath } from '../../transport/broker/paths.ts';
 import { INTERCOM_PACKAGE_VERSION, isBrokerVersionOlder, readBrokerArtifactVersion, readBrokerPidMetadata, verifyBrokerProcess } from '../../transport/broker/runtime-claim.ts';
@@ -70,10 +71,18 @@ const recovery: Record<string, string> = {
   CONTEXT_LOST: 'Linkage/evidence is unavailable in this exact saved session. Inspect available records; never invent a return handle or silently replace the colleague.',
   IDENTITY_CONFLICT: 'Close the other live process claiming this saved session, then reload.',
   OUTCOME_UNKNOWN: 'Inspect the prior message/outbox. Do not blindly resend; verify through the approved colleague if needed.',
-  TARGET_UNAVAILABLE: 'The exact session is unavailable. Resume it or try again later; do not substitute a similar name.',
+  TARGET_UNAVAILABLE: 'The exact session is unavailable. If it is a saved offline Antigravity peer, call comms_agy({ action: "list" }) and wake it with comms_agy({ action: "wake", target }) first, then try again; do not substitute a similar name.',
   PERSISTENCE_FAILED: 'The native session save failed. Inspect the outbox before any retry. Repair the session storage and reload; a live Pause or revoke may not yet be saved.',
   RECOVERY_BLOCKED: 'Communication is held because saved state is incomplete. Verified history remains inspectable. Preserve and repair the native session file, then reload; do not resend uncertain work.',
   INVALID_INPUT: 'Follow the specific validation message above. Supply only fields needed for this operation; never fabricate IDs to fill optional fields. If the tool interface still forces optional fields, stop retrying and report the provider schema issue.',
+  AGY_NOT_INSTALLED: 'Antigravity CLI (agy) was not found. Ask the user to install Antigravity CLI and run "agy login" once on this machine before spinning up Antigravity peers.',
+  AGY_CONNECT_TIMEOUT: 'The Antigravity window opened, but did not finish joining pi-comms before timing out. Ask the user to check the Antigravity window (e.g. sign in with "agy login" or complete any startup prompt), then check comms_agy({ action: "list" }).',
+  AGY_EXITED_EARLY: 'The Antigravity window closed before connecting to pi-comms. Ask the user to verify Antigravity sign-in ("agy login") or startup errors.',
+  TERMINAL_UNAVAILABLE: 'No graphical terminal application was found to open a visible Antigravity window.',
+  TERMINAL_LAUNCH_FAILED: 'Could not open the visible Antigravity terminal window. Check OS permissions or launch manually.',
+  PEER_NOT_MANAGED: 'That Antigravity peer is running in an external window not started by Pi, so Pi cannot stop it remotely. The user can inspect or close that window directly.',
+  AGY_CLI_UNAVAILABLE: 'The bundled pi-comms Antigravity launcher could not be found. Reinstall or update pi-comms.',
+  UNSUPPORTED_PLATFORM: 'Spawning Antigravity windows is supported on macOS and Linux (Windows support is coming next).',
 };
 
 export default function comms(pi: ExtensionAPI) {
@@ -667,7 +676,10 @@ export default function comms(pi: ExtensionAPI) {
       const data = await work(); const output = result(data);
       if (compact) {
         const sent = data as ReturnType<Runtime['view']>;
-        output.content = [{ type: 'text', text: `${sent.delivery === 'queued' ? 'Queued at broker for exact offline peer' : sent.delivery === 'receiver_recorded' ? 'Receiver recorded' : 'Sent'} to ${name(sent.message.to)} · ${sent.message.subject}.${sent.message.workRef ? ` Work: ${sent.message.workRef}.` : ''}${sent.message.recipientLabel ? ` Recipient label (sender-supplied, not authority): ${sent.message.recipientLabel}.` : ''}${sent.message.handoverFrom ? ` Handover from exchange ${sent.message.handoverFrom} (link only, no authority transferred).` : ''}${sent.message.report ? ` Peer reports ${sent.message.report.state} on request ${sent.message.report.request} (not acceptance).` : ''} Replies may arrive later; sending does not prove reading or completion.\nMessage: ${sent.message.id} · Exchange: ${sent.message.exchange}${sent.record.state === 'partial' ? `\n${sent.record.warning}` : sent.record.state === 'volatile' ? '\nCommunication record is live-only until Pi saves this session.' : ''}` }];
+        const offlineAgyHint = sent.delivery === 'queued'
+          ? ' (If this is an offline Antigravity peer and you need a live reply now, wake it with comms_agy({ action: "wake", target }).)'
+          : '';
+        output.content = [{ type: 'text', text: `${sent.delivery === 'queued' ? 'Queued at broker for exact offline peer' : sent.delivery === 'receiver_recorded' ? 'Receiver recorded' : 'Sent'} to ${name(sent.message.to)} · ${sent.message.subject}.${sent.message.workRef ? ` Work: ${sent.message.workRef}.` : ''}${sent.message.recipientLabel ? ` Recipient label (sender-supplied, not authority): ${sent.message.recipientLabel}.` : ''}${sent.message.handoverFrom ? ` Handover from exchange ${sent.message.handoverFrom} (link only, no authority transferred).` : ''}${sent.message.report ? ` Peer reports ${sent.message.report.state} on request ${sent.message.report.request} (not acceptance).` : ''} Replies may arrive later; sending does not prove reading or completion.${offlineAgyHint}\nMessage: ${sent.message.id} · Exchange: ${sent.message.exchange}${sent.record.state === 'partial' ? `\n${sent.record.warning}` : sent.record.state === 'volatile' ? '\nCommunication record is live-only until Pi saves this session.' : ''}` }];
       }
       return output;
     } catch (error) {
@@ -821,4 +833,31 @@ export default function comms(pi: ExtensionAPI) {
   }
   pi.registerTool({ name: 'comms_inspect', label: 'Inspect communication', description: 'Inspect without consuming: {} overview; {requests:[messageId,...]} reply progress and current peer report; {workRef:"TICKET"}, {peer}, {exchange}, {message}, {queue:"self"}, {outbox:"self"}. One selector. Saved authorized history remains readable after approval expires; previously withheld content stays hidden. Historical access is not current contact permission. Peer reports are claims, not acceptance.', parameters: InspectInput, outputSchema: Output,
     execute: async (_id, input) => run(() => inspectCommunication(input)), renderResult });
+  const agyGuidance = 'When asked to talk to an Antigravity peer that is currently offline (or if a target is offline/queued), check comms_agy({action:"list"}) and automatically wake saved offline Antigravity peers via comms_agy({action:"wake", target}) before sending or asking.';
+  pi.registerTool({
+    name: 'comms_agy',
+    label: 'Antigravity peer manager',
+    description: 'Spawn, wake, list, or stop visible Antigravity (agy) peer windows so users can direct or inspect them via pi-comms: {action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, timeoutSeconds?}. Spawn opens a visible terminal window running agy (or wakes an existing saved offline peer with the same name unless fresh:true) and waits until online. Wake reopens a saved offline Antigravity peer preserving memory and remembered approvals. Stop closes managed window(s).',
+    promptGuidelines: [agyGuidance],
+    parameters: AgyManageInput,
+    outputSchema: Output,
+    execute: async (_id, input, signal) => {
+      try {
+        const combinedSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+        const data = await runAgyManage(input, { defaultCwd: ctx?.cwd || process.cwd(), signal: combinedSignal });
+        const output = result(data);
+        output.content = [{ type: 'text', text: formatAgyManageResult(data) }];
+        return output;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const code = errorCode(error);
+        return result(undefined, {
+          code,
+          message,
+          nextAction: recovery[code] ?? 'Check comms_agy({ action: "list" }) or ask the user to inspect Antigravity CLI status.',
+        });
+      }
+    },
+    renderResult,
+  });
 }

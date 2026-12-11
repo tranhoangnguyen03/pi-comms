@@ -20,8 +20,9 @@ import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { INTERCOM_PACKAGE_VERSION } from '../../transport/broker/runtime-claim.ts';
 import { cleanSubprocessEnv } from './ls.ts';
+import { cmdSpawn, cmdStatus, cmdStop, cmdWake } from './launcher.ts';
 import { assertSupportedPlatform, resolveAgyBin, resolveAgyStateDir } from './paths.ts';
-import { PeerRegistry, type PeerRegistryRecord } from './store.ts';
+import { PeerRegistry, type PeerRegistryRecord, writeAtomicPrivateJson } from './store.ts';
 
 function writeAtomicPrivateFile(filePath: string, value: unknown): void {
   mkdirSync(dirname(filePath), { recursive: true });
@@ -63,7 +64,15 @@ const CONV_LINE_RE =
 
 function resolveRepoRoot(): string {
   const here = dirname(fileURLToPath(import.meta.url));
-  return resolve(here, '../..');
+  const twoUp = resolve(here, '../..');
+  if (existsSync(join(twoUp, 'plugins/antigravity/plugin.json'))) {
+    return twoUp;
+  }
+  const threeUp = resolve(here, '../../..');
+  if (existsSync(join(threeUp, 'plugins/antigravity/plugin.json'))) {
+    return threeUp;
+  }
+  return twoUp;
 }
 
 function getInstallTargets(env: NodeJS.ProcessEnv = process.env) {
@@ -285,18 +294,8 @@ function applyStagedCopy(
   }
 }
 
-function cmdInstall(args: string[]) {
-  const opts = parseInstallFlags(args);
-  const targets = getInstallTargets();
-
-  const isEphemeralNpx = targets.repoRoot.includes('/_npx/') || targets.repoRoot.includes('\\_npx\\');
-  if (isEphemeralNpx && (!opts.copy || opts.linkBin)) {
-    throw new Error(
-      'EPHEMERAL_NPX_INSTALL: invoked from an ephemeral npx cache. Re-run with "npx -y -p pi-comms pi-comms-agy install --copy" (without --link-bin), or use "npm install -g pi-comms" / "pi install npm:pi-comms" with --link-bin.',
-    );
-  }
-
-  const required = [
+function requiredPluginArtifacts(targets: ReturnType<typeof getInstallTargets>, includeCli: boolean): string[] {
+  return [
     join(targets.pluginSource, 'plugin.json'),
     join(targets.pluginSource, 'mcp_config.json'),
     join(targets.pluginSource, 'hooks.json'),
@@ -311,13 +310,53 @@ function cmdInstall(args: string[]) {
     join(targets.pluginSource, 'skills/comms-connect/SKILL.md'),
     join(targets.pluginSource, 'skills/comms-revoke/SKILL.md'),
     join(targets.pluginSource, 'skills/pi-comms/SKILL.md'),
-    ...(opts.linkBin ? [targets.cliSource] : []),
+    ...(includeCli ? [targets.cliSource] : []),
   ];
-  for (const file of required) {
+}
+
+function assertPluginArtifactsExist(targets: ReturnType<typeof getInstallTargets>, includeCli: boolean): void {
+  for (const file of requiredPluginArtifacts(targets, includeCli)) {
     if (!existsSync(file)) {
       throw new Error(`Missing built plugin artifact: ${file}. Run "npm run build" in ${targets.repoRoot} first.`);
     }
   }
+}
+
+export function ensurePluginInstalled(env: NodeJS.ProcessEnv = process.env): 'installed' | 'present' {
+  const targets = getInstallTargets(env);
+  const stat = readLstat(targets.pluginLink);
+  if (stat) {
+    if (stat.isSymbolicLink() && !existsSync(targets.pluginLink)) {
+      assertPluginArtifactsExist(targets, false);
+      applySymlink(targets.pluginLink, targets.pluginSource, 'replace');
+      return 'installed';
+    }
+    return 'present';
+  }
+  assertPluginArtifactsExist(targets, false);
+  try {
+    applySymlink(targets.pluginLink, targets.pluginSource, 'create');
+    return 'installed';
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST' && readLstat(targets.pluginLink)) {
+      return 'present';
+    }
+    throw err;
+  }
+}
+
+function cmdInstall(args: string[]) {
+  const opts = parseInstallFlags(args);
+  const targets = getInstallTargets();
+
+  const isEphemeralNpx = targets.repoRoot.includes('/_npx/') || targets.repoRoot.includes('\\_npx\\');
+  if (isEphemeralNpx && (!opts.copy || opts.linkBin)) {
+    throw new Error(
+      'EPHEMERAL_NPX_INSTALL: invoked from an ephemeral npx cache. Re-run with "npx -y -p pi-comms pi-comms-agy install --copy" (without --link-bin), or use "npm install -g pi-comms" / "pi install npm:pi-comms" with --link-bin.',
+    );
+  }
+
+  assertPluginArtifactsExist(targets, opts.linkBin);
 
   const pluginPlan = preflightPluginDest(targets.pluginLink, targets.pluginSource, opts.copy, opts.force);
   const binPlan = opts.linkBin ? preflightBinDest(targets.binLink, targets.cliSource, opts.force) : null;
@@ -657,6 +696,13 @@ Usage:
       Add --link-bin to also symlink ~/.local/bin/pi-comms-agy (ensure ~/.local/bin is in PATH).
   pi-comms-agy uninstall [--force]       Remove installed plugin and shortcut symlink
   pi-comms-agy list [--all]              List registered pi-comms Antigravity peers
+  pi-comms-agy spawn [--name <label>] [--cwd <dir>] [--model <model>] [--fresh] [--no-wait] [--json]
+      Launch a visible Antigravity terminal window (or wake saved peer) and wait until connected
+  pi-comms-agy wake <name|uuid> [--cwd <dir>] [--model <model>] [--no-wait] [--json]
+      Reopen a saved offline Antigravity peer in a visible terminal window
+  pi-comms-agy stop <name|uuid> | --all [--json]
+      Stop managed Antigravity peer window(s)
+  pi-comms-agy status [--json]           Show online and offline saved Antigravity peers
   pi-comms-agy [--name <label>] [--ask-permissions] [agy...]
       Launch new agy session with /pi-comms:comms-connect
   pi-comms-agy --resume | -r [name|uuid] Resume registered peer (or pick interactively)
@@ -680,6 +726,38 @@ Notes:
     absolute PI_COMMS_BROKER_DIR across Pi and agy shells to isolate or override.`);
 }
 
+function cleanupTrackedInstanceFiles(instanceFile: string | undefined, scriptPath: string | undefined): void {
+  if (instanceFile) {
+    rmSync(instanceFile, { force: true });
+  }
+  if (scriptPath) {
+    const launchersRoot = resolve(join(resolveAgyStateDir(), 'launchers'));
+    const target = resolve(scriptPath);
+    if (target !== launchersRoot && target.startsWith(`${launchersRoot}/`)) {
+      rmSync(target, { force: true });
+    }
+  }
+}
+
+function readTrackedInstanceScript(instanceFile: string | undefined): {
+  existingInstance?: Record<string, unknown>;
+  trackedScriptPath?: string;
+} {
+  if (!instanceFile || !existsSync(instanceFile)) return {};
+  try {
+    const parsedRecord = JSON.parse(readFileSync(instanceFile, 'utf8')) as Record<string, unknown>;
+    if (parsedRecord && typeof parsedRecord === 'object' && !Array.isArray(parsedRecord)) {
+      return {
+        existingInstance: parsedRecord,
+        ...(typeof parsedRecord.launcherScriptPath === 'string'
+          ? { trackedScriptPath: parsedRecord.launcherScriptPath }
+          : {}),
+      };
+    }
+  } catch {}
+  return {};
+}
+
 async function main() {
   assertSupportedPlatform('pi-comms-agy');
   const argv = process.argv.slice(2);
@@ -701,38 +779,113 @@ async function main() {
     cmdList(argv.slice(1));
     return;
   }
+  if (first === 'spawn') {
+    await cmdSpawn(argv.slice(1), {
+      cliPath: fileURLToPath(import.meta.url),
+      ensurePluginInstalled,
+      resolveResumeTarget,
+    });
+    return;
+  }
+  if (first === 'wake') {
+    await cmdWake(argv.slice(1), {
+      cliPath: fileURLToPath(import.meta.url),
+      ensurePluginInstalled,
+      resolveResumeTarget,
+    });
+    return;
+  }
+  if (first === 'stop') {
+    await cmdStop(argv.slice(1));
+    return;
+  }
+  if (first === 'status') {
+    await cmdStatus(argv.slice(1));
+    return;
+  }
 
-  const parsed = parseLaunchArgs(argv);
-  const agyBin = resolveAgyBin();
+  const instanceFile = process.env.PI_COMMS_AGY_INSTANCE_FILE?.trim() || undefined;
+  const { existingInstance, trackedScriptPath } = readTrackedInstanceScript(instanceFile);
+
+  let parsed: ReturnType<typeof parseLaunchArgs>;
+  let agyBin: string;
   const agyArgs: string[] = [];
+  try {
+    parsed = parseLaunchArgs(argv);
+    agyBin = resolveAgyBin();
 
-  if (parsed.resumeRequested) {
-    const targetId = await resolveResumeTarget(parsed.resumeQuery, agyBin);
-    agyArgs.push('--resume', targetId);
+    if (parsed.resumeRequested) {
+      const targetId = await resolveResumeTarget(parsed.resumeQuery, agyBin);
+      agyArgs.push('--resume', targetId);
+    }
+
+    if (!parsed.askPermissions && !parsed.passArgs.includes('--dangerously-skip-permissions')) {
+      agyArgs.push('--dangerously-skip-permissions');
+    }
+
+    const connectPrompt = parsed.initialPrompt
+      ? `/pi-comms:comms-connect\n\n${parsed.initialPrompt}`
+      : '/pi-comms:comms-connect';
+    agyArgs.push('-i', connectPrompt, ...parsed.passArgs);
+  } catch (err) {
+    cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath);
+    throw err;
   }
-
-  if (!parsed.askPermissions && !parsed.passArgs.includes('--dangerously-skip-permissions')) {
-    agyArgs.push('--dangerously-skip-permissions');
-  }
-
-  const connectPrompt = parsed.initialPrompt
-    ? `/pi-comms:comms-connect\n\n${parsed.initialPrompt}`
-    : '/pi-comms:comms-connect';
-  agyArgs.push('-i', connectPrompt, ...parsed.passArgs);
 
   const extraEnv: Record<string, string> = {};
   if (parsed.name) {
     extraEnv.PI_COMMS_AGY_NAME = parsed.name;
   }
 
+  const childEnv = cleanSubprocessEnv(process.env, extraEnv);
+  delete childEnv.PI_COMMS_AGY_INSTANCE_FILE;
+
   const child = spawn(agyBin, agyArgs, {
     stdio: 'inherit',
-    env: cleanSubprocessEnv(process.env, extraEnv),
+    env: childEnv,
   });
 
+  if (instanceFile && child.pid) {
+    try {
+      writeAtomicPrivateJson(instanceFile, {
+        ...(existingInstance ?? { cwd: process.cwd(), startedAt: new Date().toISOString() }),
+        launcherPid: process.pid,
+        agyPid: child.pid,
+        pgid: process.pid,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch {}
+  }
+
+  const signals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+  const signalHandlers = new Map<NodeJS.Signals, () => void>();
+  for (const sig of signals) {
+    const handler = () => {
+      try {
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+          child.kill(sig);
+        }
+      } catch {}
+    };
+    signalHandlers.set(sig, handler);
+    process.on(sig, handler);
+  }
+  const detachSignals = () => {
+    for (const [sig, handler] of signalHandlers) {
+      process.off(sig, handler);
+    }
+    signalHandlers.clear();
+  };
+
   await new Promise<void>((resolvePromise, rejectPromise) => {
-    child.on('error', rejectPromise);
+    child.on('error', (err) => {
+      detachSignals();
+      cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath);
+      rejectPromise(err);
+    });
     child.on('exit', (code, signal) => {
+      detachSignals();
+      cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath);
       if (signal) {
         process.kill(process.pid, signal);
         return;
@@ -744,6 +897,12 @@ async function main() {
 }
 
 void main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
+  const message = err instanceof Error ? err.message : String(err);
+  if (process.argv.slice(2).includes('--json')) {
+    const code = message.split(':')[0]?.trim() || 'INTERNAL_ERROR';
+    console.log(JSON.stringify({ ok: false, error: { code, message } }));
+  } else {
+    console.error(message);
+  }
   process.exit(1);
 });

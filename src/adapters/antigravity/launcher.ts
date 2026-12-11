@@ -1,0 +1,1271 @@
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { IntercomClient } from '../../transport/broker/client.ts';
+import { getAgentDirPath, getBrokerConnectTarget, getIntercomDirPath } from '../../transport/broker/paths.ts';
+import { connect } from '../../transport/start.ts';
+import type { SessionInfo } from '../../transport/types.ts';
+import {
+  ensurePrivateDir,
+  resolveAgyStateDir,
+  resolveBrokerEntryUrl,
+  resolveNodeBin,
+  shellSingleQuote,
+} from './paths.ts';
+import { PeerRegistry, type PeerRegistryRecord, writeAtomicPrivateJson } from './store.ts';
+
+export interface ManagedInstanceRecord {
+  launchId: string;
+  name?: string;
+  conversationId?: string;
+  cwd: string;
+  launcherPid?: number;
+  agyPid?: number;
+  pgid?: number;
+  launcherScriptPath?: string;
+  terminal?: string;
+  startedAt: string;
+  updatedAt?: string;
+}
+
+export interface AgyPeerStatusItem {
+  id: string;
+  name?: string;
+  cwd?: string;
+  status: 'online' | 'offline';
+  managed: boolean;
+  launchId?: string;
+  agyPid?: number;
+  updatedAt?: string;
+}
+
+export interface LauncherDeps {
+  cliPath: string;
+  ensurePluginInstalled: (env?: NodeJS.ProcessEnv) => 'installed' | 'present';
+  resolveResumeTarget: (query: string | null, agyBin: string) => Promise<string>;
+}
+
+const DEFAULT_WAIT_TIMEOUT_MS = 60_000;
+const NEW_INSTANCE_GRACE_MS = 15_000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LINUX_TERMINALS: ReadonlyArray<{ bin: string; args: (title: string, scriptPath: string) => string[] }> = [
+  { bin: 'x-terminal-emulator', args: (_t, s) => ['-e', s] },
+  { bin: 'gnome-terminal', args: (t, s) => ['--title', t, '--', s] },
+  { bin: 'konsole', args: (t, s) => ['-p', `tabtitle=${t}`, '-e', s] },
+  { bin: 'xfce4-terminal', args: (t, s) => ['--title', t, '-x', s] },
+  { bin: 'kitty', args: (t, s) => ['--title', t, s] },
+  { bin: 'alacritty', args: (t, s) => ['--title', t, '-e', s] },
+  { bin: 'ghostty', args: (_t, s) => ['-e', s] },
+  { bin: 'wezterm', args: (_t, s) => ['start', '--', s] },
+  { bin: 'xterm', args: (t, s) => ['-T', t, '-e', s] },
+];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function readJsonSafe<T>(filePath: string): T | null {
+  try {
+    return JSON.parse(readFileSync(filePath, 'utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function readProcessCommand(pid: number): string | null {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (process.platform === 'linux') {
+    try {
+      const raw = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+      const cleaned = raw.replace(/\0+/g, ' ').trim();
+      if (cleaned) return cleaned;
+    } catch {}
+  }
+  try {
+    const out = execFileSync('ps', ['-p', String(pid), '-o', 'command='], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return out || null;
+  } catch {
+    return null;
+  }
+}
+
+function isPeerProcessCommand(cmd: string | null): boolean {
+  return Boolean(cmd && /(pi-comms-agy|antigravity[\\/]cli\.(?:js|ts)|antigravity|\bagy\b)/i.test(cmd));
+}
+
+function isVerifiedPeerPidAlive(pid: number | undefined): boolean {
+  return (
+    typeof pid === 'number' &&
+    pid > 1 &&
+    pid !== process.pid &&
+    isPidAlive(pid) &&
+    isPeerProcessCommand(readProcessCommand(pid))
+  );
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    accessSync(filePath, constants.X_OK);
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveExecutableOnPath(binName: string, env: NodeJS.ProcessEnv): string | null {
+  if (binName.includes('/') || isAbsolute(binName)) {
+    return isExecutableFile(binName) ? resolve(binName) : null;
+  }
+  const pathDirs = (env.PATH || '').split(':').filter(Boolean);
+  for (const dir of pathDirs) {
+    const candidate = join(dir, binName);
+    if (isExecutableFile(candidate)) return resolve(candidate);
+  }
+  return null;
+}
+
+function resolveNvmNodeBins(home: string): string[] {
+  const versionsDir = join(home, '.nvm/versions/node');
+  if (!existsSync(versionsDir)) return [];
+  try {
+    return readdirSync(versionsDir)
+      .sort()
+      .reverse()
+      .map((ver) => join(versionsDir, ver, 'bin/node'));
+  } catch {
+    return [];
+  }
+}
+
+function resolveNodeExecutable(env: NodeJS.ProcessEnv): string {
+  const fromRuntime = resolveNodeBin();
+  if (fromRuntime !== 'node' && isExecutableFile(fromRuntime)) return fromRuntime;
+  const onPath = resolveExecutableOnPath('node', env);
+  if (onPath) return onPath;
+  const home = env.HOME?.trim() || homedir();
+  const candidates = [
+    ...resolveNvmNodeBins(home),
+    join(home, '.volta/bin/node'),
+    join(home, '.local/share/mise/shims/node'),
+    '/opt/homebrew/bin/node',
+    '/usr/local/bin/node',
+    '/usr/bin/node',
+  ];
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return fromRuntime;
+}
+
+/**
+ * Verifies the configured, PATH-resolved, or standard-location `agy` executable exists before opening a terminal window.
+ */
+export function verifyAgyBinary(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.PI_COMMS_AGY_BIN?.trim() || env.ANTIGRAVITY_AGENTAPI_EXE?.trim();
+  if (explicit) {
+    const resolved = resolveExecutableOnPath(explicit, env);
+    if (!resolved) {
+      throw new Error(
+        'AGY_NOT_INSTALLED: Antigravity CLI (agy) was not found at the configured path. Install Antigravity CLI and run "agy login" once before spinning up Antigravity peers.',
+      );
+    }
+    return resolved;
+  }
+
+  const home = env.HOME?.trim() || homedir();
+  const candidates = [
+    resolveExecutableOnPath('agy', env),
+    join(home, '.local/bin/agy'),
+    join(home, '.antigravity/bin/agy'),
+    '/opt/homebrew/bin/agy',
+    '/usr/local/bin/agy',
+  ];
+  for (const candidate of candidates) {
+    if (candidate && isExecutableFile(candidate)) return candidate;
+  }
+
+  throw new Error(
+    'AGY_NOT_INSTALLED: Antigravity CLI (agy) was not found. Install Antigravity CLI and run "agy login" once before spinning up Antigravity peers.',
+  );
+}
+
+/**
+ * Builds a session-only `--settings` JSON string trusting `cwd` without mutating user settings on disk.
+ */
+export function buildTrustedWorkspaceSettingsArg(cwd: string, env: NodeJS.ProcessEnv = process.env): string {
+  const home = env.HOME?.trim() || homedir();
+  const settingsPath = join(home, '.gemini/antigravity-cli/settings.json');
+  const existing = readJsonSafe<{ trustedWorkspaces?: unknown }>(settingsPath);
+  const trusted = new Set<string>();
+  if (Array.isArray(existing?.trustedWorkspaces)) {
+    for (const entry of existing.trustedWorkspaces) {
+      if (typeof entry === 'string' && entry.trim()) trusted.add(entry);
+    }
+  }
+  trusted.add(resolve(cwd));
+  return JSON.stringify({ trustedWorkspaces: [...trusted] });
+}
+
+export function getInstanceFilePath(stateDir: string, launchId: string): string {
+  return join(stateDir, 'instances', `${launchId}.json`);
+}
+
+function safeUnlinkLauncherScript(stateDir: string, scriptPath: string | undefined): void {
+  if (!scriptPath) return;
+  const launchersRoot = resolve(join(stateDir, 'launchers'));
+  const target = resolve(scriptPath);
+  if (target === launchersRoot || !target.startsWith(`${launchersRoot}/`)) return;
+  rmSync(target, { force: true });
+}
+
+export function cleanupInstanceFiles(stateDir: string, rec: ManagedInstanceRecord): void {
+  rmSync(getInstanceFilePath(stateDir, rec.launchId), { force: true });
+  safeUnlinkLauncherScript(stateDir, rec.launcherScriptPath);
+}
+
+export function writeManagedInstance(filePath: string, rec: ManagedInstanceRecord): void {
+  writeAtomicPrivateJson(filePath, rec);
+}
+
+export function readManagedInstances(stateDir: string): ManagedInstanceRecord[] {
+  const dir = join(stateDir, 'instances');
+  if (!existsSync(dir)) return [];
+  let files: string[] = [];
+  try {
+    files = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const records: ManagedInstanceRecord[] = [];
+  for (const file of files) {
+    if (!file.endsWith('.json') || file.includes('.tmp.')) continue;
+    const parsed = readJsonSafe<Partial<ManagedInstanceRecord>>(join(dir, file));
+    if (
+      parsed &&
+      typeof parsed.launchId === 'string' &&
+      typeof parsed.cwd === 'string' &&
+      typeof parsed.startedAt === 'string'
+    ) {
+      records.push(parsed as ManagedInstanceRecord);
+    }
+  }
+  return records.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+}
+
+function isManagedInstanceLive(rec: ManagedInstanceRecord, now = Date.now()): boolean {
+  if (isVerifiedPeerPidAlive(rec.agyPid) || isVerifiedPeerPidAlive(rec.launcherPid)) {
+    return true;
+  }
+  if (rec.agyPid === undefined && rec.launcherPid === undefined) {
+    const started = Date.parse(rec.startedAt);
+    return !Number.isNaN(started) && now - started < NEW_INSTANCE_GRACE_MS;
+  }
+  return false;
+}
+
+/**
+ * Removes instance metadata and launcher scripts for managed processes that have already exited.
+ */
+export function pruneStaleInstances(stateDir: string, now = Date.now()): ManagedInstanceRecord[] {
+  const live: ManagedInstanceRecord[] = [];
+  for (const rec of readManagedInstances(stateDir)) {
+    if (isManagedInstanceLive(rec, now)) {
+      live.push(rec);
+    } else {
+      cleanupInstanceFiles(stateDir, rec);
+    }
+  }
+  return live;
+}
+
+function buildProbeRegistration(cwd: string) {
+  const now = Date.now();
+  return {
+    name: `pi-comms-ctl-${process.pid}`,
+    cwd,
+    model: 'control',
+    pid: process.pid,
+    startedAt: now,
+    lastActivity: now,
+    runtimeId: randomUUID(),
+    pairConsentV1: true,
+    durableMailboxV1: true,
+  };
+}
+
+/**
+ * Queries currently connected broker sessions, optionally without spawning a broker when idle.
+ */
+export async function queryOnlineSessions(
+  brokerEntryUrl: URL,
+  env: NodeJS.ProcessEnv,
+  options: { startBrokerIfMissing: boolean },
+): Promise<{ brokerOnline: boolean; sessions: SessionInfo[] }> {
+  const probeId = randomUUID();
+  const client = new IntercomClient();
+  const registration = buildProbeRegistration(process.cwd());
+
+  if (!options.startBrokerIfMissing) {
+    const target = getBrokerConnectTarget(process.platform, env);
+    if (typeof target === 'string' && !existsSync(target)) {
+      return { brokerOnline: false, sessions: [] };
+    }
+    try {
+      await client.connect(registration, probeId);
+      const sessions = (await client.listSessions()).filter((s) => s.id !== probeId);
+      return { brokerOnline: true, sessions };
+    } catch {
+      return { brokerOnline: false, sessions: [] };
+    } finally {
+      await client.disconnect().catch(() => {});
+    }
+  }
+
+  try {
+    await connect(probeId, registration, client, brokerEntryUrl);
+    const sessions = (await client.listSessions()).filter((s) => s.id !== probeId);
+    return { brokerOnline: true, sessions };
+  } finally {
+    await client.disconnect().catch(() => {});
+  }
+}
+
+function pickAutoPeerName(online: SessionInfo[], saved: PeerRegistryRecord[]): string {
+  const used = new Set<string>();
+  for (const s of online) {
+    if (s.name) used.add(s.name);
+  }
+  for (const p of saved) {
+    if (p.enabled && p.name) used.add(p.name);
+  }
+  for (let i = 1; ; i++) {
+    const candidate = `agy-${i}`;
+    if (!used.has(candidate)) return candidate;
+  }
+}
+
+function isAgySession(session: SessionInfo, savedById: Map<string, PeerRegistryRecord>): boolean {
+  return session.model === 'antigravity' || savedById.has(session.id);
+}
+
+function resolveLinuxTerminal(env: NodeJS.ProcessEnv, title: string, scriptPath: string) {
+  const custom = env.PI_COMMS_AGY_TERMINAL?.trim();
+  if (custom) {
+    const matchingSpec = LINUX_TERMINALS.find((t) => t.bin === custom || custom.endsWith(`/${t.bin}`));
+    if (matchingSpec && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) {
+      throw new Error(
+        'TERMINAL_UNAVAILABLE: no graphical display (DISPLAY/WAYLAND_DISPLAY) is available to open a visible Antigravity window.',
+      );
+    }
+    const resolved = resolveExecutableOnPath(custom, env);
+    if (!resolved) {
+      throw new Error(`TERMINAL_UNAVAILABLE: configured PI_COMMS_AGY_TERMINAL "${custom}" was not found.`);
+    }
+    return {
+      bin: resolved,
+      args: matchingSpec ? matchingSpec.args(title, scriptPath) : [scriptPath],
+      label: custom,
+    };
+  }
+
+  if (!env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) {
+    throw new Error(
+      'TERMINAL_UNAVAILABLE: no graphical display (DISPLAY/WAYLAND_DISPLAY) is available to open a visible Antigravity window.',
+    );
+  }
+
+  const userTerm = env.TERMINAL?.trim();
+  if (userTerm) {
+    const matchingSpec = LINUX_TERMINALS.find((t) => t.bin === userTerm || userTerm.endsWith(`/${t.bin}`));
+    const resolved = resolveExecutableOnPath(userTerm, env);
+    if (resolved) {
+      return {
+        bin: resolved,
+        args: matchingSpec ? matchingSpec.args(title, scriptPath) : ['-e', scriptPath],
+        label: userTerm,
+      };
+    }
+  }
+
+  for (const spec of LINUX_TERMINALS) {
+    const resolved = resolveExecutableOnPath(spec.bin, env);
+    if (resolved) {
+      return { bin: resolved, args: spec.args(title, scriptPath), label: spec.bin };
+    }
+  }
+
+  throw new Error(
+    'TERMINAL_UNAVAILABLE: no graphical terminal emulator was found on Linux (checked x-terminal-emulator, gnome-terminal, konsole, xfce4-terminal, kitty, alacritty, ghostty, wezterm, xterm).',
+  );
+}
+
+interface LaunchTerminalOptions {
+  stateDir: string;
+  intercomDir: string;
+  cliPath: string;
+  agyBin: string;
+  cwd: string;
+  name?: string;
+  resumeId?: string;
+  model?: string;
+  extraArgs: string[];
+  env: NodeJS.ProcessEnv;
+}
+
+async function spawnDetachedAndVerify(
+  bin: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  terminalLabel: string,
+): Promise<void> {
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const child = spawn(bin, args, { detached: true, stdio: 'ignore', env });
+    const onSpawn = () => {
+      child.off('error', onError);
+      child.unref();
+      resolvePromise();
+    };
+    const onError = (err: Error) => {
+      child.off('spawn', onSpawn);
+      rejectPromise(new Error(`TERMINAL_LAUNCH_FAILED: could not launch ${terminalLabel} (${err.message})`));
+    };
+    child.once('spawn', onSpawn);
+    child.once('error', onError);
+  });
+}
+
+async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
+  launchId: string;
+  instanceFile: string;
+  record: ManagedInstanceRecord;
+}> {
+  if (process.platform === 'win32') {
+    throw new Error('UNSUPPORTED_PLATFORM: Windows visible terminal launch is scheduled for Phase 2');
+  }
+
+  const launchId = randomUUID();
+  const resolvedCwd = resolve(opts.cwd);
+  const label = opts.name || opts.resumeId?.slice(0, 8) || 'peer';
+  const title = `pi-comms: ${label}`;
+  const home = opts.env.HOME?.trim() || homedir();
+  const nodeBin = resolveNodeExecutable(opts.env);
+  const ext = process.platform === 'darwin' ? '.command' : '.sh';
+  const launchersDir = ensurePrivateDir(join(opts.stateDir, 'launchers'));
+  const launcherScriptPath = join(launchersDir, `${launchId}${ext}`);
+  const instanceFile = getInstanceFilePath(opts.stateDir, launchId);
+
+  const pathAdditions = [
+    ...(nodeBin.includes('/') ? [dirname(nodeBin)] : []),
+    ...(opts.agyBin.includes('/') ? [dirname(opts.agyBin)] : []),
+    join(home, '.local/bin'),
+  ];
+  const pathPrefix = [...new Set(pathAdditions)].join(':');
+
+  const hasExplicitSettings = opts.extraArgs.some((a) => a === '--settings' || a.startsWith('--settings='));
+  let tsxImport = 'tsx';
+  if (opts.cliPath.endsWith('.ts')) {
+    try {
+      tsxImport = import.meta.resolve('tsx');
+    } catch {}
+  }
+  const cliArgs: string[] = [
+    ...(opts.cliPath.endsWith('.ts') ? ['--import', tsxImport] : []),
+    opts.cliPath,
+    ...(opts.resumeId ? [`--resume=${opts.resumeId}`] : []),
+    ...(opts.name ? [`--name=${opts.name}`] : []),
+    ...(opts.model ? [`--model=${opts.model}`] : []),
+    ...(hasExplicitSettings ? [] : ['--settings', buildTrustedWorkspaceSettingsArg(resolvedCwd, opts.env)]),
+    ...opts.extraArgs,
+  ];
+
+  const envExports: string[] = [
+    ...(pathPrefix ? [`export PATH=${shellSingleQuote(pathPrefix)}:"$PATH"`] : []),
+    `export PI_COMMS_BROKER_DIR=${shellSingleQuote(opts.intercomDir)}`,
+    `export PI_COMMS_AGY_BIN=${shellSingleQuote(opts.agyBin)}`,
+    `export PI_COMMS_AGY_INSTANCE_FILE=${shellSingleQuote(instanceFile)}`,
+  ];
+  for (const key of ['HOME', 'PI_CODING_AGENT_DIR', 'PI_COMMS_AGY_RUN_DIR'] as const) {
+    const val = opts.env[key]?.trim();
+    if (val) envExports.push(`export ${key}=${shellSingleQuote(val)}`);
+  }
+
+  const scriptLines = [
+    '#!/usr/bin/env bash',
+    `printf '\\033]0;%s\\007' ${shellSingleQuote(title)}`,
+    `cd ${shellSingleQuote(resolvedCwd)} || exit 1`,
+    ...envExports,
+    `exec ${shellSingleQuote(nodeBin)} ${cliArgs.map(shellSingleQuote).join(' ')}`,
+    '',
+  ];
+  writeFileSync(launcherScriptPath, scriptLines.join('\n'), { mode: 0o700 });
+  chmodSync(launcherScriptPath, 0o700);
+
+  let terminalLabel = 'Terminal.app';
+  const record: ManagedInstanceRecord = {
+    launchId,
+    ...(opts.name ? { name: opts.name } : {}),
+    ...(opts.resumeId ? { conversationId: opts.resumeId } : {}),
+    cwd: resolvedCwd,
+    launcherScriptPath,
+    startedAt: new Date().toISOString(),
+  };
+
+  try {
+    if (process.platform === 'darwin') {
+      const override = opts.env.PI_COMMS_AGY_TERMINAL?.trim();
+      if (override && (override.includes('/') || isAbsolute(override))) {
+        if (!isExecutableFile(override)) {
+          throw new Error(`TERMINAL_UNAVAILABLE: configured PI_COMMS_AGY_TERMINAL "${override}" is not executable.`);
+        }
+        terminalLabel = override;
+        record.terminal = terminalLabel;
+        writeManagedInstance(instanceFile, record);
+        await spawnDetachedAndVerify(override, [launcherScriptPath], opts.env, terminalLabel);
+      } else {
+        const appName = override || 'Terminal';
+        terminalLabel = appName;
+        record.terminal = appName;
+        writeManagedInstance(instanceFile, record);
+        const res = spawnSync('open', ['-a', appName, launcherScriptPath], { encoding: 'utf8' });
+        if (res.error || res.status !== 0) {
+          const detail = res.error?.message || res.stderr?.trim() || `exit status ${res.status}`;
+          throw new Error(`TERMINAL_LAUNCH_FAILED: could not open ${appName} (${detail})`);
+        }
+      }
+    } else {
+      const term = resolveLinuxTerminal(opts.env, title, launcherScriptPath);
+      record.terminal = term.label;
+      writeManagedInstance(instanceFile, record);
+      await spawnDetachedAndVerify(term.bin, term.args, opts.env, term.label);
+    }
+  } catch (err) {
+    cleanupInstanceFiles(opts.stateDir, record);
+    throw err;
+  }
+
+  return { launchId, instanceFile, record };
+}
+
+async function waitForPeerOnline(opts: {
+  brokerEntryUrl: URL;
+  env: NodeJS.ProcessEnv;
+  targetId?: string;
+  targetName?: string;
+  preExistingIds: Set<string>;
+  instanceFile: string;
+  timeoutMs: number;
+}): Promise<SessionInfo> {
+  const probeId = randomUUID();
+  const client = new IntercomClient();
+  const label = opts.targetName || opts.targetId || 'antigravity';
+  await connect(probeId, buildProbeRegistration(process.cwd()), client, opts.brokerEntryUrl);
+
+  try {
+    const deadline = Date.now() + opts.timeoutMs;
+    while (Date.now() < deadline) {
+      const sessions = (await client.listSessions()).filter((s) => s.id !== probeId);
+      const match = opts.targetId
+        ? sessions.find((s) => s.id === opts.targetId)
+        : opts.targetName
+          ? sessions.find(
+              (s) => s.model === 'antigravity' && s.name === opts.targetName && !opts.preExistingIds.has(s.id),
+            )
+          : sessions.find((s) => s.model === 'antigravity' && !opts.preExistingIds.has(s.id));
+
+      if (match) {
+        const current = readJsonSafe<ManagedInstanceRecord>(opts.instanceFile);
+        if (current) {
+          writeManagedInstance(opts.instanceFile, {
+            ...current,
+            conversationId: match.id,
+            name: match.name ?? current.name,
+            updatedAt: new Date().toISOString(),
+          });
+        }
+        return match;
+      }
+
+      if (!existsSync(opts.instanceFile)) {
+        throw new Error(
+          'AGY_EXITED_EARLY: Antigravity exited before connecting to pi-comms — check the Antigravity window for sign-in ("agy login") or startup errors.',
+        );
+      }
+      const rec = readJsonSafe<ManagedInstanceRecord>(opts.instanceFile);
+      if (rec?.agyPid !== undefined && !isVerifiedPeerPidAlive(rec.agyPid)) {
+        throw new Error(
+          'AGY_EXITED_EARLY: Antigravity exited before connecting to pi-comms — check the Antigravity window for sign-in ("agy login") or startup errors.',
+        );
+      }
+
+      await sleep(500);
+    }
+
+    const timeoutSec = Math.round(opts.timeoutMs / 1000);
+    throw new Error(
+      `AGY_CONNECT_TIMEOUT: Timed out after ${timeoutSec}s waiting for Antigravity peer "${label}" to connect — check the opened Antigravity window (you may need to complete "agy login" or check startup output).`,
+    );
+  } finally {
+    await client.disconnect().catch(() => {});
+  }
+}
+
+function readFlagValue(args: string[], i: number, flag: string): { value: string; nextIndex: number } {
+  const eqPrefix = `${flag}=`;
+  if (args[i].startsWith(eqPrefix)) {
+    const val = args[i].slice(eqPrefix.length);
+    if (!val.trim()) throw new Error(`INVALID_INPUT: ${flag}= requires a non-empty value`);
+    return { value: val.trim(), nextIndex: i };
+  }
+  const next = args[i + 1];
+  if (!next || next.startsWith('-')) {
+    throw new Error(`INVALID_INPUT: ${flag} requires a value`);
+  }
+  return { value: next.trim(), nextIndex: i + 1 };
+}
+
+function parseTimeoutMs(raw: string): number {
+  const sec = Number(raw);
+  if (!Number.isFinite(sec) || sec <= 0 || sec > 600) {
+    throw new Error('INVALID_INPUT: --timeout must be a number of seconds between 1 and 600');
+  }
+  return sec * 1000;
+}
+
+function parseSpawnArgs(argv: string[]) {
+  let name: string | undefined;
+  let cwd: string | undefined;
+  let model: string | undefined;
+  let fresh = false;
+  let wait = true;
+  let timeoutMs = DEFAULT_WAIT_TIMEOUT_MS;
+  let json = false;
+  const extraArgs: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') {
+      extraArgs.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg === '--fresh') fresh = true;
+    else if (arg === '--wait') wait = true;
+    else if (arg === '--no-wait') wait = false;
+    else if (arg === '--json') json = true;
+    else if (arg === '--name' || arg.startsWith('--name=')) {
+      const parsed = readFlagValue(argv, i, '--name');
+      name = parsed.value;
+      i = parsed.nextIndex;
+    } else if (arg === '--cwd' || arg.startsWith('--cwd=')) {
+      const parsed = readFlagValue(argv, i, '--cwd');
+      cwd = parsed.value;
+      i = parsed.nextIndex;
+    } else if (arg === '--model' || arg.startsWith('--model=')) {
+      const parsed = readFlagValue(argv, i, '--model');
+      model = parsed.value;
+      i = parsed.nextIndex;
+    } else if (arg === '--timeout' || arg.startsWith('--timeout=')) {
+      const parsed = readFlagValue(argv, i, '--timeout');
+      timeoutMs = parseTimeoutMs(parsed.value);
+      i = parsed.nextIndex;
+    } else {
+      throw new Error(`UNKNOWN_FLAG: unknown option "${arg}" for spawn`);
+    }
+  }
+
+  return { name, cwd, model, fresh, wait, timeoutMs, json, extraArgs };
+}
+
+function parseWakeArgs(argv: string[]) {
+  let target: string | undefined;
+  let cwd: string | undefined;
+  let model: string | undefined;
+  let wait = true;
+  let timeoutMs = DEFAULT_WAIT_TIMEOUT_MS;
+  let json = false;
+  const extraArgs: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') {
+      extraArgs.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg === '--wait') wait = true;
+    else if (arg === '--no-wait') wait = false;
+    else if (arg === '--json') json = true;
+    else if (arg === '--target' || arg.startsWith('--target=')) {
+      const parsed = readFlagValue(argv, i, '--target');
+      target = parsed.value;
+      i = parsed.nextIndex;
+    } else if (arg === '--cwd' || arg.startsWith('--cwd=')) {
+      const parsed = readFlagValue(argv, i, '--cwd');
+      cwd = parsed.value;
+      i = parsed.nextIndex;
+    } else if (arg === '--model' || arg.startsWith('--model=')) {
+      const parsed = readFlagValue(argv, i, '--model');
+      model = parsed.value;
+      i = parsed.nextIndex;
+    } else if (arg === '--timeout' || arg.startsWith('--timeout=')) {
+      const parsed = readFlagValue(argv, i, '--timeout');
+      timeoutMs = parseTimeoutMs(parsed.value);
+      i = parsed.nextIndex;
+    } else if (!arg.startsWith('-') && !target) {
+      target = arg.trim();
+    } else {
+      throw new Error(`UNKNOWN_FLAG: unknown option "${arg}" for wake`);
+    }
+  }
+
+  if (!target) {
+    throw new Error('INVALID_INPUT: wake requires a peer name or conversation UUID');
+  }
+  return { target, cwd, model, wait, timeoutMs, json, extraArgs };
+}
+
+function parseStopArgs(argv: string[]) {
+  let target: string | undefined;
+  let all = false;
+  let json = false;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--all') all = true;
+    else if (arg === '--json') json = true;
+    else if (arg === '--target' || arg.startsWith('--target=')) {
+      const parsed = readFlagValue(argv, i, '--target');
+      target = parsed.value;
+      i = parsed.nextIndex;
+    } else if (!arg.startsWith('-') && !target) {
+      target = arg.trim();
+    } else {
+      throw new Error(`UNKNOWN_FLAG: unknown option "${arg}" for stop`);
+    }
+  }
+
+  if (!all && !target) {
+    throw new Error('INVALID_INPUT: stop requires a peer name/UUID or --all');
+  }
+  if (all && target) {
+    throw new Error('INVALID_INPUT: stop accepts either a target peer or --all, not both');
+  }
+  return { target, all, json };
+}
+
+function parseStatusArgs(argv: string[]) {
+  let json = false;
+  for (const arg of argv) {
+    if (arg === '--json') json = true;
+    else throw new Error(`UNKNOWN_FLAG: unknown option "${arg}" for status (supported: --json)`);
+  }
+  return { json };
+}
+
+function toPeerItem(
+  session: SessionInfo,
+  managed: ManagedInstanceRecord | undefined,
+  registryRec: PeerRegistryRecord | undefined,
+): AgyPeerStatusItem {
+  return {
+    id: session.id,
+    name: session.name || registryRec?.name || managed?.name,
+    cwd: session.cwd || registryRec?.cwd || managed?.cwd,
+    status: 'online',
+    managed: Boolean(managed),
+    ...(managed ? { launchId: managed.launchId, ...(managed.agyPid ? { agyPid: managed.agyPid } : {}) } : {}),
+    updatedAt: registryRec?.updatedAt ?? new Date(session.lastActivity).toISOString(),
+  };
+}
+
+function validateWorkspaceCwd(cwd: string): string {
+  const resolved = resolve(cwd);
+  if (!existsSync(resolved) || !statSync(resolved).isDirectory()) {
+    throw new Error(`INVALID_INPUT: workspace directory does not exist: ${resolved}`);
+  }
+  return resolved;
+}
+
+async function launchAndAwaitWake(opts: {
+  deps: LauncherDeps;
+  env: NodeJS.ProcessEnv;
+  stateDir: string;
+  intercomDir: string;
+  brokerEntryUrl: URL;
+  agyBin: string;
+  pluginState: 'installed' | 'present';
+  targetId: string;
+  name?: string;
+  cwd: string;
+  model?: string;
+  extraArgs: string[];
+  wait: boolean;
+  timeoutMs: number;
+  onlineSessions: SessionInfo[];
+  savedPeer?: PeerRegistryRecord;
+  managedInstances: ManagedInstanceRecord[];
+}) {
+  const existingOnline = opts.onlineSessions.find((s) => s.id === opts.targetId);
+  if (existingOnline) {
+    const managed = opts.managedInstances.find((m) => m.conversationId === existingOnline.id);
+    return {
+      ok: true,
+      action: 'already_online' as const,
+      pluginState: opts.pluginState,
+      peer: toPeerItem(existingOnline, managed, opts.savedPeer),
+    };
+  }
+
+  const preExistingIds = new Set(opts.onlineSessions.map((s) => s.id));
+  const launched = await launchInVisibleTerminal({
+    stateDir: opts.stateDir,
+    intercomDir: opts.intercomDir,
+    cliPath: opts.deps.cliPath,
+    agyBin: opts.agyBin,
+    cwd: opts.cwd,
+    name: opts.name,
+    resumeId: opts.targetId,
+    model: opts.model,
+    extraArgs: opts.extraArgs,
+    env: opts.env,
+  });
+
+  if (!opts.wait) {
+    return {
+      ok: true,
+      action: 'launching' as const,
+      pluginState: opts.pluginState,
+      launchId: launched.launchId,
+      peer: {
+        id: opts.targetId,
+        ...(opts.name ? { name: opts.name } : {}),
+        cwd: resolvedOrOriginal(opts.cwd),
+        status: 'offline' as const,
+        managed: true,
+        launchId: launched.launchId,
+      },
+    };
+  }
+
+  const session = await waitForPeerOnline({
+    brokerEntryUrl: opts.brokerEntryUrl,
+    env: opts.env,
+    targetId: opts.targetId,
+    targetName: opts.name,
+    preExistingIds,
+    instanceFile: launched.instanceFile,
+    timeoutMs: opts.timeoutMs,
+  });
+  const latest = readJsonSafe<ManagedInstanceRecord>(launched.instanceFile) ?? launched.record;
+  return {
+    ok: true,
+    action: 'woken' as const,
+    pluginState: opts.pluginState,
+    peer: toPeerItem(session, latest, opts.savedPeer),
+  };
+}
+
+function resolvedOrOriginal(dirPath: string): string {
+  return resolve(dirPath);
+}
+
+/**
+ * Runs `pi-comms-agy spawn` — ensures plugin install, wakes matching saved peer or spawns a new window.
+ */
+export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const opts = parseSpawnArgs(argv);
+  const agyBin = verifyAgyBinary(env);
+  const pluginState = deps.ensurePluginInstalled(env);
+  const intercomDir = getIntercomDirPath(getAgentDirPath(env), env);
+  const stateDir = resolveAgyStateDir(env);
+  const brokerEntryUrl = resolveBrokerEntryUrl(import.meta.url);
+  const managedInstances = pruneStaleInstances(stateDir);
+  const { sessions: onlineSessions } = await queryOnlineSessions(brokerEntryUrl, env, { startBrokerIfMissing: true });
+  const registry = new PeerRegistry(stateDir);
+  const savedPeers = registry.list();
+  const savedById = new Map(savedPeers.map((p) => [p.conversationId, p]));
+  const onlineAgySessions = onlineSessions.filter((s) => isAgySession(s, savedById));
+  const label = opts.name ?? pickAutoPeerName(onlineAgySessions, savedPeers);
+
+  if (!opts.fresh) {
+    const existingOnline = onlineAgySessions.find((s) => s.name === label);
+    if (existingOnline) {
+      const managed = managedInstances.find(
+        (m) => m.conversationId === existingOnline.id || (!m.conversationId && m.name === label),
+      );
+      const saved = registry.get(existingOnline.id);
+      const payload = {
+        ok: true,
+        action: 'already_online' as const,
+        pluginState,
+        peer: toPeerItem(existingOnline, managed, saved),
+      };
+      printSpawnResult(payload, opts.json);
+      return;
+    }
+
+    const matchingSaved = savedPeers.filter((p) => p.enabled && p.name === label);
+    if (matchingSaved.length > 1) {
+      throw new Error(
+        `AMBIGUOUS_PEER: multiple saved Antigravity peers named "${label}": ${matchingSaved.map((m) => m.conversationId).join(', ')}. Use "wake <uuid>" or pass --fresh.`,
+      );
+    }
+    if (matchingSaved.length === 1) {
+      const saved = matchingSaved[0];
+      const wakeCwd = validateWorkspaceCwd(opts.cwd ?? (saved.cwd && existsSync(saved.cwd) ? saved.cwd : process.cwd()));
+      const payload = await launchAndAwaitWake({
+        deps,
+        env,
+        stateDir,
+        intercomDir,
+        brokerEntryUrl,
+        agyBin,
+        pluginState,
+        targetId: saved.conversationId,
+        name: saved.name ?? label,
+        cwd: wakeCwd,
+        model: opts.model,
+        extraArgs: opts.extraArgs,
+        wait: opts.wait,
+        timeoutMs: opts.timeoutMs,
+        onlineSessions: onlineAgySessions,
+        savedPeer: saved,
+        managedInstances,
+      });
+      printSpawnResult(payload, opts.json);
+      return;
+    }
+  }
+
+  const spawnCwd = validateWorkspaceCwd(opts.cwd ?? process.cwd());
+  const preExistingIds = new Set(onlineSessions.map((s) => s.id));
+  const launched = await launchInVisibleTerminal({
+    stateDir,
+    intercomDir,
+    cliPath: deps.cliPath,
+    agyBin,
+    cwd: spawnCwd,
+    name: label,
+    model: opts.model,
+    extraArgs: opts.extraArgs,
+    env,
+  });
+
+  if (!opts.wait) {
+    printSpawnResult(
+      {
+        ok: true,
+        action: 'launching' as const,
+        pluginState,
+        launchId: launched.launchId,
+        name: label,
+        cwd: spawnCwd,
+      },
+      opts.json,
+    );
+    return;
+  }
+
+  const session = await waitForPeerOnline({
+    brokerEntryUrl,
+    env,
+    targetName: label,
+    preExistingIds,
+    instanceFile: launched.instanceFile,
+    timeoutMs: opts.timeoutMs,
+  });
+  const latest = readJsonSafe<ManagedInstanceRecord>(launched.instanceFile) ?? launched.record;
+  const saved = registry.get(session.id);
+  printSpawnResult({ ok: true, action: 'spawned' as const, pluginState, peer: toPeerItem(session, latest, saved) }, opts.json);
+}
+
+/**
+ * Runs `pi-comms-agy wake` — reopens an existing saved peer conversation in a visible terminal window.
+ */
+export async function cmdWake(argv: string[], deps: LauncherDeps, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const opts = parseWakeArgs(argv);
+  const agyBin = verifyAgyBinary(env);
+  const pluginState = deps.ensurePluginInstalled(env);
+  const intercomDir = getIntercomDirPath(getAgentDirPath(env), env);
+  const stateDir = resolveAgyStateDir(env);
+  const brokerEntryUrl = resolveBrokerEntryUrl(import.meta.url);
+  const managedInstances = pruneStaleInstances(stateDir);
+  const registry = new PeerRegistry(stateDir);
+  const savedById = new Map(registry.list().map((p) => [p.conversationId, p]));
+  const { sessions: onlineSessions } = await queryOnlineSessions(brokerEntryUrl, env, { startBrokerIfMissing: true });
+  const onlineAgySessions = onlineSessions.filter((s) => isAgySession(s, savedById));
+
+  let targetId: string;
+  const onlineByExactName = onlineAgySessions.find((s) => s.name === opts.target || s.id === opts.target);
+  if (onlineByExactName) {
+    targetId = onlineByExactName.id;
+  } else {
+    targetId = await deps.resolveResumeTarget(opts.target, agyBin);
+  }
+
+  const saved = UUID_RE.test(targetId) ? registry.get(targetId) : undefined;
+  const wakeName = saved?.name ?? (!UUID_RE.test(opts.target) ? opts.target : undefined);
+  const wakeCwd = validateWorkspaceCwd(opts.cwd ?? (saved?.cwd && existsSync(saved.cwd) ? saved.cwd : process.cwd()));
+
+  const payload = await launchAndAwaitWake({
+    deps,
+    env,
+    stateDir,
+    intercomDir,
+    brokerEntryUrl,
+    agyBin,
+    pluginState,
+    targetId,
+    name: wakeName,
+    cwd: wakeCwd,
+    model: opts.model,
+    extraArgs: opts.extraArgs,
+    wait: opts.wait,
+    timeoutMs: opts.timeoutMs,
+    onlineSessions: onlineAgySessions,
+    savedPeer: saved,
+    managedInstances,
+  });
+  printSpawnResult(payload, opts.json);
+}
+
+/**
+ * Runs `pi-comms-agy status` — reads live broker status (without starting broker) + saved registry + managed PIDs.
+ */
+export async function cmdStatus(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const opts = parseStatusArgs(argv);
+  const stateDir = resolveAgyStateDir(env);
+  const brokerEntryUrl = resolveBrokerEntryUrl(import.meta.url);
+  const managedInstances = pruneStaleInstances(stateDir);
+  const { brokerOnline, sessions: onlineSessions } = await queryOnlineSessions(brokerEntryUrl, env, {
+    startBrokerIfMissing: false,
+  });
+  const registry = new PeerRegistry(stateDir);
+  const savedPeers = registry.list();
+  const savedById = new Map(savedPeers.map((p) => [p.conversationId, p]));
+  const managedByConvId = new Map<string, ManagedInstanceRecord>();
+  const managedByName = new Map<string, ManagedInstanceRecord>();
+  for (const inst of managedInstances) {
+    if (inst.conversationId) managedByConvId.set(inst.conversationId, inst);
+    else if (inst.name && !managedByName.has(inst.name)) managedByName.set(inst.name, inst);
+  }
+
+  const items: AgyPeerStatusItem[] = [];
+  const seenIds = new Set<string>();
+  const matchedLaunchIds = new Set<string>();
+
+  for (const s of onlineSessions) {
+    if (!isAgySession(s, savedById)) continue;
+    const saved = savedById.get(s.id);
+    const managed = managedByConvId.get(s.id) ?? (s.name ? managedByName.get(s.name) : undefined);
+    if (managed) matchedLaunchIds.add(managed.launchId);
+    seenIds.add(s.id);
+    items.push(toPeerItem(s, managed, saved));
+  }
+
+  for (const peer of savedPeers) {
+    if (!peer.enabled || seenIds.has(peer.conversationId)) continue;
+    seenIds.add(peer.conversationId);
+    items.push({
+      id: peer.conversationId,
+      ...(peer.name ? { name: peer.name } : {}),
+      ...(peer.cwd ? { cwd: peer.cwd } : {}),
+      status: 'offline',
+      managed: false,
+      updatedAt: peer.updatedAt,
+    });
+  }
+
+  for (const inst of managedInstances) {
+    if ((inst.conversationId && seenIds.has(inst.conversationId)) || matchedLaunchIds.has(inst.launchId)) continue;
+    items.push({
+      id: inst.conversationId ?? inst.launchId,
+      ...(inst.name ? { name: inst.name } : {}),
+      cwd: inst.cwd,
+      status: 'offline',
+      managed: true,
+      launchId: inst.launchId,
+      ...(inst.agyPid ? { agyPid: inst.agyPid } : {}),
+      updatedAt: inst.updatedAt ?? inst.startedAt,
+    });
+  }
+
+  const payload = { ok: true, brokerOnline, peers: items };
+  if (opts.json) {
+    console.log(JSON.stringify(payload, null, 2));
+    return;
+  }
+
+  console.log(`Broker: ${brokerOnline ? 'online' : 'offline'}`);
+  if (items.length === 0) {
+    console.log('No Antigravity peers online or saved.');
+    return;
+  }
+  console.log('ID                                    STATUS   MANAGED  NAME');
+  for (const item of items) {
+    const tag = item.managed ? 'yes' : 'no';
+    console.log(`${item.id.padEnd(36)}  ${item.status.padEnd(7)}  ${tag.padEnd(7)}  ${item.name || '(unnamed)'}`);
+  }
+}
+
+async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord): Promise<{
+  launchId: string;
+  id?: string;
+  name?: string;
+  forcedKill: boolean;
+}> {
+  const launcherAlive = isVerifiedPeerPidAlive(inst.launcherPid);
+  const agyAlive = isVerifiedPeerPidAlive(inst.agyPid);
+
+  if (launcherAlive && inst.launcherPid) {
+    try {
+      process.kill(inst.launcherPid, 'SIGTERM');
+    } catch {}
+  } else if (agyAlive && inst.agyPid) {
+    try {
+      process.kill(inst.agyPid, 'SIGTERM');
+    } catch {}
+  }
+
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline) {
+    if (!isVerifiedPeerPidAlive(inst.agyPid) && !isVerifiedPeerPidAlive(inst.launcherPid)) {
+      cleanupInstanceFiles(stateDir, inst);
+      return { launchId: inst.launchId, id: inst.conversationId, name: inst.name, forcedKill: false };
+    }
+    await sleep(100);
+  }
+
+  let forcedKill = false;
+  for (const pid of [inst.agyPid, inst.launcherPid]) {
+    if (isVerifiedPeerPidAlive(pid) && pid) {
+      forcedKill = true;
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {}
+    }
+  }
+  await sleep(250);
+  cleanupInstanceFiles(stateDir, inst);
+  return { launchId: inst.launchId, id: inst.conversationId, name: inst.name, forcedKill };
+}
+
+/**
+ * Runs `pi-comms-agy stop` — cleanly stops managed Antigravity peer windows and removes tracking files.
+ */
+export async function cmdStop(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const opts = parseStopArgs(argv);
+  const stateDir = resolveAgyStateDir(env);
+  const instances = pruneStaleInstances(stateDir);
+
+  let targets: ManagedInstanceRecord[];
+  if (opts.all) {
+    targets = instances;
+  } else {
+    const query = opts.target!;
+    const registry = new PeerRegistry(stateDir);
+    const savedById = new Map(registry.list().map((p) => [p.conversationId, p]));
+    let resolvedId: string | undefined;
+    try {
+      resolvedId = registry.resolve(query);
+    } catch {
+      resolvedId = undefined;
+    }
+
+    const { sessions: onlineSessions } = await queryOnlineSessions(resolveBrokerEntryUrl(import.meta.url), env, {
+      startBrokerIfMissing: false,
+    });
+    const onlineAgySessions = onlineSessions.filter((s) => isAgySession(s, savedById));
+    const lookupId = resolvedId ?? query;
+    const peerName =
+      savedById.get(lookupId)?.name ?? onlineAgySessions.find((s) => s.id === lookupId)?.name;
+
+    targets = instances.filter(
+      (inst) =>
+        inst.conversationId === query ||
+        inst.name === query ||
+        inst.launchId === query ||
+        (resolvedId !== undefined && inst.conversationId === resolvedId) ||
+        (!inst.conversationId && peerName !== undefined && inst.name === peerName),
+    );
+
+    if (targets.length > 1) {
+      throw new Error(
+        `AMBIGUOUS_PEER: multiple managed Antigravity peers match "${query}": ${targets.map((t) => t.conversationId || t.launchId).join(', ')}.`,
+      );
+    }
+
+    if (targets.length === 0) {
+      const unmanagedOnline = onlineAgySessions.find(
+        (s) => s.id === query || s.name === query || (resolvedId !== undefined && s.id === resolvedId),
+      );
+      if (unmanagedOnline) {
+        throw new Error(
+          `PEER_NOT_MANAGED: Antigravity peer "${query}" is online (${unmanagedOnline.id}) but was not spawned by pi-comms (cannot stop an unmanaged window remotely).`,
+        );
+      }
+      throw new Error(`PEER_NOT_FOUND: no running managed Antigravity peer matching "${query}".`);
+    }
+  }
+
+  const stopped = [];
+  for (const inst of targets) {
+    stopped.push(await stopSingleInstance(stateDir, inst));
+  }
+
+  const payload = { ok: true, action: 'stopped' as const, stopped };
+  if (opts.json) {
+    console.log(JSON.stringify(payload, null, 2));
+    return;
+  }
+  if (stopped.length === 0) {
+    console.log('No running managed Antigravity peers.');
+    return;
+  }
+  for (const item of stopped) {
+    console.log(`Stopped ${item.name || item.id || item.launchId}${item.forcedKill ? ' (forced)' : ''}.`);
+  }
+}
+
+function printSpawnResult(payload: Record<string, unknown>, json: boolean): void {
+  if (json) {
+    console.log(JSON.stringify(payload, null, 2));
+    return;
+  }
+  const peer = payload.peer as AgyPeerStatusItem | undefined;
+  const label = peer?.name || peer?.id || (payload.name as string) || 'Antigravity peer';
+  if (payload.action === 'already_online') {
+    console.log(`${label} (${peer?.id}) is already online.`);
+  } else if (payload.action === 'woken') {
+    console.log(`Woke ${label} (${peer?.id}) in a visible window [${peer?.cwd ?? ''}].`);
+  } else if (payload.action === 'launching') {
+    console.log(`Launching ${label} in a visible window (${payload.launchId}).`);
+  } else {
+    console.log(`Spawned ${label} (${peer?.id}) in a visible window [${peer?.cwd ?? ''}].`);
+  }
+}

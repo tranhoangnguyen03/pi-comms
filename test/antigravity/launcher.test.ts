@@ -1,0 +1,458 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import test, { after } from 'node:test';
+import { promisify } from 'node:util';
+import { IntercomClient } from '../../src/transport/broker/client.ts';
+import { connect } from '../../src/transport/start.ts';
+import { buildTrustedWorkspaceSettingsArg, isPidAlive } from '../../src/adapters/antigravity/launcher.ts';
+
+const execFileAsync = promisify(execFile);
+
+const repoRoot = resolve(import.meta.dirname, '../..');
+const srcCliPath = join(repoRoot, 'src/adapters/antigravity/cli.ts');
+const tsxLoader = import.meta.resolve('tsx');
+
+const shortRoot = mkdtempSync('/tmp/pc-lt-');
+const brokerDir = join(shortRoot, 'b');
+const agentDir = join(shortRoot, 'a');
+const homeDir = join(shortRoot, 'h');
+const wsDir = join(shortRoot, 'ws');
+const binDir = join(shortRoot, 'bin');
+const pidsFile = join(shortRoot, 'pids.log');
+const invocationsFile = join(shortRoot, 'invocations.jsonl');
+const signalsFile = join(shortRoot, 'signals.jsonl');
+mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
+mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+mkdirSync(homeDir, { recursive: true });
+mkdirSync(wsDir, { recursive: true });
+mkdirSync(binDir, { recursive: true });
+
+const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+const prevBrokerDir = process.env.PI_COMMS_BROKER_DIR;
+process.env.PI_CODING_AGENT_DIR = agentDir;
+process.env.PI_COMMS_BROKER_DIR = brokerDir;
+
+after(async () => {
+  try {
+    if (existsSync(pidsFile)) {
+      for (const line of readFileSync(pidsFile, 'utf8').split('\n')) {
+        const pid = Number(line.trim());
+        if (Number.isInteger(pid) && pid > 0) {
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch {}
+        }
+      }
+    }
+  } catch {}
+  try {
+    const pid = Number(readFileSync(join(brokerDir, 'broker.pid'), 'utf8').trim());
+    if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGTERM');
+  } catch {}
+  if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+  if (prevBrokerDir === undefined) delete process.env.PI_COMMS_BROKER_DIR;
+  else process.env.PI_COMMS_BROKER_DIR = prevBrokerDir;
+  await new Promise((r) => setTimeout(r, 150));
+  rmSync(shortRoot, { recursive: true, force: true });
+});
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 8000, label = 'condition') {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+async function runCliJson(args: string[], env: NodeJS.ProcessEnv): Promise<{ code: number; json: any; stdout: string; stderr: string }> {
+  try {
+    const res = await execFileAsync(process.execPath, ['--import', tsxLoader, srcCliPath, ...args], {
+      env,
+      encoding: 'utf8',
+    });
+    return { code: 0, json: JSON.parse(res.stdout), stdout: res.stdout, stderr: res.stderr };
+  } catch (err: any) {
+    const stdout = String(err?.stdout ?? '');
+    const stderr = String(err?.stderr ?? '');
+    let parsed: any = null;
+    try {
+      parsed = stdout.trim() ? JSON.parse(stdout) : null;
+    } catch {}
+    return { code: typeof err?.code === 'number' ? err.code : 1, json: parsed, stdout, stderr };
+  }
+}
+
+test('buildTrustedWorkspaceSettingsArg merges existing settings read-only without writing disk', () => {
+  const isoHome = join(shortRoot, 'settings-home');
+  const settingsDir = join(isoHome, '.gemini/antigravity-cli');
+  mkdirSync(settingsDir, { recursive: true });
+  const settingsPath = join(settingsDir, 'settings.json');
+  const original = JSON.stringify({ trustedWorkspaces: ['/existing/ws'], otherKey: 'keep' }, null, 2);
+  writeFileSync(settingsPath, original, 'utf8');
+  const beforeStat = statSync(settingsPath);
+
+  const arg = buildTrustedWorkspaceSettingsArg(wsDir, { HOME: isoHome });
+  const parsed = JSON.parse(arg);
+  assert.deepEqual(parsed.trustedWorkspaces, ['/existing/ws', resolve(wsDir)]);
+
+  const afterStat = statSync(settingsPath);
+  assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs);
+  assert.equal(readFileSync(settingsPath, 'utf8'), original);
+});
+
+test('cli.ts forwards SIGTERM to child agy and cleans instance files without leaving orphans', async () => {
+  const sigChild = join(binDir, 'sig-child-agy');
+  const sigChildNode = join(binDir, 'sig-child-agy.mjs');
+  const sigReady = join(shortRoot, 'sig-ready.txt');
+  const sigMarker = join(shortRoot, 'sig-caught.txt');
+  const instanceFile = join(shortRoot, 'tracked-instance.json');
+  writeFileSync(
+    sigChildNode,
+    `import { writeFileSync } from 'node:fs';
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+  process.on(sig, () => {
+    writeFileSync(${JSON.stringify(sigMarker)}, sig);
+    process.exit(0);
+  });
+}
+writeFileSync(${JSON.stringify(sigReady)}, String(process.pid));
+setInterval(() => {}, 1000);
+`,
+  );
+  writeFileSync(
+    sigChild,
+    `#!/usr/bin/env bash
+exec ${JSON.stringify(process.execPath)} ${JSON.stringify(sigChildNode)} "$@"
+`,
+    { mode: 0o700 },
+  );
+  chmodSync(sigChild, 0o700);
+  writeFileSync(instanceFile, JSON.stringify({ launchId: 'sig-test', cwd: wsDir, startedAt: new Date().toISOString() }));
+
+  const proc = spawn(process.execPath, ['--import', tsxLoader, srcCliPath, '--name', 'sig-peer'], {
+    env: {
+      ...process.env,
+      HOME: homeDir,
+      PI_CODING_AGENT_DIR: agentDir,
+      PI_COMMS_BROKER_DIR: brokerDir,
+      PI_COMMS_AGY_BIN: sigChild,
+      PI_COMMS_AGY_INSTANCE_FILE: instanceFile,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let recordedAgyPid = 0;
+  await waitFor(() => {
+    try {
+      if (!existsSync(sigReady)) return false;
+      const rec = JSON.parse(readFileSync(instanceFile, 'utf8'));
+      if (typeof rec.agyPid === 'number' && rec.agyPid > 0) {
+        recordedAgyPid = rec.agyPid;
+        return true;
+      }
+    } catch {}
+    return false;
+  }, 5000, 'cli.ts to record agyPid and child signal handler ready');
+
+  assert.equal(isPidAlive(recordedAgyPid), true);
+  proc.kill('SIGTERM');
+
+  const exit = await new Promise<{ code: number | null; signal: string | null }>((resolvePromise) => {
+    proc.on('exit', (code, signal) => resolvePromise({ code, signal }));
+  });
+  assert.equal(exit.code, 0);
+  assert.equal(existsSync(sigMarker), true, 'child agy must receive forwarded SIGTERM');
+  await waitFor(() => !isPidAlive(recordedAgyPid), 3000, 'child agy process to exit');
+  assert.equal(existsSync(instanceFile), false, 'cli.ts must remove instance file on exit');
+});
+
+test('spawn, already_online, status, stop, wake, stop --all, and error cases', async () => {
+  const fakeAgyNode = join(binDir, 'fake-agy-node.ts');
+  const fakeAgy = join(binDir, 'fake-agy');
+  const fakeTerminal = join(binDir, 'fake-terminal');
+
+  writeFileSync(
+    fakeAgyNode,
+    `import { appendFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { IntercomClient } from ${JSON.stringify(join(repoRoot, 'src/transport/broker/client.ts'))};
+import { connect } from ${JSON.stringify(join(repoRoot, 'src/transport/start.ts'))};
+import { PeerRegistry } from ${JSON.stringify(join(repoRoot, 'src/adapters/antigravity/store.ts'))};
+import { resolveAgyStateDir } from ${JSON.stringify(join(repoRoot, 'src/adapters/antigravity/paths.ts'))};
+
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(pidsFile)}, process.pid + '\\n');
+appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify({
+  argv: args,
+  name: process.env.PI_COMMS_AGY_NAME ?? null,
+  brokerDir: process.env.PI_COMMS_BROKER_DIR ?? null,
+  cwd: process.cwd(),
+  pid: process.pid,
+}) + '\\n');
+
+const resumeIdx = args.indexOf('--resume');
+const convId = resumeIdx >= 0 && args[resumeIdx + 1] ? args[resumeIdx + 1] : randomUUID();
+const peerName = process.env.PI_COMMS_AGY_NAME || undefined;
+
+async function main() {
+  new PeerRegistry(resolveAgyStateDir()).upsert(convId, {
+    enabled: true,
+    ...(peerName ? { name: peerName } : {}),
+    cwd: process.cwd(),
+  });
+
+  const client = new IntercomClient();
+  const brokerUrl = pathToFileURL(${JSON.stringify(join(repoRoot, 'plugins/antigravity/dist/transport/broker/broker.js'))});
+  await connect(convId, {
+    name: peerName ?? 'unnamed',
+    cwd: process.cwd(),
+    model: 'antigravity',
+    pid: process.pid,
+    startedAt: Date.now(),
+    lastActivity: Date.now(),
+    runtimeId: randomUUID(),
+    pairConsentV1: true,
+    durableMailboxV1: true,
+  }, client, brokerUrl);
+
+  const shutdown = async (sig) => {
+    appendFileSync(${JSON.stringify(signalsFile)}, JSON.stringify({ signal: sig, pid: process.pid, convId }) + '\\n');
+    await client.disconnect().catch(() => {});
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGHUP', () => void shutdown('SIGHUP'));
+  setInterval(() => {}, 1000);
+}
+void main();
+`,
+  );
+
+  writeFileSync(
+    fakeAgy,
+    `#!/usr/bin/env bash
+exec ${JSON.stringify(process.execPath)} --import ${JSON.stringify(tsxLoader)} ${JSON.stringify(fakeAgyNode)} "$@"
+`,
+    { mode: 0o700 },
+  );
+  chmodSync(fakeAgy, 0o700);
+
+  writeFileSync(
+    fakeTerminal,
+    `#!/usr/bin/env bash
+nohup bash "$1" >/dev/null 2>&1 &
+`,
+    { mode: 0o700 },
+  );
+  chmodSync(fakeTerminal, 0o700);
+
+  const testEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: homeDir,
+    PI_CODING_AGENT_DIR: agentDir,
+    PI_COMMS_BROKER_DIR: brokerDir,
+    PI_COMMS_AGY_BIN: fakeAgy,
+    PI_COMMS_AGY_TERMINAL: fakeTerminal,
+  };
+
+  // Missing agy binary yields clear AGY_NOT_INSTALLED.
+  const missingAgyRes = await runCliJson(['spawn', '--name', 'bad', '--cwd', wsDir, '--json'], {
+    ...testEnv,
+    PI_COMMS_AGY_BIN: '/nonexistent/fake-agy-binary',
+  });
+  assert.notEqual(missingAgyRes.code, 0);
+  assert.equal(missingAgyRes.json?.error?.code, 'AGY_NOT_INSTALLED');
+
+  // Keep an online Pi session named "researcher" on the same broker to prove Pi sessions never shadow Antigravity peers.
+  const piId = randomUUID();
+  const piClient = new IntercomClient();
+  const brokerUrl = new URL(`file://${join(repoRoot, 'plugins/antigravity/dist/transport/broker/broker.js')}`);
+  await connect(
+    piId,
+    {
+      name: 'researcher',
+      cwd: wsDir,
+      model: 'claude',
+      pid: process.pid,
+      startedAt: Date.now(),
+      lastActivity: Date.now(),
+      runtimeId: randomUUID(),
+      pairConsentV1: true,
+      durableMailboxV1: true,
+    },
+    piClient,
+    brokerUrl,
+  );
+
+  // Dangling plugin symlink is automatically healed on spawn.
+  const pluginLink = join(homeDir, '.gemini/config/plugins/pi-comms');
+  mkdirSync(dirname(pluginLink), { recursive: true });
+  symlinkSync('/nonexistent/dangling-plugin-target', pluginLink);
+
+  try {
+    const spawned = await runCliJson(['spawn', '--name', 'researcher', '--cwd', wsDir, '--json'], testEnv);
+    assert.equal(spawned.code, 0, spawned.stderr || spawned.stdout);
+    assert.equal(spawned.json.ok, true);
+    assert.equal(spawned.json.action, 'spawned');
+    assert.equal(spawned.json.pluginState, 'installed');
+    assert.equal(spawned.json.peer.name, 'researcher');
+    assert.equal(spawned.json.peer.status, 'online');
+    assert.equal(spawned.json.peer.managed, true);
+    const spawnedId: string = spawned.json.peer.id;
+    const spawnedPid: number = spawned.json.peer.agyPid;
+    assert.ok(lstatSync(pluginLink).isSymbolicLink());
+    assert.equal(resolve(readlinkSync(pluginLink)), join(repoRoot, 'plugins/antigravity'));
+
+    const firstInv = JSON.parse(readFileSync(invocationsFile, 'utf8').trim().split('\n')[0]);
+    const settingsIdx = firstInv.argv.indexOf('--settings');
+    assert.ok(settingsIdx >= 0, 'spawn must pass session-only --settings');
+    assert.deepEqual(JSON.parse(firstInv.argv[settingsIdx + 1]).trustedWorkspaces, [resolve(wsDir)]);
+
+    // Duplicate spawn with same name returns already_online without spawning a 2nd window.
+    const duplicate = await runCliJson(['spawn', '--name', 'researcher', '--cwd', wsDir, '--json'], testEnv);
+    assert.equal(duplicate.code, 0);
+    assert.equal(duplicate.json.action, 'already_online');
+    assert.equal(duplicate.json.peer.id, spawnedId);
+    assert.equal(readFileSync(invocationsFile, 'utf8').trim().split('\n').length, 1);
+
+    // Status shows only the Antigravity researcher online & managed (excludes Pi peer with same name).
+    const statusOnline = await runCliJson(['status', '--json'], testEnv);
+    assert.equal(statusOnline.code, 0);
+    assert.equal(statusOnline.json.brokerOnline, true);
+    assert.equal(statusOnline.json.peers.length, 1);
+    assert.equal(statusOnline.json.peers[0].id, spawnedId);
+    assert.equal(statusOnline.json.peers[0].status, 'online');
+    assert.equal(statusOnline.json.peers[0].managed, true);
+
+    // Passing "--target=--all" treats "--all" as a literal target, never stopping managed peers.
+    const literalAllStop = await runCliJson(['stop', '--target=--all', '--json'], testEnv);
+    assert.notEqual(literalAllStop.code, 0);
+    assert.equal(literalAllStop.json?.error?.code, 'PEER_NOT_FOUND');
+    assert.equal(isPidAlive(spawnedPid), true);
+
+    // External unmanaged Antigravity peer cannot be stopped remotely.
+    const externalId = randomUUID();
+    const externalClient = new IntercomClient();
+    await connect(
+      externalId,
+      {
+        name: 'manual-agy',
+        cwd: wsDir,
+        model: 'antigravity',
+        pid: process.pid,
+        startedAt: Date.now(),
+        lastActivity: Date.now(),
+        runtimeId: randomUUID(),
+        pairConsentV1: true,
+        durableMailboxV1: true,
+      },
+      externalClient,
+      brokerUrl,
+    );
+    try {
+      const unmanagedStop = await runCliJson(['stop', 'manual-agy', '--json'], testEnv);
+      assert.notEqual(unmanagedStop.code, 0);
+      assert.equal(unmanagedStop.json?.error?.code, 'PEER_NOT_MANAGED');
+    } finally {
+      await externalClient.disconnect();
+    }
+
+    // Stop researcher cleanly.
+    const stopped = await runCliJson(['stop', 'researcher', '--json'], testEnv);
+    assert.equal(stopped.code, 0, stopped.stderr || stopped.stdout);
+    assert.equal(stopped.json.action, 'stopped');
+    assert.equal(stopped.json.stopped.length, 1);
+    assert.equal(isPidAlive(spawnedPid), false);
+    assert.equal(readdirSync(join(brokerDir, 'agy-state/instances')).length, 0);
+    assert.equal(readdirSync(join(brokerDir, 'agy-state/launchers')).length, 0);
+    assert.match(readFileSync(signalsFile, 'utf8'), /SIGTERM/);
+
+    // Attempting to stop "researcher" now fails with PEER_NOT_FOUND (Pi session with same name is ignored).
+    const stopStopped = await runCliJson(['stop', 'researcher', '--json'], testEnv);
+    assert.notEqual(stopStopped.code, 0);
+    assert.equal(stopStopped.json?.error?.code, 'PEER_NOT_FOUND');
+
+    // Status now shows researcher offline and resumable.
+    const statusOffline = await runCliJson(['status', '--json'], testEnv);
+    assert.equal(statusOffline.code, 0);
+    assert.equal(statusOffline.json.peers[0].id, spawnedId);
+    assert.equal(statusOffline.json.peers[0].status, 'offline');
+    assert.equal(statusOffline.json.peers[0].managed, false);
+
+    // Wake researcher preserves exact conversationId.
+    const woken = await runCliJson(['wake', 'researcher', '--json'], testEnv);
+    assert.equal(woken.code, 0, woken.stderr || woken.stdout);
+    assert.equal(woken.json.action, 'woken');
+    assert.equal(woken.json.pluginState, 'present');
+    assert.equal(woken.json.peer.id, spawnedId);
+    assert.equal(woken.json.peer.status, 'online');
+    assert.equal(woken.json.peer.managed, true);
+    const invocations = readFileSync(invocationsFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(invocations.length, 2);
+    const resumeIdx = invocations[1].argv.indexOf('--resume');
+    assert.equal(invocations[1].argv[resumeIdx + 1], spawnedId);
+
+    // Stop unknown fails with PEER_NOT_FOUND.
+    const unknownStop = await runCliJson(['stop', 'nonexistent-peer', '--json'], testEnv);
+    assert.notEqual(unknownStop.code, 0);
+    assert.equal(unknownStop.json?.error?.code, 'PEER_NOT_FOUND');
+
+    // --no-wait spawn: once online, status must show a single row (no duplicate offline entry) and stop <uuid> works.
+    const noWaitRes = await runCliJson(['spawn', '--name', 'nowait-peer', '--cwd', wsDir, '--no-wait', '--json'], testEnv);
+    assert.equal(noWaitRes.code, 0, noWaitRes.stderr || noWaitRes.stdout);
+    assert.equal(noWaitRes.json.action, 'launching');
+
+    let nowaitOnline: any;
+    await waitFor(async () => {
+      const st = await runCliJson(['status', '--json'], testEnv);
+      const matches = st.json.peers.filter((p: any) => p.name === 'nowait-peer');
+      if (matches.length === 1 && matches[0].status === 'online') {
+        nowaitOnline = matches[0];
+        return true;
+      }
+      return false;
+    }, 8000, 'nowait-peer to connect and deduplicate in status');
+    assert.equal(nowaitOnline.managed, true);
+
+    const statusNoDup = await runCliJson(['status', '--json'], testEnv);
+    assert.equal(statusNoDup.json.peers.filter((p: any) => p.name === 'nowait-peer').length, 1);
+
+    const stopByUuid = await runCliJson(['stop', nowaitOnline.id, '--json'], testEnv);
+    assert.equal(stopByUuid.code, 0, stopByUuid.stderr || stopByUuid.stdout);
+    assert.equal(stopByUuid.json.stopped.length, 1);
+
+    // Stop --all stops remaining peer (researcher), and repeating is a clean empty list.
+    const stopAll = await runCliJson(['stop', '--all', '--json'], testEnv);
+    assert.equal(stopAll.code, 0);
+    assert.equal(stopAll.json.stopped.length, 1);
+
+    const stopAllAgain = await runCliJson(['stop', '--all', '--json'], testEnv);
+    assert.equal(stopAllAgain.code, 0);
+    assert.deepEqual(stopAllAgain.json.stopped, []);
+  } finally {
+    await piClient.disconnect();
+  }
+});

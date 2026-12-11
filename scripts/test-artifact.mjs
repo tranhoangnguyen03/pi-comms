@@ -83,6 +83,10 @@ try {
   assert.ok(lstatSync(join(home1, '.gemini/config/plugins/pi-comms')).isSymbolicLink());
   assert.ok(lstatSync(join(home1, '.local/bin/pi-comms-agy')).isSymbolicLink());
   execFileSync(binExe, ['list'], { env: env1, stdio: 'inherit' });
+  const statusOut = JSON.parse(execFileSync(binExe, ['status', '--json'], { env: env1, encoding: 'utf8' }));
+  assert.equal(statusOut.ok, true);
+  assert.equal(statusOut.brokerOnline, false);
+  assert.deepEqual(statusOut.peers, []);
   execFileSync(binExe, ['uninstall'], { env: env1, stdio: 'inherit' });
   assert.equal(existsSync(join(home1, '.gemini/config/plugins/pi-comms')), false);
   assert.equal(existsSync(join(home1, '.local/bin/pi-comms-agy')), false, 'managed uninstall must remove shortcut binary');

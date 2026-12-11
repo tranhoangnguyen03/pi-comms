@@ -66,6 +66,21 @@ Inspect uncertain outgoing operations before retrying. For **uncertain incoming 
 
 Saved Pi sessions restore prior messages, linked work, return handles, historical access, and Pause before broker registration (Antigravity sessions similarly restore conversation records and return handles under `agy-state/`). The broker owns **one unordered A–B approval**, valid in both directions: **Allow this session** (`--session` in Antigravity) survives a brief socket drop while both original runtimes stay alive, but ends on runtime reload/replacement, normal unregister or broker restart; **Allow & remember** (default for `/pi-comms:comms-approve` in Antigravity) survives restarts until either peer revokes it (`/comms revoke` in Pi, `/pi-comms:comms-revoke` in Antigravity). A decline stores no refusal. Old F10 contact decisions are historical records, not new broker permission. Forked, `/clear`-ed, or replaced sessions inherit no approval. Users control consent; the agent cannot approve for them. `/comms approve` Cancel/Esc leaves consent unchanged. Fresh/ephemeral sessions may work live, but cannot claim saved receipts until saved to disk. Old local `comms_ask` waiters never resume.
 
+## Managing Antigravity peers from Pi
+
+When Pi has `comms_agy`, you can launch and control visible Antigravity (`agy`) peer windows on macOS and Linux directly for the user:
+
+```js
+comms_agy({action: "spawn", name: "researcher"})             // opens a visible Antigravity window & waits until online
+comms_agy({action: "list"})                                  // lists online and saved offline Antigravity peers
+comms_agy({action: "wake", target: "researcher"})            // reopens a saved offline peer (keeps memory & approvals)
+comms_agy({action: "stop", target: "researcher"})            // closes a Pi-spawned window (or {action: "stop", all: true})
+```
+
+- **First-time plugin install & trust:** `spawn` and `wake` automatically install the `pi-comms` Antigravity plugin if missing and pass session-only workspace trust for the workspace without editing user Antigravity settings. The user must have `agy` CLI installed and signed in (`agy login`).
+- **Auto-wake offline peers:** When the user asks you to contact an Antigravity peer that is currently offline (or `comms_message` queues offline / `comms_ask` returns `TARGET_UNAVAILABLE`), call `comms_agy({action: "list"})` and wake saved offline peers with `comms_agy({action: "wake", target})` before sending.
+- **Spawn vs resume:** Calling `spawn` with a `name` already used by a saved offline peer wakes that existing peer unless `fresh: true` is passed. If the peer is already online, `spawn` returns it without opening a duplicate window.
+
 ## Explicit handover without changing identities
 
 A human or organizing system chooses a successor. Write a concise brief (goal, findings, decisions, open questions, work-product links) and send a **new request**:

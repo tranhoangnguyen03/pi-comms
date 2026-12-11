@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.5.0] - 2026-12-11
+
+- Add Pi-driven Antigravity peer lifecycle management on macOS and Linux via the new `comms_agy` Pi tool (`spawn`, `wake`, `list`, `stop`) and matching `pi-comms-agy spawn|wake|status|stop` subcommands.
+- Open spawned and resumed `agy` peers in visible, directly interactive OS terminal windows (`Terminal.app` on macOS, desktop terminal emulators on Linux) sharing the active `PI_COMMS_BROKER_DIR` and passing session-only workspace trust (`--settings`) without mutating `~/.gemini/antigravity-cli/settings.json`.
+- Auto-install (or repair dangling) `~/.gemini/config/plugins/pi-comms` symlink on first `spawn`/`wake`, forward `SIGTERM`/`SIGINT`/`SIGHUP` from `pi-comms-agy` to child `agy` cleanly, and instruct Pi to auto-wake saved offline Antigravity peers when addressed.
+
 ## [0.4.4] - 2026-12-11
 
 - Instruct Antigravity peers (in incoming message footers, `comms_message`/`comms_ask` MCP tool descriptions, and the `pi-comms` Antigravity skill) to briefly quote sent and received message contents in chat replies since Antigravity hides incoming `SYSTEM_MESSAGE` payloads and collapses MCP arguments behind `Ctrl+O`.
