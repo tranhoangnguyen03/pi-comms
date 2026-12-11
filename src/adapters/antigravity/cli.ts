@@ -585,6 +585,7 @@ function parseLaunchArgs(argv: string[]) {
   let resumeQuery: string | null = null;
   let name: string | null = null;
   let initialPrompt: string | null = null;
+  let askPermissions = false;
   const passArgs: string[] = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -592,6 +593,10 @@ function parseLaunchArgs(argv: string[]) {
     if (arg === '--') {
       passArgs.push(...argv.slice(i + 1));
       break;
+    }
+    if (arg === '--ask-permissions') {
+      askPermissions = true;
+      continue;
     }
     if (arg === '--name') {
       const next = argv[i + 1];
@@ -640,7 +645,7 @@ function parseLaunchArgs(argv: string[]) {
     passArgs.push(arg);
   }
 
-  return { resumeRequested, resumeQuery, name, initialPrompt, passArgs };
+  return { resumeRequested, resumeQuery, name, initialPrompt, askPermissions, passArgs };
 }
 
 function printHelp() {
@@ -652,7 +657,8 @@ Usage:
       Add --link-bin to also symlink ~/.local/bin/pi-comms-agy (ensure ~/.local/bin is in PATH).
   pi-comms-agy uninstall [--force]       Remove installed plugin and shortcut symlink
   pi-comms-agy list [--all]              List registered pi-comms Antigravity peers
-  pi-comms-agy [--name <label>] [agy...] Launch new agy session with /pi-comms:comms-connect
+  pi-comms-agy [--name <label>] [--ask-permissions] [agy...]
+      Launch new agy session with /pi-comms:comms-connect
   pi-comms-agy --resume | -r [name|uuid] Resume registered peer (or pick interactively)
   pi-comms-agy -i <prompt>               Start or resume with a custom initial prompt
 
@@ -668,7 +674,8 @@ In Antigravity TUI:
   /pi-comms:comms-revoke [peer]                     List approved peers or revoke in both directions
 
 Notes:
-  - Extra flags (e.g. --model <model>, --mode auto, --dangerously-skip-permissions) forward to agy.
+  - Passes --dangerously-skip-permissions to agy by default so peers run unattended; pass --ask-permissions to keep interactive permission prompts.
+  - Extra flags (e.g. --model <model>, --mode auto) forward to agy.
   - Default broker & state directory is ~/.pi/agent/comms (even without Pi installed); export the same
     absolute PI_COMMS_BROKER_DIR across Pi and agy shells to isolate or override.`);
 }
@@ -702,6 +709,10 @@ async function main() {
   if (parsed.resumeRequested) {
     const targetId = await resolveResumeTarget(parsed.resumeQuery, agyBin);
     agyArgs.push('--resume', targetId);
+  }
+
+  if (!parsed.askPermissions && !parsed.passArgs.includes('--dangerously-skip-permissions')) {
+    agyArgs.push('--dangerously-skip-permissions');
   }
 
   const connectPrompt = parsed.initialPrompt

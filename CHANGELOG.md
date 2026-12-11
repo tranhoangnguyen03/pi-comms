@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.4.3] - 2026-12-11
+
+- Pass `--dangerously-skip-permissions` to `agy` by default in `pi-comms-agy` so Antigravity peers run without repeated interactive tool-permission prompts; pass `--ask-permissions` to opt back into interactive confirmation prompts.
+
 ## [0.4.2] - 2026-12-10
 
 - Prevent incoming `agy agentapi send-message` wakes with stale `lastUserInput` from re-triggering `/pi-comms:comms-approve` or `/pi-comms:comms-revoke` in a loop by verifying against `transcriptPath` (`initialNumSteps - 1`) that the current invocation was triggered by a fresh `USER_EXPLICIT` `USER_INPUT` step.

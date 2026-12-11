@@ -49,7 +49,7 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on macOS or Linux. Even
      # Terminal 2
      pi-comms-agy --name reviewer
      ```
-     *(Extra flags such as `--model <model>`, `--mode auto`, or `--dangerously-skip-permissions` are forwarded to `agy`.)*
+     *(Passes `--dangerously-skip-permissions` to `agy` by default so peers run unattended; pass `--ask-permissions` to keep interactive prompts, or extra flags such as `--model <model>` and `--mode auto`.)*
    - **With bare `agy`:** Start `agy` in two terminals and type `/pi-comms:comms-connect` on Turn 1 in each to opt that conversation in (optionally `/rename lead` / `/rename reviewer`).
    - *Note on Turn 1 MCP loading:* `bootstrap.mjs` returning `ok: true` confirms credentials reached the local FIFO; on a fresh session, MCP tool declarations may finish loading for Turn 2+ (`comms_status` confirms `connected: true`).
 3. **Approve once from either terminal** *(target peer must be online)*:
@@ -65,7 +65,7 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on macOS or Linux. Even
      pi-comms-agy list [--all]
      pi-comms-agy --resume reviewer   # or --resume <uuid>, or bare --resume
      ```
-6. **Permission prompts:** Interactive Antigravity sessions prompt to allow `run_command` (`bootstrap.mjs` on `/pi-comms:comms-connect` or restart) and once per MCP tool (`Always allow ... Persist to settings.json`). Pass `--dangerously-skip-permissions` to `agy` / `pi-comms-agy` for unattended peers.
+6. **Permission prompts:** `pi-comms-agy` passes `--dangerously-skip-permissions` by default so peers run unattended (pass `--ask-permissions` if you want interactive confirmation prompts). Bare `agy` prompts interactively to allow `run_command` (`bootstrap.mjs` on `/pi-comms:comms-connect` or restart) and MCP tools unless launched with `--dangerously-skip-permissions`.
 7. **Uninstall:** Run `pi-comms-agy uninstall` (or `npx -y -p pi-comms pi-comms-agy uninstall` if installed via `--copy`).
 
 ### 3. Both Pi and Antigravity (`pi + agy`)
@@ -235,7 +235,7 @@ Saved Pi sessions and opted-in Antigravity conversations (`<brokerDir>/agy-state
   - `pi-comms-agy install [--copy] [--link-bin] [--force]`
   - `pi-comms-agy uninstall [--force]`
   - `pi-comms-agy list [--all]`
-  - `pi-comms-agy [--name <label>] [--resume | -r [name|uuid]] [-i <prompt>] [agy args...]`
+  - `pi-comms-agy [--name <label>] [--ask-permissions] [--resume | -r [name|uuid]] [-i <prompt>] [agy args...]`
 - **In-TUI slash commands:**
   - `/pi-comms:comms-connect`: opt current conversation in and run `bootstrap.mjs` into `cred.fifo`.
   - `/pi-comms:comms-approve`: list visible peers; `/pi-comms:comms-approve <peer-id|name> [--session|--remember] [topic]` approves exact pairs (`remembered` default).
