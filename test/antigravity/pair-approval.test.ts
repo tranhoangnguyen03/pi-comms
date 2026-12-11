@@ -24,7 +24,7 @@ const builtHookPath = join(repoRoot, 'plugins/antigravity/dist/hook.js');
 const builtMcpPath = join(repoRoot, 'plugins/antigravity/dist/mcp.js');
 
 const root = mkdtempSync(join(tmpdir(), 'pc-agy-pair-t-'));
-const shortRunRoot = mkdtempSync('/tmp/pc-agyp-');
+const shortRunRoot = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'pc-agyp-'));
 
 const FAKE_AGY_PATH = join(root, 'fake-agy.mjs');
 const INJECT_LOG_PATH = join(root, 'injections.jsonl');
@@ -47,7 +47,9 @@ if (args[0] === 'agentapi' && args[1] === 'send-message' && logPath) {
 `,
   { mode: 0o755 },
 );
-chmodSync(FAKE_AGY_PATH, 0o755);
+if (process.platform !== 'win32') {
+  chmodSync(FAKE_AGY_PATH, 0o755);
+}
 
 after(async () => {
   await new Promise((r) => setTimeout(r, 120));
@@ -231,16 +233,30 @@ function createMcpNode(agentDir: string, brokerDir: string, runParent: string): 
       });
       await waitFor(async () => Boolean((await status()).bootstrapCommand), 4000, `bootstrapCommand for ${convId}`);
       const stBefore = await status();
-      const bootOut = execFileSync('/bin/sh', ['-c', stBefore.bootstrapCommand], {
-        env: {
-          ...env,
-          ...(opts.name ? { PI_COMMS_AGY_NAME: opts.name } : {}),
-          ANTIGRAVITY_CONVERSATION_ID: convId,
-          ANTIGRAVITY_LS_ADDRESS: lsAddress,
-          ANTIGRAVITY_CSRF_TOKEN: opts.csrfToken ?? 'test-csrf',
-        },
-        encoding: 'utf8',
-      });
+      const bootEnv = {
+        ...env,
+        ...(opts.name ? { PI_COMMS_AGY_NAME: opts.name } : {}),
+        ANTIGRAVITY_CONVERSATION_ID: convId,
+        ANTIGRAVITY_LS_ADDRESS: lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: opts.csrfToken ?? 'test-csrf',
+      };
+      const bootOut = process.platform === 'win32'
+        ? (stBefore.bootstrapCommand.startsWith('& ')
+            ? execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', stBefore.bootstrapCommand], {
+                env: bootEnv,
+                encoding: 'utf8',
+                windowsHide: true,
+              })
+            : execFileSync(process.env.ComSpec?.trim() || 'cmd.exe', ['/d', '/s', '/c', `"${stBefore.bootstrapCommand}"`], {
+                env: bootEnv,
+                encoding: 'utf8',
+                windowsHide: true,
+                windowsVerbatimArguments: true,
+              }))
+        : execFileSync('/bin/sh', ['-c', stBefore.bootstrapCommand], {
+            env: bootEnv,
+            encoding: 'utf8',
+          });
       assert.equal(JSON.parse(bootOut).ok, true);
       await waitFor(async () => (await status()).connected === true, 6000, `connected for ${convId}`);
       await runHook({ hookEventName: 'Stop', conversationId: convId, cwd: repoRoot });

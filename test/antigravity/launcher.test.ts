@@ -15,12 +15,15 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test, { after } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { IntercomClient } from '../../src/transport/broker/client.ts';
 import { connect } from '../../src/transport/start.ts';
 import { buildTrustedWorkspaceSettingsArg, isPidAlive } from '../../src/adapters/antigravity/launcher.ts';
+import { pathsEqual } from '../../src/adapters/antigravity/paths.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -28,7 +31,7 @@ const repoRoot = resolve(import.meta.dirname, '../..');
 const srcCliPath = join(repoRoot, 'src/adapters/antigravity/cli.ts');
 const tsxLoader = import.meta.resolve('tsx');
 
-const shortRoot = mkdtempSync('/tmp/pc-lt-');
+const shortRoot = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'pc-lt-'));
 const brokerDir = join(shortRoot, 'b');
 const agentDir = join(shortRoot, 'a');
 const homeDir = join(shortRoot, 'h');
@@ -109,7 +112,7 @@ test('buildTrustedWorkspaceSettingsArg merges existing settings read-only withou
   writeFileSync(settingsPath, original, 'utf8');
   const beforeStat = statSync(settingsPath);
 
-  const arg = buildTrustedWorkspaceSettingsArg(wsDir, { HOME: isoHome });
+  const arg = buildTrustedWorkspaceSettingsArg(wsDir, { HOME: isoHome, USERPROFILE: isoHome });
   const parsed = JSON.parse(arg);
   assert.deepEqual(parsed.trustedWorkspaces, ['/existing/ws', resolve(wsDir)]);
 
@@ -118,7 +121,7 @@ test('buildTrustedWorkspaceSettingsArg merges existing settings read-only withou
   assert.equal(readFileSync(settingsPath, 'utf8'), original);
 });
 
-test('cli.ts forwards SIGTERM to child agy and cleans instance files without leaving orphans', async () => {
+test('cli.ts forwards SIGTERM to child agy and cleans instance files without leaving orphans', { skip: process.platform === 'win32' }, async () => {
   const sigChild = join(binDir, 'sig-child-agy');
   const sigChildNode = join(binDir, 'sig-child-agy.mjs');
   const sigReady = join(shortRoot, 'sig-ready.txt');
@@ -151,6 +154,7 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(sigChildNode)} "$@"
     env: {
       ...process.env,
       HOME: homeDir,
+      USERPROFILE: homeDir,
       PI_CODING_AGENT_DIR: agentDir,
       PI_COMMS_BROKER_DIR: brokerDir,
       PI_COMMS_AGY_BIN: sigChild,
@@ -185,19 +189,20 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(sigChildNode)} "$@"
 });
 
 test('spawn, already_online, status, stop, wake, stop --all, and error cases', async () => {
+  const isWin = process.platform === 'win32';
   const fakeAgyNode = join(binDir, 'fake-agy-node.ts');
-  const fakeAgy = join(binDir, 'fake-agy');
-  const fakeTerminal = join(binDir, 'fake-terminal');
+  const fakeAgy = join(binDir, isWin ? 'fake-agy.mjs' : 'fake-agy');
+  const fakeTerminal = join(binDir, isWin ? 'fake-terminal.ps1' : 'fake-terminal');
 
   writeFileSync(
     fakeAgyNode,
     `import { appendFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { IntercomClient } from ${JSON.stringify(join(repoRoot, 'src/transport/broker/client.ts'))};
-import { connect } from ${JSON.stringify(join(repoRoot, 'src/transport/start.ts'))};
-import { PeerRegistry } from ${JSON.stringify(join(repoRoot, 'src/adapters/antigravity/store.ts'))};
-import { resolveAgyStateDir } from ${JSON.stringify(join(repoRoot, 'src/adapters/antigravity/paths.ts'))};
+import { IntercomClient } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'src/transport/broker/client.ts')).href)};
+import { connect } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'src/transport/start.ts')).href)};
+import { PeerRegistry } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'src/adapters/antigravity/store.ts')).href)};
+import { resolveAgyStateDir } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'src/adapters/antigravity/paths.ts')).href)};
 
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(pidsFile)}, process.pid + '\\n');
@@ -248,27 +253,48 @@ void main();
 `,
   );
 
-  writeFileSync(
-    fakeAgy,
-    `#!/usr/bin/env bash
+  if (isWin) {
+    writeFileSync(
+      fakeAgy,
+      `import { spawnSync } from 'node:child_process';
+const res = spawnSync(
+  process.execPath,
+  ['--import', ${JSON.stringify(tsxLoader)}, ${JSON.stringify(fakeAgyNode)}, ...process.argv.slice(2)],
+  { stdio: 'inherit' },
+);
+process.exit(res.status ?? 1);
+`,
+      'utf8',
+    );
+    writeFileSync(
+      fakeTerminal,
+      `param([string]$script)\r\nStart-Process -WindowStyle Hidden -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $script + '"')\r\n`,
+      'utf8',
+    );
+  } else {
+    writeFileSync(
+      fakeAgy,
+      `#!/usr/bin/env bash
 exec ${JSON.stringify(process.execPath)} --import ${JSON.stringify(tsxLoader)} ${JSON.stringify(fakeAgyNode)} "$@"
 `,
-    { mode: 0o700 },
-  );
-  chmodSync(fakeAgy, 0o700);
+      { mode: 0o700 },
+    );
+    chmodSync(fakeAgy, 0o700);
 
-  writeFileSync(
-    fakeTerminal,
-    `#!/usr/bin/env bash
+    writeFileSync(
+      fakeTerminal,
+      `#!/usr/bin/env bash
 nohup bash "$1" >/dev/null 2>&1 &
 `,
-    { mode: 0o700 },
-  );
-  chmodSync(fakeTerminal, 0o700);
+      { mode: 0o700 },
+    );
+    chmodSync(fakeTerminal, 0o700);
+  }
 
   const testEnv: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: homeDir,
+    USERPROFILE: homeDir,
     PI_CODING_AGENT_DIR: agentDir,
     PI_COMMS_BROKER_DIR: brokerDir,
     PI_COMMS_AGY_BIN: fakeAgy,
@@ -286,7 +312,7 @@ nohup bash "$1" >/dev/null 2>&1 &
   // Keep an online Pi session named "researcher" on the same broker to prove Pi sessions never shadow Antigravity peers.
   const piId = randomUUID();
   const piClient = new IntercomClient();
-  const brokerUrl = new URL(`file://${join(repoRoot, 'plugins/antigravity/dist/transport/broker/broker.js')}`);
+  const brokerUrl = pathToFileURL(join(repoRoot, 'plugins/antigravity/dist/transport/broker/broker.js'));
   await connect(
     piId,
     {
@@ -304,10 +330,14 @@ nohup bash "$1" >/dev/null 2>&1 &
     brokerUrl,
   );
 
-  // Dangling plugin symlink is automatically healed on spawn.
+  // Dangling plugin symlink/junction is automatically healed on spawn.
   const pluginLink = join(homeDir, '.gemini/config/plugins/pi-comms');
   mkdirSync(dirname(pluginLink), { recursive: true });
-  symlinkSync('/nonexistent/dangling-plugin-target', pluginLink);
+  symlinkSync(
+    join(shortRoot, 'nonexistent-dangling-target'),
+    pluginLink,
+    isWin ? 'junction' : undefined,
+  );
 
   try {
     const spawned = await runCliJson(['spawn', '--name', 'researcher', '--cwd', wsDir, '--json'], testEnv);
@@ -321,7 +351,7 @@ nohup bash "$1" >/dev/null 2>&1 &
     const spawnedId: string = spawned.json.peer.id;
     const spawnedPid: number = spawned.json.peer.agyPid;
     assert.ok(lstatSync(pluginLink).isSymbolicLink());
-    assert.equal(resolve(readlinkSync(pluginLink)), join(repoRoot, 'plugins/antigravity'));
+    assert.ok(pathsEqual(resolve(readlinkSync(pluginLink)), join(repoRoot, 'plugins/antigravity')));
 
     const firstInv = JSON.parse(readFileSync(invocationsFile, 'utf8').trim().split('\n')[0]);
     const settingsIdx = firstInv.argv.indexOf('--settings');
@@ -385,7 +415,9 @@ nohup bash "$1" >/dev/null 2>&1 &
     assert.equal(isPidAlive(spawnedPid), false);
     assert.equal(readdirSync(join(brokerDir, 'agy-state/instances')).length, 0);
     assert.equal(readdirSync(join(brokerDir, 'agy-state/launchers')).length, 0);
-    assert.match(readFileSync(signalsFile, 'utf8'), /SIGTERM/);
+    if (!isWin) {
+      assert.match(readFileSync(signalsFile, 'utf8'), /SIGTERM/);
+    }
 
     // Attempting to stop "researcher" now fails with PEER_NOT_FOUND (Pi session with same name is ignored).
     const stopStopped = await runCliJson(['stop', 'researcher', '--json'], testEnv);

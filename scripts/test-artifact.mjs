@@ -16,10 +16,33 @@ function walkJsFiles(dir) {
 }
 
 const root = mkdtempSync(join(tmpdir(), 'pc-package-'));
-const shortArtRoot = mkdtempSync('/tmp/pc-art-');
+const shortArtRoot = mkdtempSync(process.platform === 'win32' ? join(tmpdir(), 'pc-art-') : '/tmp/pc-art-');
+function formatWinCmdLine(bin, args) {
+  const quote = (v, force = false) =>
+    !force && v.length > 0 && !/[\s"&|<>^()!%]/.test(v) ? v : `"${v.replace(/"/g, '\\"')}"`;
+  return `"${[quote(bin, true), ...args.map((a) => quote(a, a.length === 0))].join(' ')}"`;
+}
+function runNpm(args, extra = {}) {
+  if (process.platform !== 'win32') return execFileSync('npm', args, extra);
+  const npmCli = process.env.npm_execpath?.trim();
+  if (npmCli && existsSync(npmCli)) return execFileSync(process.execPath, [npmCli, ...args], extra);
+  return execFileSync(process.env.ComSpec?.trim() || 'cmd.exe', ['/d', '/s', '/c', formatWinCmdLine('npm.cmd', args)], {
+    ...extra,
+    windowsVerbatimArguments: true,
+    windowsHide: true,
+  });
+}
+function runBin(bin, args, extra = {}) {
+  if (process.platform !== 'win32') return execFileSync(bin, args, extra);
+  return execFileSync(process.env.ComSpec?.trim() || 'cmd.exe', ['/d', '/s', '/c', formatWinCmdLine(bin, args)], {
+    ...extra,
+    windowsVerbatimArguments: true,
+    windowsHide: true,
+  });
+}
 try {
-  execFileSync('npm', ['run', 'build'], { stdio: 'inherit' });
-  const [pack] = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', root], { encoding: 'utf8' }));
+  runNpm(['run', 'build'], { stdio: 'inherit' });
+  const [pack] = JSON.parse(runNpm(['pack', '--ignore-scripts', '--json', '--pack-destination', root], { encoding: 'utf8' }));
   const paths = new Set(pack.files.map(f => f.path));
   for (const required of [
     'dist/extension.js',
@@ -51,7 +74,7 @@ try {
 
   const prefix = join(root, 'install'); mkdirSync(prefix);
   writeFileSync(join(prefix, 'package.json'), '{"private":true,"type":"module"}');
-  execFileSync('npm', ['install', '--ignore-scripts', '--omit=dev', '--no-audit', '--no-fund', join(root, pack.filename)], { cwd: prefix, stdio: 'inherit' });
+  runNpm(['install', '--ignore-scripts', '--omit=dev', '--no-audit', '--no-fund', join(root, pack.filename)], { cwd: prefix, stdio: 'inherit' });
   const installed = join(prefix, 'node_modules/pi-comms');
   const manifest = JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8'));
   const sourceManifest = JSON.parse(readFileSync('package.json', 'utf8'));
@@ -70,30 +93,33 @@ try {
   }
 
   // Verify installed .bin/pi-comms-agy link/uninstall and copied standalone plugin without source tree.
-  const binExe = join(prefix, 'node_modules/.bin/pi-comms-agy');
+  const binExe = join(prefix, 'node_modules/.bin', process.platform === 'win32' ? 'pi-comms-agy.cmd' : 'pi-comms-agy');
   const home1 = join(root, 'h1'); mkdirSync(home1, { recursive: true });
   const env1 = {
     ...process.env,
     HOME: home1,
+    USERPROFILE: home1,
     PI_CODING_AGENT_DIR: join(root, 'a1'),
     PI_COMMS_BROKER_DIR: join(shortArtRoot, 'b1'),
     PI_COMMS_AGY_BIN: '/nonexistent/agy',
   };
-  execFileSync(binExe, ['install', '--link-bin'], { env: env1, stdio: 'inherit' });
+  runBin(binExe, ['install', '--link-bin'], { env: env1, stdio: 'inherit' });
   assert.ok(lstatSync(join(home1, '.gemini/config/plugins/pi-comms')).isSymbolicLink());
-  assert.ok(lstatSync(join(home1, '.local/bin/pi-comms-agy')).isSymbolicLink());
-  execFileSync(binExe, ['list'], { env: env1, stdio: 'inherit' });
-  const statusOut = JSON.parse(execFileSync(binExe, ['status', '--json'], { env: env1, encoding: 'utf8' }));
+  const localBinPath = join(home1, '.local/bin', process.platform === 'win32' ? 'pi-comms-agy.cmd' : 'pi-comms-agy');
+  if (process.platform === 'win32') assert.ok(lstatSync(localBinPath).isFile());
+  else assert.ok(lstatSync(localBinPath).isSymbolicLink());
+  runBin(binExe, ['list'], { env: env1, stdio: 'inherit' });
+  const statusOut = JSON.parse(runBin(binExe, ['status', '--json'], { env: env1, encoding: 'utf8' }));
   assert.equal(statusOut.ok, true);
   assert.equal(statusOut.brokerOnline, false);
   assert.deepEqual(statusOut.peers, []);
-  execFileSync(binExe, ['uninstall'], { env: env1, stdio: 'inherit' });
+  runBin(binExe, ['uninstall'], { env: env1, stdio: 'inherit' });
   assert.equal(existsSync(join(home1, '.gemini/config/plugins/pi-comms')), false);
-  assert.equal(existsSync(join(home1, '.local/bin/pi-comms-agy')), false, 'managed uninstall must remove shortcut binary');
+  assert.equal(existsSync(localBinPath), false, 'managed uninstall must remove shortcut binary');
 
   const copyPrefix = join(root, 'copy-install'); mkdirSync(copyPrefix);
   writeFileSync(join(copyPrefix, 'package.json'), '{"private":true,"type":"module"}');
-  execFileSync('npm', ['install', '--ignore-scripts', '--omit=dev', '--no-audit', '--no-fund', join(root, pack.filename)], { cwd: copyPrefix, stdio: 'inherit' });
+  runNpm(['install', '--ignore-scripts', '--omit=dev', '--no-audit', '--no-fund', join(root, pack.filename)], { cwd: copyPrefix, stdio: 'inherit' });
   assert.equal(existsSync(join(copyPrefix, 'node_modules/@earendil-works')), false, 'copy install must not pull Pi peerDependencies');
   assert.equal(existsSync(join(copyPrefix, 'node_modules/typebox')), false, 'copy install must not pull typebox peerDependency');
   const copyHome = join(root, 'h2'); mkdirSync(copyHome, { recursive: true });
@@ -101,11 +127,13 @@ try {
   const copyEnv = {
     ...process.env,
     HOME: copyHome,
+    USERPROFILE: copyHome,
     PI_CODING_AGENT_DIR: join(root, 'a2'),
     PI_COMMS_BROKER_DIR: copyBrokerDir,
     PI_COMMS_AGY_BIN: '/nonexistent/agy',
   };
-  execFileSync(join(copyPrefix, 'node_modules/.bin/pi-comms-agy'), ['install', '--copy'], { env: copyEnv, stdio: 'inherit' });
+  const copyBinExe = join(copyPrefix, 'node_modules/.bin', process.platform === 'win32' ? 'pi-comms-agy.cmd' : 'pi-comms-agy');
+  runBin(copyBinExe, ['install', '--copy'], { env: copyEnv, stdio: 'inherit' });
   rmSync(join(copyPrefix, 'node_modules'), { recursive: true, force: true });
 
   const copiedPluginDir = join(copyHome, '.gemini/config/plugins/pi-comms');
@@ -197,18 +225,24 @@ try {
               throw new Error('Timed out waiting for opt-in bootstrapCommand');
             }
             assert.equal(afterOptIn.conversationId, convId);
-            assert.match(afterOptIn.bootstrapCommand, /^'[^']+'/);
+            if (process.platform === 'win32') {
+              assert.match(afterOptIn.bootstrapCommand, /^(?:node "|& ')/);
+            } else {
+              assert.match(afterOptIn.bootstrapCommand, /^'[^']+'/);
+            }
             bootstrapRan = true;
             connectPollDeadline = Date.now() + 4000;
-            const bootOut = execFileSync('/bin/sh', ['-c', afterOptIn.bootstrapCommand], {
-              env: {
-                ...standaloneEnv,
-                ANTIGRAVITY_CONVERSATION_ID: convId,
-                ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
-                ANTIGRAVITY_CSRF_TOKEN: 'standalone-tok',
-              },
-              encoding: 'utf8',
-            });
+            const bootEnv = {
+              ...standaloneEnv,
+              ANTIGRAVITY_CONVERSATION_ID: convId,
+              ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:1',
+              ANTIGRAVITY_CSRF_TOKEN: 'standalone-tok',
+            };
+            const bootOut = process.platform === 'win32'
+              ? afterOptIn.bootstrapCommand.startsWith('& ')
+                ? execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', afterOptIn.bootstrapCommand], { env: bootEnv, encoding: 'utf8', windowsHide: true })
+                : execFileSync(process.env.ComSpec?.trim() || 'cmd.exe', ['/d', '/s', '/c', `"${afterOptIn.bootstrapCommand}"`], { env: bootEnv, encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: true })
+              : execFileSync('/bin/sh', ['-c', afterOptIn.bootstrapCommand], { env: bootEnv, encoding: 'utf8' });
             assert.equal(JSON.parse(bootOut).ok, true);
             setTimeout(() => {
               mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++nextId, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');

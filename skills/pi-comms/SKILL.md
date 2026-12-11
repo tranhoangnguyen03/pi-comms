@@ -68,7 +68,7 @@ Saved Pi sessions restore prior messages, linked work, return handles, historica
 
 ## Managing Antigravity peers from Pi
 
-When Pi has `comms_agy`, you can launch and control visible Antigravity (`agy`) peer windows on macOS and Linux directly for the user:
+When Pi has `comms_agy`, you can launch and control visible Antigravity (`agy`) peer windows on Windows, macOS, and Linux directly for the user:
 
 ```js
 comms_agy({action: "spawn", name: "researcher"})             // opens a visible Antigravity window & waits until online

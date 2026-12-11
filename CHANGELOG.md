@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0] - 2026-12-11
+
+- Add cross-platform Windows support for the Antigravity (`agy`) plugin, broker verification, CLI installer, and Pi-driven `comms_agy` launcher.
+- Replace POSIX `mkfifo`/`cat` and shell-specific credential bootstrap with a pure-Node local socket server (`cred.sock` on macOS/Linux, deterministic Windows named pipes on Windows) and pure-Node `bootstrap.mjs` client.
+- Pass `--broker-dir <dir>` when spawning the broker and verify broker PIDs on Windows via PowerShell `Get-CimInstance` command-line inspection (`extractBrokerDirArg`), plus case-insensitive Windows path comparisons and `EPERM`/`EBUSY` rename retries.
+- Support Windows directory junctions / managed `.cmd` shims (`pi-comms-agy.cmd`) in `pi-comms-agy install`, visible peer launch via Windows Terminal (`wt.exe`) or PowerShell console (with UTF-8 BOM scripts), `taskkill /T` tree shutdown, and `windows-latest` Node 24 verification in CI.
+
 ## [0.5.0] - 2026-12-11
 
 - Add Pi-driven Antigravity peer lifecycle management on macOS and Linux via the new `comms_agy` Pi tool (`spawn`, `wake`, `list`, `stop`) and matching `pi-comms-agy spawn|wake|status|stop` subcommands.

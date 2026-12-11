@@ -72,6 +72,10 @@ function isBrokerAcceptable(health: BrokerHealthProbe, targetVersion?: string): 
   return health.ok && !isBrokerVersionOlder(health.packageVersion, targetVersion);
 }
 
+export function getBrokerSpawnArgs(brokerURL: URL, intercomDir: string = INTERCOM_DIR): string[] {
+  return [fileURLToPath(brokerURL), "--broker-dir", intercomDir];
+}
+
 export function getBrokerSpawnOptions(
   env: NodeJS.ProcessEnv = process.env,
   captureStderr = true,
@@ -130,7 +134,7 @@ export async function spawnBrokerIfNeeded(brokerURL: URL): Promise<void> {
         }
       }
 
-      const launch: BrokerLaunchSpec = { command: process.execPath, args: [fileURLToPath(brokerURL)], captureStartupStderr: true };
+      const launch: BrokerLaunchSpec = { command: process.execPath, args: getBrokerSpawnArgs(brokerURL, INTERCOM_DIR), captureStartupStderr: true };
       const child = spawn(launch.command, launch.args, getBrokerSpawnOptions(process.env, launch.captureStartupStderr));
       let brokerStderr = "";
       const rememberBrokerStderr = (chunk: Buffer | string) => {

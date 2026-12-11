@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { accessSync, constants, existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Type, type Static } from 'typebox';
 import { validate } from '../../core/schema.ts';
@@ -100,11 +100,21 @@ export function resolveAgyCliPath(env: NodeJS.ProcessEnv = process.env): string 
 
 function isExecutableFile(filePath: string): boolean {
   try {
-    accessSync(filePath, constants.X_OK);
+    accessSync(filePath, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
     return statSync(filePath).isFile();
   } catch {
     return false;
   }
+}
+
+function getBridgeHomeDir(env: NodeJS.ProcessEnv): string {
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+}
+
+function getBridgeEnvPath(env: NodeJS.ProcessEnv): string {
+  if (typeof env.PATH === 'string') return env.PATH;
+  const matchedKey = Object.keys(env).find((key) => key.toUpperCase() === 'PATH');
+  return matchedKey ? env[matchedKey] || '' : '';
 }
 
 function resolveBridgeNodeBin(env: NodeJS.ProcessEnv): string {
@@ -112,11 +122,23 @@ function resolveBridgeNodeBin(env: NodeJS.ProcessEnv): string {
   if ((execBase === 'node' || execBase === 'node.exe') && isExecutableFile(process.execPath)) {
     return process.execPath;
   }
-  for (const dir of (env.PATH || '').split(':').filter(Boolean)) {
-    const candidate = join(dir, 'node');
+  const nodeName = process.platform === 'win32' ? 'node.exe' : 'node';
+  for (const dir of getBridgeEnvPath(env).split(delimiter).filter(Boolean)) {
+    const candidate = join(dir, nodeName);
     if (isExecutableFile(candidate)) return candidate;
   }
-  const home = env.HOME?.trim() || homedir();
+  const home = getBridgeHomeDir(env);
+  if (process.platform === 'win32') {
+    for (const candidate of [
+      ...(env.NVM_SYMLINK?.trim() ? [join(env.NVM_SYMLINK.trim(), 'node.exe')] : []),
+      join(env.ProgramFiles?.trim() || 'C:\\Program Files', 'nodejs', 'node.exe'),
+      join(env.LOCALAPPDATA?.trim() || join(home, 'AppData', 'Local'), 'Volta', 'bin', 'node.exe'),
+      join(home, 'scoop', 'shims', 'node.exe'),
+    ]) {
+      if (isExecutableFile(candidate)) return candidate;
+    }
+    return 'node';
+  }
   const nvmDir = join(home, '.nvm/versions/node');
   if (existsSync(nvmDir)) {
     try {
@@ -193,6 +215,7 @@ export async function runAgyManage(
       cwd: existsSync(defaultCwd) ? defaultCwd : process.cwd(),
       env: { ...env, PI_COMMS_BROKER_DIR: intercomDir },
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
     });
 
     let stdout = '';

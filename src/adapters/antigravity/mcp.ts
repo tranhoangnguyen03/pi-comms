@@ -1,4 +1,3 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import {
   chmodSync,
   closeSync,
@@ -24,25 +23,13 @@ import type { LiveCreds } from './ls.ts';
 import {
   BOOTSTRAP_SCRIPT_SOURCE,
   PRIVATE_FILE_MODE,
-  assertSupportedPlatform,
   ensurePrivateDir,
   formatBootstrapCommand,
   getTempRunFiles,
   resolveNodeBin,
-  resolveSystemBin,
   resolveTempRunDir,
 } from './paths.ts';
 import { writeAtomicPrivateJson } from './store.ts';
-
-try {
-  assertSupportedPlatform('Antigravity pi-comms MCP server');
-} catch (err) {
-  process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
-  process.exit(1);
-}
-
-const mkfifoBin = resolveSystemBin('mkfifo', ['/usr/bin/mkfifo', '/bin/mkfifo']);
-const catBin = resolveSystemBin('cat', ['/bin/cat', '/usr/bin/cat']);
 
 const runDir = resolveTempRunDir(process.ppid);
 ensurePrivateDir(runDir);
@@ -50,12 +37,13 @@ const files = getTempRunFiles(runDir);
 const nodeBin = resolveNodeBin();
 
 writeFileSync(files.bootstrapPath, BOOTSTRAP_SCRIPT_SOURCE, { mode: PRIVATE_FILE_MODE });
-chmodSync(files.bootstrapPath, PRIVATE_FILE_MODE);
+if (process.platform !== 'win32') {
+  chmodSync(files.bootstrapPath, PRIVATE_FILE_MODE);
+}
 
-const bootstrapCommand = formatBootstrapCommand(nodeBin, files.bootstrapPath, files.fifoPath);
+const bootstrapCommand = formatBootstrapCommand(nodeBin, files.bootstrapPath, files.credSockPath);
 
-let credHoldFd: number | null = null;
-let credCatProc: ChildProcess | null = null;
+let credServer: net.Server | null = null;
 let ipcServer: net.Server | null = null;
 let startupReady = false;
 type HookEventRecord = HookNotification & { eventId?: string; updatedAt?: string };
@@ -64,8 +52,8 @@ type QueuedIpcItem =
   | { kind: 'control'; req: HumanControlRequest; sock: net.Socket };
 
 const queuedIpcItems: QueuedIpcItem[] = [];
-let hookLogDev: number | null = null;
-let hookLogIno: number | null = null;
+let hookLogDev: bigint | null = null;
+let hookLogIno: bigint | null = null;
 let hookLogOffset = 0;
 let hookLogRemainder: Buffer = Buffer.alloc(0);
 const seenEventIds = new Set<string>();
@@ -143,18 +131,19 @@ async function reconcileHookStateFromDisk(): Promise<void> {
   let chunkBuf: Buffer = Buffer.alloc(0);
   try {
     fd = openSync(files.hookEventsPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-    const st = fstatSync(fd);
+    const st = fstatSync(fd, { bigint: true });
     if (!st.isFile()) {
       resetHookLogCursor();
       return;
     }
-    if (hookLogDev !== st.dev || hookLogIno !== st.ino || st.size < hookLogOffset) {
+    const fileSize = Number(st.size);
+    if (hookLogDev !== st.dev || hookLogIno !== st.ino || fileSize < hookLogOffset) {
       hookLogDev = st.dev;
       hookLogIno = st.ino;
       hookLogOffset = 0;
       hookLogRemainder = Buffer.alloc(0);
     }
-    const toRead = st.size - hookLogOffset;
+    const toRead = fileSize - hookLogOffset;
     if (toRead > 0) {
       const buf = Buffer.allocUnsafe(toRead);
       let filled = 0;
@@ -167,7 +156,8 @@ async function reconcileHookStateFromDisk(): Promise<void> {
       chunkBuf = filled === toRead ? buf : buf.subarray(0, filled);
     }
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'EISDIR' || code === 'EPERM') {
       resetHookLogCursor();
     }
     return;
@@ -255,56 +245,73 @@ const adapter = new AgyCommsAdapter({
   onStateChange: (status) => writeMcpState(status),
 });
 
-function setupCredFifo() {
-  try {
-    unlinkSync(files.fifoPath);
-  } catch {}
-  execFileSync(mkfifoBin, ['-m', '600', files.fifoPath]);
-  credHoldFd = openSync(files.fifoPath, constants.O_RDWR | constants.O_NONBLOCK);
-  credCatProc = spawn(catBin, [files.fifoPath], { stdio: ['ignore', 'pipe', 'pipe'] });
-  credCatProc.on('error', (err) => {
-    process.stderr.write(`pi-comms cred FIFO reader error: ${err instanceof Error ? err.message : String(err)}\n`);
+function setupCredServer(): Promise<void> {
+  if (process.platform !== 'win32') {
+    try {
+      unlinkSync(files.credSockPath);
+    } catch {}
+  }
+  credServer = net.createServer((sock) => {
+    sock.on('error', () => undefined);
+    let buf = '';
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const msg = JSON.parse(line) as Partial<LiveCreds> & { type?: string };
+          if (msg.type === 'credentials' && msg.conversationId && msg.lsAddress && typeof msg.csrfToken === 'string') {
+            void enqueueHookTask(() => reconcileHookStateFromDisk())
+              .then(() =>
+                adapter.receiveLiveCredentials({
+                  conversationId: msg.conversationId!,
+                  lsAddress: msg.lsAddress!,
+                  csrfToken: msg.csrfToken!,
+                  ...(msg.agentapiExe ? { agentapiExe: msg.agentapiExe } : {}),
+                }),
+              )
+              .catch((err) => {
+                process.stderr.write(
+                  `pi-comms receiveLiveCredentials error: ${err instanceof Error ? err.message : String(err)}\n`,
+                );
+              });
+          }
+        } catch {}
+      }
+    });
   });
-  credCatProc.stderr?.on('data', (chunk: Buffer | string) => {
-    const text = chunk.toString().trim();
-    if (text) process.stderr.write(`pi-comms cat stderr: ${text}\n`);
-  });
-
-  let buf = '';
-  credCatProc.stdout?.on('data', (chunk: Buffer) => {
-    buf += chunk.toString('utf8');
-    let nl: number;
-    while ((nl = buf.indexOf('\n')) !== -1) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (!line) continue;
-      try {
-        const msg = JSON.parse(line) as Partial<LiveCreds> & { type?: string };
-        if (msg.type === 'credentials' && msg.conversationId && msg.lsAddress && typeof msg.csrfToken === 'string') {
-          void enqueueHookTask(() => reconcileHookStateFromDisk())
-            .then(() =>
-              adapter.receiveLiveCredentials({
-                conversationId: msg.conversationId!,
-                lsAddress: msg.lsAddress!,
-                csrfToken: msg.csrfToken!,
-                ...(msg.agentapiExe ? { agentapiExe: msg.agentapiExe } : {}),
-              }),
-            )
-            .catch((err) => {
-              process.stderr.write(
-                `pi-comms receiveLiveCredentials error: ${err instanceof Error ? err.message : String(err)}\n`,
-              );
-            });
-        }
-      } catch {}
-    }
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    credServer!.on('error', (err) => {
+      process.stderr.write(`pi-comms credServer error: ${err instanceof Error ? err.message : String(err)}\n`);
+      if (!settled) {
+        settled = true;
+        resolvePromise();
+      }
+    });
+    credServer!.listen(files.credSockPath, () => {
+      if (process.platform !== 'win32') {
+        try {
+          chmodSync(files.credSockPath, PRIVATE_FILE_MODE);
+        } catch {}
+      }
+      if (!settled) {
+        settled = true;
+        resolvePromise();
+      }
+    });
   });
 }
 
 function setupIpcSocket(): Promise<void> {
-  try {
-    unlinkSync(files.ipcSockPath);
-  } catch {}
+  if (process.platform !== 'win32') {
+    try {
+      unlinkSync(files.ipcSockPath);
+    } catch {}
+  }
   ipcServer = net.createServer((sock) => {
     sock.on('error', () => undefined);
     let buf = '';
@@ -358,9 +365,11 @@ function setupIpcSocket(): Promise<void> {
       }
     });
     ipcServer!.listen(files.ipcSockPath, () => {
-      try {
-        chmodSync(files.ipcSockPath, PRIVATE_FILE_MODE);
-      } catch {}
+      if (process.platform !== 'win32') {
+        try {
+          chmodSync(files.ipcSockPath, PRIVATE_FILE_MODE);
+        } catch {}
+      }
       if (!settled) {
         settled = true;
         resolvePromise();
@@ -391,7 +400,7 @@ while (queuedIpcItems.length > 0) {
   }
 }
 startupReady = true;
-setupCredFifo();
+await setupCredServer();
 writeMcpState(adapter.getStatus());
 
 function sendRpc(obj: unknown) {
@@ -534,23 +543,18 @@ async function shutdown() {
   shuttingDown = true;
   await adapter.stop().catch(() => undefined);
   try {
-    credCatProc?.kill('SIGKILL');
+    credServer?.close();
   } catch {}
-  if (credHoldFd !== null) {
-    try {
-      closeSync(credHoldFd);
-    } catch {}
-  }
   try {
     ipcServer?.close();
   } catch {}
-  for (const ownedPath of [
+  const ownedPaths = [
     files.bootstrapPath,
-    files.fifoPath,
-    files.ipcSockPath,
     files.hookEventsPath,
     files.mcpStatePath,
-  ]) {
+    ...(process.platform !== 'win32' ? [files.credSockPath, files.ipcSockPath] : []),
+  ];
+  for (const ownedPath of ownedPaths) {
     try {
       unlinkSync(ownedPath);
     } catch {}

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -13,6 +14,7 @@ import {
   writeSync,
 } from 'node:fs';
 import net from 'node:net';
+import { join } from 'node:path';
 import { Id, validate } from '../../core/schema.ts';
 import { formatControlErrorNotice, parseHumanPairCommand } from './commands.ts';
 import {
@@ -55,8 +57,14 @@ async function readStdinText(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+function isNamedPipe(target: string): boolean {
+  return target.startsWith('\\\\.\\pipe\\');
+}
+
 function sendIpcNotification(sockPath: string, payload: unknown): Promise<void> {
-  if (!existsSync(sockPath)) return Promise.resolve();
+  if (process.platform !== 'win32' && !isNamedPipe(sockPath) && !existsSync(sockPath)) {
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
     const client = net.createConnection(sockPath);
     const timer = setTimeout(() => {
@@ -94,7 +102,9 @@ function sendIpcControlRequest(
   payload: unknown,
   timeoutMs = 10000,
 ): Promise<IpcControlOutcome> {
-  if (!existsSync(sockPath)) return Promise.resolve({ status: 'unavailable' });
+  if (process.platform !== 'win32' && !isNamedPipe(sockPath) && !existsSync(sockPath)) {
+    return Promise.resolve({ status: 'unavailable' });
+  }
   return new Promise((resolve) => {
     const client = net.createConnection(sockPath);
     let settled = false;
@@ -294,14 +304,54 @@ function ensureBootstrapScript(bootstrapPath: string) {
   if (current !== BOOTSTRAP_SCRIPT_SOURCE) {
     writeFileSync(bootstrapPath, BOOTSTRAP_SCRIPT_SOURCE, { mode: PRIVATE_FILE_MODE });
   }
-  chmodSync(bootstrapPath, PRIVATE_FILE_MODE);
+  if (process.platform !== 'win32') {
+    chmodSync(bootstrapPath, PRIVATE_FILE_MODE);
+  }
+}
+
+const WIN_SHELL_WRAPPERS = new Set([
+  'cmd.exe',
+  'powershell.exe',
+  'pwsh.exe',
+  'conhost.exe',
+  'bash.exe',
+  'sh.exe',
+]);
+
+function resolveHookHostPid(): number {
+  if (process.platform !== 'win32') return process.ppid;
+  if (existsSync(join(resolveTempRunDir(process.ppid), 'mcp-state.json'))) {
+    return process.ppid;
+  }
+  try {
+    const script = `$p = ${process.ppid}; $shells = @('cmd.exe','powershell.exe','pwsh.exe','conhost.exe','bash.exe','sh.exe'); for ($i = 0; $i -lt 4; $i++) { $w = Get-CimInstance Win32_Process -Filter "ProcessId = $p" -ErrorAction SilentlyContinue; if (-not $w) { break }; "$($w.Name)|$($w.ParentProcessId)"; if ($shells -notcontains $w.Name.ToLowerInvariant()) { break }; if (-not $w.ParentProcessId -or $w.ParentProcessId -le 0) { break }; $p = $w.ParentProcessId }`;
+    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+      encoding: 'utf8',
+      timeout: 4000,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    let currentPid = process.ppid;
+    for (const rawLine of out.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const [rawName, rawParent] = line.split('|');
+      const name = (rawName || '').trim().toLowerCase();
+      const parentPid = Number(rawParent);
+      if (!WIN_SHELL_WRAPPERS.has(name)) {
+        return currentPid;
+      }
+      if (!Number.isSafeInteger(parentPid) || parentPid <= 0) break;
+      currentPid = parentPid;
+      if (existsSync(join(resolveTempRunDir(currentPid), 'mcp-state.json'))) {
+        return currentPid;
+      }
+    }
+  } catch {}
+  return process.ppid;
 }
 
 async function main() {
-  if (process.platform === 'win32') {
-    process.stdout.write('{}\n');
-    return;
-  }
   const raw = await readStdinText();
   let input: HookInput = {};
   if (raw.trim()) {
@@ -332,7 +382,7 @@ async function main() {
   const terminationReason = input.terminationReason?.trim()?.slice(0, 256) || null;
   const lastUserInput = typeof input.lastUserInput === 'string' ? input.lastUserInput : '';
 
-  const runDir = resolveTempRunDir(process.ppid);
+  const runDir = resolveTempRunDir(resolveHookHostPid());
   ensurePrivateDir(runDir);
   const files = getTempRunFiles(runDir);
 
@@ -443,7 +493,9 @@ async function main() {
       PRIVATE_FILE_MODE,
     );
     try {
-      fchmodSync(fd, PRIVATE_FILE_MODE);
+      if (process.platform !== 'win32') {
+        fchmodSync(fd, PRIVATE_FILE_MODE);
+      }
       let written = 0;
       while (written < lineBuf.length) {
         const n = writeSync(fd, lineBuf, written, lineBuf.length - written);
@@ -480,10 +532,10 @@ async function main() {
 
   ensureBootstrapScript(files.bootstrapPath);
   const nodeBin = resolveNodeBin();
-  const bootstrapCmd = formatBootstrapCommand(nodeBin, files.bootstrapPath, files.fifoPath);
+  const bootstrapCmd = formatBootstrapCommand(nodeBin, files.bootstrapPath, files.credSockPath);
 
   const systemMessage = explicitConnect
-    ? `[pi-comms] To connect this Antigravity conversation to pi-comms, FIRST execute this exact command with run_command (writes live credentials into the private FIFO; ok: true means the credentials were sent to the FIFO, not yet broker confirmation): ${bootstrapCmd} — then call comms_status and comms_peers (via call_mcp_tool or direct pi-comms_pi-comms/* tools) when declared in this turn's toolset and only report connected: true once confirmed by comms_status.`
+    ? `[pi-comms] To connect this Antigravity conversation to pi-comms, FIRST execute this exact command with run_command (writes live credentials into the private local credential channel; ok: true means the credentials were sent locally, not yet broker confirmation): ${bootstrapCmd} — then call comms_status and comms_peers (via call_mcp_tool or direct pi-comms_pi-comms/* tools) when declared in this turn's toolset and only report connected: true once confirmed by comms_status.`
     : `[pi-comms] This Antigravity conversation (${conversationId}) is registered in pi-comms and restarting in a new process. BEFORE answering the user or calling any comms_* tool, execute this exact command with run_command to restore live session credentials: ${bootstrapCmd}`;
 
   process.stdout.write(

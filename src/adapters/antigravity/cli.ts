@@ -10,18 +10,27 @@ import {
   readFileSync,
   readlinkSync,
   renameSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { INTERCOM_PACKAGE_VERSION } from '../../transport/broker/runtime-claim.ts';
 import { cleanSubprocessEnv } from './ls.ts';
 import { cmdSpawn, cmdStatus, cmdStop, cmdWake } from './launcher.ts';
-import { assertSupportedPlatform, resolveAgyBin, resolveAgyStateDir } from './paths.ts';
+import {
+  getEnvPath,
+  getHomeDir,
+  isWithinDir,
+  pathsEqual,
+  resolveAgyBin,
+  resolveAgyStateDir,
+  resolveNodeBin,
+  resolveWinSpawnSpec,
+} from './paths.ts';
 import { PeerRegistry, type PeerRegistryRecord, writeAtomicPrivateJson } from './store.ts';
 
 function writeAtomicPrivateFile(filePath: string, value: unknown): void {
@@ -29,7 +38,9 @@ function writeAtomicPrivateFile(filePath: string, value: unknown): void {
   const tmp = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
   try {
     writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
-    chmodSync(tmp, 0o600);
+    if (process.platform !== 'win32') {
+      chmodSync(tmp, 0o600);
+    }
     renameSync(tmp, filePath);
   } finally {
     rmSync(tmp, { force: true });
@@ -58,6 +69,7 @@ interface BinMarker {
 }
 
 const INSTALL_META_FILE = '.pi-comms-install.json';
+const CMD_SHIM_MARKER = ':: managed-by: pi-comms-agy';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CONV_LINE_RE =
   /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+.+?\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(\S+)\s+(.+?)\s*$/i;
@@ -77,13 +89,13 @@ function resolveRepoRoot(): string {
 
 function getInstallTargets(env: NodeJS.ProcessEnv = process.env) {
   const repoRoot = resolveRepoRoot();
-  const home = env.HOME?.trim() || homedir();
+  const home = getHomeDir(env);
   return {
     repoRoot,
     pluginSource: join(repoRoot, 'plugins/antigravity'),
     cliSource: join(repoRoot, 'dist/antigravity/cli.js'),
     pluginLink: join(home, '.gemini/config/plugins/pi-comms'),
-    binLink: join(home, '.local/bin/pi-comms-agy'),
+    binLink: join(home, '.local/bin', process.platform === 'win32' ? 'pi-comms-agy.cmd' : 'pi-comms-agy'),
     binMetaFile: join(home, '.gemini/config/.pi-comms-bin.json'),
   };
 }
@@ -125,7 +137,7 @@ function readManagedBinMarker(metaPath: string, expectedBinLink: string): BinMar
     ) {
       return null;
     }
-    if (resolve(parsed.binLink) !== resolve(expectedBinLink)) return null;
+    if (!pathsEqual(parsed.binLink, expectedBinLink)) return null;
     return parsed as BinMarker;
   } catch {
     return null;
@@ -171,6 +183,33 @@ function parseListFlags(args: string[]) {
   return { showAll };
 }
 
+function isManagedWinCmdShim(filePath: string): boolean {
+  try {
+    return readFileSync(filePath, 'utf8').includes(CMD_SHIM_MARKER);
+  } catch {
+    return false;
+  }
+}
+
+function formatWinCmdShim(nodeBin: string, cliSource: string): string {
+  return `@echo off\r\n${CMD_SHIM_MARKER}\r\n"${nodeBin}" "${resolve(cliSource)}" %*\r\n`;
+}
+
+function removeSymlinkOrJunction(linkPath: string): void {
+  if (process.platform === 'win32') {
+    const stat = readLstat(linkPath);
+    if (stat?.isSymbolicLink()) {
+      try {
+        rmdirSync(linkPath);
+        return;
+      } catch {
+        // File symlink falls back to rmSync below.
+      }
+    }
+  }
+  rmSync(linkPath, { force: true });
+}
+
 function preflightPluginDest(
   destPath: string,
   sourcePath: string,
@@ -182,7 +221,7 @@ function preflightPluginDest(
 
   if (stat.isSymbolicLink()) {
     const currentTarget = resolve(dirname(destPath), readlinkSync(destPath));
-    if (!copy && currentTarget === resolve(sourcePath)) {
+    if (!copy && pathsEqual(currentTarget, sourcePath)) {
       return 'unchanged';
     }
     if (!force) {
@@ -213,9 +252,21 @@ function preflightBinDest(
   const stat = readLstat(destPath);
   if (!stat) return 'create';
 
+  if (process.platform === 'win32' && stat.isFile() && isManagedWinCmdShim(destPath)) {
+    const currentText = readFileSync(destPath, 'utf8').toLowerCase();
+    const expectedLine = `"${resolve(sourcePath).toLowerCase()}"`;
+    if (currentText.includes(expectedLine)) {
+      return 'unchanged';
+    }
+    if (!force) {
+      throw new Error(`Existing pi-comms-agy shim at ${destPath} targets a different build. Re-run with --force to replace it.`);
+    }
+    return 'replace';
+  }
+
   if (stat.isSymbolicLink()) {
     const currentTarget = resolve(dirname(destPath), readlinkSync(destPath));
-    if (currentTarget === resolve(sourcePath)) {
+    if (pathsEqual(currentTarget, sourcePath)) {
       return 'unchanged';
     }
     if (!force) {
@@ -231,19 +282,51 @@ function preflightBinDest(
   );
 }
 
-function applySymlink(
+function applyPluginLink(
+  linkPath: string,
+  targetPath: string,
+  plan: 'create' | 'unchanged' | 'replace',
+): 'created' | 'unchanged' | 'updated' | 'copied' {
+  if (plan === 'unchanged') return 'unchanged';
+  mkdirSync(dirname(linkPath), { recursive: true });
+  let replacedCopy = false;
+  if (plan === 'replace') {
+    const stat = readLstat(linkPath);
+    if (stat?.isSymbolicLink()) {
+      removeSymlinkOrJunction(linkPath);
+    } else if (stat && isManagedCopyDir(linkPath)) {
+      rmSync(linkPath, { recursive: true, force: true });
+      replacedCopy = true;
+    }
+  }
+  try {
+    symlinkSync(targetPath, linkPath, process.platform === 'win32' ? 'junction' : undefined);
+    return plan === 'create' ? 'created' : 'updated';
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (process.platform === 'win32' && (code === 'EPERM' || code === 'ENOTSUP' || code === 'EXDEV')) {
+      const state = applyStagedCopy(targetPath, linkPath, 'create');
+      return replacedCopy || plan === 'replace' ? 'updated' : state;
+    }
+    throw err;
+  }
+}
+
+function applyBinLink(
   linkPath: string,
   targetPath: string,
   plan: 'create' | 'unchanged' | 'replace',
 ): 'created' | 'unchanged' | 'updated' {
   if (plan === 'unchanged') return 'unchanged';
   mkdirSync(dirname(linkPath), { recursive: true });
+  if (process.platform === 'win32') {
+    writeFileSync(linkPath, formatWinCmdShim(resolveNodeBin(), targetPath), 'utf8');
+    return plan === 'create' ? 'created' : 'updated';
+  }
   if (plan === 'replace') {
     const stat = readLstat(linkPath);
     if (stat?.isSymbolicLink()) {
       rmSync(linkPath, { force: true });
-    } else if (stat && isManagedCopyDir(linkPath)) {
-      rmSync(linkPath, { recursive: true, force: true });
     }
   }
   symlinkSync(targetPath, linkPath);
@@ -328,14 +411,14 @@ export function ensurePluginInstalled(env: NodeJS.ProcessEnv = process.env): 'in
   if (stat) {
     if (stat.isSymbolicLink() && !existsSync(targets.pluginLink)) {
       assertPluginArtifactsExist(targets, false);
-      applySymlink(targets.pluginLink, targets.pluginSource, 'replace');
+      applyPluginLink(targets.pluginLink, targets.pluginSource, 'replace');
       return 'installed';
     }
     return 'present';
   }
   assertPluginArtifactsExist(targets, false);
   try {
-    applySymlink(targets.pluginLink, targets.pluginSource, 'create');
+    applyPluginLink(targets.pluginLink, targets.pluginSource, 'create');
     return 'installed';
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code === 'EEXIST' && readLstat(targets.pluginLink)) {
@@ -366,15 +449,15 @@ function cmdInstall(args: string[]) {
     const state = applyStagedCopy(targets.pluginSource, targets.pluginLink, copyPlan);
     console.log(`Antigravity plugin (${state} copy): ${targets.pluginLink}`);
   } else {
-    const pluginState = applySymlink(targets.pluginLink, targets.pluginSource, pluginPlan);
+    const pluginState = applyPluginLink(targets.pluginLink, targets.pluginSource, pluginPlan);
     console.log(`Antigravity plugin (${pluginState}): ${targets.pluginLink} -> ${targets.pluginSource}`);
   }
 
   if (opts.linkBin && binPlan) {
     const existingMarker = binPlan === 'unchanged' ? readManagedBinMarker(targets.binMetaFile, targets.binLink) : null;
     const hadManagedMarker =
-      existingMarker !== null && resolve(existingMarker.target) === resolve(targets.cliSource);
-    const binState = applySymlink(targets.binLink, targets.cliSource, binPlan);
+      existingMarker !== null && pathsEqual(existingMarker.target, targets.cliSource);
+    const binState = applyBinLink(targets.binLink, targets.cliSource, binPlan);
     if (binPlan === 'create' || binPlan === 'replace' || hadManagedMarker) {
       writeAtomicPrivateFile(targets.binMetaFile, {
         managedBy: 'pi-comms-agy',
@@ -385,8 +468,10 @@ function cmdInstall(args: string[]) {
     }
     console.log(`Shortcut binary (${binState}): ${targets.binLink} -> ${targets.cliSource}`);
     const binDir = dirname(targets.binLink);
-    const pathDirs = (process.env.PATH || '').split(':').map((p) => resolve(p || '.'));
-    if (!pathDirs.includes(resolve(binDir))) {
+    const pathDirs = getEnvPath()
+      .split(delimiter)
+      .map((p) => resolve(p || '.'));
+    if (!pathDirs.some((p) => pathsEqual(p, binDir))) {
       console.log(`Note: ${binDir} is not currently in PATH.`);
     }
   }
@@ -397,7 +482,7 @@ function preflightRemovePlugin(destPath: string, expectedTarget: string, force: 
   if (!stat) return 'missing';
   if (stat.isSymbolicLink()) {
     const currentTarget = resolve(dirname(destPath), readlinkSync(destPath));
-    if (currentTarget !== resolve(expectedTarget) && !force) {
+    if (!pathsEqual(currentTarget, expectedTarget) && !force) {
       throw new Error(`Refusing to remove symlink at ${destPath} pointing to ${currentTarget} without --force.`);
     }
     return 'symlink';
@@ -411,9 +496,12 @@ function preflightRemovePlugin(destPath: string, expectedTarget: string, force: 
 function preflightRemoveBin(destPath: string, expectedTarget: string, force: boolean): 'missing' | 'symlink' {
   const stat = readLstat(destPath);
   if (!stat) return 'missing';
+  if (process.platform === 'win32' && stat.isFile() && isManagedWinCmdShim(destPath)) {
+    return 'symlink';
+  }
   if (stat.isSymbolicLink()) {
     const currentTarget = resolve(dirname(destPath), readlinkSync(destPath));
-    if (currentTarget !== resolve(expectedTarget) && !force) {
+    if (!pathsEqual(currentTarget, expectedTarget) && !force) {
       throw new Error(`Refusing to remove symlink at ${destPath} pointing to ${currentTarget} without --force.`);
     }
     return 'symlink';
@@ -429,7 +517,7 @@ function cmdUninstall(args: string[]) {
   const binPlan = binMarker ? preflightRemoveBin(targets.binLink, binMarker.target, force) : 'unmanaged';
 
   if (pluginPlan === 'symlink') {
-    rmSync(targets.pluginLink, { force: true });
+    removeSymlinkOrJunction(targets.pluginLink);
     console.log(`Removed plugin symlink: ${targets.pluginLink}`);
   } else if (pluginPlan === 'copy') {
     rmSync(targets.pluginLink, { recursive: true, force: true });
@@ -450,11 +538,14 @@ function cmdUninstall(args: string[]) {
 
 function listAgyConversations(agyBin: string): { rows: AgyConversationSummary[]; error?: string } {
   try {
-    const out = execFileSync(agyBin, ['conversations', 'list', '--sort', 'age', '--limit', '0'], {
+    const spawnSpec = resolveWinSpawnSpec(agyBin, ['conversations', 'list', '--sort', 'age', '--limit', '0']);
+    const out = execFileSync(spawnSpec.command, spawnSpec.args, {
       env: cleanSubprocessEnv(process.env),
       encoding: 'utf8',
       timeout: 5000,
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
+      ...(spawnSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     const rows: AgyConversationSummary[] = [];
     for (const line of out.split(/\r?\n/)) {
@@ -731,10 +822,9 @@ function cleanupTrackedInstanceFiles(instanceFile: string | undefined, scriptPat
     rmSync(instanceFile, { force: true });
   }
   if (scriptPath) {
-    const launchersRoot = resolve(join(resolveAgyStateDir(), 'launchers'));
-    const target = resolve(scriptPath);
-    if (target !== launchersRoot && target.startsWith(`${launchersRoot}/`)) {
-      rmSync(target, { force: true });
+    const launchersRoot = join(resolveAgyStateDir(), 'launchers');
+    if (isWithinDir(launchersRoot, scriptPath)) {
+      rmSync(resolve(scriptPath), { force: true });
     }
   }
 }
@@ -759,7 +849,6 @@ function readTrackedInstanceScript(instanceFile: string | undefined): {
 }
 
 async function main() {
-  assertSupportedPlatform('pi-comms-agy');
   const argv = process.argv.slice(2);
   const first = argv[0];
 
@@ -826,7 +915,15 @@ async function main() {
     const connectPrompt = parsed.initialPrompt
       ? `/pi-comms:comms-connect\n\n${parsed.initialPrompt}`
       : '/pi-comms:comms-connect';
-    agyArgs.push('-i', connectPrompt, ...parsed.passArgs);
+    agyArgs.push('-i', connectPrompt);
+    const envSettingsJson = process.env.PI_COMMS_AGY_SETTINGS_JSON?.trim() || undefined;
+    if (
+      envSettingsJson &&
+      !parsed.passArgs.some((a) => a === '--settings' || a.startsWith('--settings='))
+    ) {
+      agyArgs.push('--settings', envSettingsJson);
+    }
+    agyArgs.push(...parsed.passArgs);
   } catch (err) {
     cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath);
     throw err;
@@ -839,10 +936,13 @@ async function main() {
 
   const childEnv = cleanSubprocessEnv(process.env, extraEnv);
   delete childEnv.PI_COMMS_AGY_INSTANCE_FILE;
+  delete childEnv.PI_COMMS_AGY_SETTINGS_JSON;
 
-  const child = spawn(agyBin, agyArgs, {
+  const spawnSpec = resolveWinSpawnSpec(agyBin, agyArgs);
+  const child = spawn(spawnSpec.command, spawnSpec.args, {
     stdio: 'inherit',
     env: childEnv,
+    ...(spawnSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
   });
 
   if (instanceFile && child.pid) {
@@ -886,11 +986,11 @@ async function main() {
     child.on('exit', (code, signal) => {
       detachSignals();
       cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath);
-      if (signal) {
+      if (signal && process.platform !== 'win32') {
         process.kill(process.pid, signal);
         return;
       }
-      process.exitCode = code ?? 0;
+      process.exitCode = signal ? 1 : (code ?? 0);
       resolvePromise();
     });
   });

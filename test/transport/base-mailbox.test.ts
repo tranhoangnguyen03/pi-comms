@@ -6,12 +6,12 @@ import { join } from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = mkdtempSync(join(tmpdir(), 'pc-mailbox-'));
 process.env.PI_CODING_AGENT_DIR = root;
 after(() => rmSync(root, { recursive: true, force: true }));
 // Broker path constants are captured at import time; set the isolated agent dir first.
-const { spawnBrokerIfNeeded, getBrokerSpawnOptions } = await import('../../src/transport/broker/spawn.ts');
+const { spawnBrokerIfNeeded, getBrokerSpawnArgs, getBrokerSpawnOptions } = await import('../../src/transport/broker/spawn.ts');
 const { IntercomClient } = await import('../../src/transport/broker/client.ts');
 const { DurableMailbox, MAIL_TTL_MS, MAIL_MAX_ITEMS, mailFingerprint } = await import('../../src/transport/broker/mailbox-store.ts');
 const { PairApprovalStore } = await import('../../src/transport/broker/pair-approvals.ts');
@@ -203,7 +203,7 @@ test('F12 broker auto-upgrade leaves previously acknowledged offline message int
   let old: ChildProcess | undefined;
   let a: InstanceType<typeof IntercomClient> | undefined, b: InstanceType<typeof IntercomClient> | undefined;
   try {
-    old = spawn(process.execPath, [legacyPath], {
+    old = spawn(process.execPath, getBrokerSpawnArgs(pathToFileURL(legacyPath), join(root, 'comms')), {
       ...getBrokerSpawnOptions(process.env, true), stdio: ['ignore','pipe','pipe'],
     });
     const logs: string[] = [];

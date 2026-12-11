@@ -13,16 +13,21 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { IntercomClient } from '../../transport/broker/client.ts';
 import { getAgentDirPath, getBrokerConnectTarget, getIntercomDirPath } from '../../transport/broker/paths.ts';
 import { connect } from '../../transport/start.ts';
 import type { SessionInfo } from '../../transport/types.ts';
 import {
   ensurePrivateDir,
+  getEnvPath,
+  getHomeDir,
+  isWithinDir,
+  psSingleQuote,
   resolveAgyStateDir,
   resolveBrokerEntryUrl,
   resolveNodeBin,
+  resolveWinSpawnSpec,
   shellSingleQuote,
 } from './paths.ts';
 import { PeerRegistry, type PeerRegistryRecord, writeAtomicPrivateJson } from './store.ts';
@@ -104,6 +109,18 @@ export function readProcessCommand(pid: number): string | null {
       if (cleaned) return cleaned;
     } catch {}
   }
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").CommandLine`],
+        { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+      ).trim();
+      return out || null;
+    } catch {
+      return null;
+    }
+  }
   try {
     const out = execFileSync('ps', ['-p', String(pid), '-o', 'command='], {
       encoding: 'utf8',
@@ -132,21 +149,31 @@ function isVerifiedPeerPidAlive(pid: number | undefined): boolean {
 
 function isExecutableFile(filePath: string): boolean {
   try {
-    accessSync(filePath, constants.X_OK);
+    accessSync(filePath, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
     return statSync(filePath).isFile();
   } catch {
     return false;
   }
 }
 
+function hasPathSeparator(value: string): boolean {
+  return value.includes('/') || value.includes('\\') || isAbsolute(value);
+}
+
 function resolveExecutableOnPath(binName: string, env: NodeJS.ProcessEnv): string | null {
-  if (binName.includes('/') || isAbsolute(binName)) {
+  if (hasPathSeparator(binName)) {
     return isExecutableFile(binName) ? resolve(binName) : null;
   }
-  const pathDirs = (env.PATH || '').split(':').filter(Boolean);
+  const pathDirs = getEnvPath(env).split(delimiter).filter(Boolean);
+  const candidates =
+    process.platform === 'win32' && !/\.[A-Za-z0-9]+$/.test(binName)
+      ? [`${binName}.exe`, `${binName}.cmd`, `${binName}.bat`, binName]
+      : [binName];
   for (const dir of pathDirs) {
-    const candidate = join(dir, binName);
-    if (isExecutableFile(candidate)) return resolve(candidate);
+    for (const candidateName of candidates) {
+      const candidate = join(dir, candidateName);
+      if (isExecutableFile(candidate)) return resolve(candidate);
+    }
   }
   return null;
 }
@@ -169,15 +196,23 @@ function resolveNodeExecutable(env: NodeJS.ProcessEnv): string {
   if (fromRuntime !== 'node' && isExecutableFile(fromRuntime)) return fromRuntime;
   const onPath = resolveExecutableOnPath('node', env);
   if (onPath) return onPath;
-  const home = env.HOME?.trim() || homedir();
-  const candidates = [
-    ...resolveNvmNodeBins(home),
-    join(home, '.volta/bin/node'),
-    join(home, '.local/share/mise/shims/node'),
-    '/opt/homebrew/bin/node',
-    '/usr/local/bin/node',
-    '/usr/bin/node',
-  ];
+  const home = getHomeDir(env);
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          ...(env.NVM_SYMLINK?.trim() ? [join(env.NVM_SYMLINK.trim(), 'node.exe')] : []),
+          join(env.ProgramFiles?.trim() || 'C:\\Program Files', 'nodejs', 'node.exe'),
+          join(env.LOCALAPPDATA?.trim() || join(home, 'AppData', 'Local'), 'Volta', 'bin', 'node.exe'),
+          join(home, 'scoop', 'shims', 'node.exe'),
+        ]
+      : [
+          ...resolveNvmNodeBins(home),
+          join(home, '.volta/bin/node'),
+          join(home, '.local/share/mise/shims/node'),
+          '/opt/homebrew/bin/node',
+          '/usr/local/bin/node',
+          '/usr/bin/node',
+        ];
   for (const candidate of candidates) {
     if (isExecutableFile(candidate)) return candidate;
   }
@@ -199,14 +234,23 @@ export function verifyAgyBinary(env: NodeJS.ProcessEnv = process.env): string {
     return resolved;
   }
 
-  const home = env.HOME?.trim() || homedir();
-  const candidates = [
-    resolveExecutableOnPath('agy', env),
-    join(home, '.local/bin/agy'),
-    join(home, '.antigravity/bin/agy'),
-    '/opt/homebrew/bin/agy',
-    '/usr/local/bin/agy',
-  ];
+  const home = getHomeDir(env);
+  const localAppData = env.LOCALAPPDATA?.trim() || join(home, 'AppData', 'Local');
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          resolveExecutableOnPath('agy', env),
+          join(home, '.local', 'bin', 'agy.exe'),
+          join(home, '.antigravity', 'bin', 'agy.exe'),
+          join(localAppData, 'Programs', 'antigravity', 'agy.exe'),
+        ]
+      : [
+          resolveExecutableOnPath('agy', env),
+          join(home, '.local/bin/agy'),
+          join(home, '.antigravity/bin/agy'),
+          '/opt/homebrew/bin/agy',
+          '/usr/local/bin/agy',
+        ];
   for (const candidate of candidates) {
     if (candidate && isExecutableFile(candidate)) return candidate;
   }
@@ -220,7 +264,7 @@ export function verifyAgyBinary(env: NodeJS.ProcessEnv = process.env): string {
  * Builds a session-only `--settings` JSON string trusting `cwd` without mutating user settings on disk.
  */
 export function buildTrustedWorkspaceSettingsArg(cwd: string, env: NodeJS.ProcessEnv = process.env): string {
-  const home = env.HOME?.trim() || homedir();
+  const home = getHomeDir(env);
   const settingsPath = join(home, '.gemini/antigravity-cli/settings.json');
   const existing = readJsonSafe<{ trustedWorkspaces?: unknown }>(settingsPath);
   const trusted = new Set<string>();
@@ -239,10 +283,9 @@ export function getInstanceFilePath(stateDir: string, launchId: string): string 
 
 function safeUnlinkLauncherScript(stateDir: string, scriptPath: string | undefined): void {
   if (!scriptPath) return;
-  const launchersRoot = resolve(join(stateDir, 'launchers'));
-  const target = resolve(scriptPath);
-  if (target === launchersRoot || !target.startsWith(`${launchersRoot}/`)) return;
-  rmSync(target, { force: true });
+  const launchersRoot = join(stateDir, 'launchers');
+  if (!isWithinDir(launchersRoot, scriptPath)) return;
+  rmSync(resolve(scriptPath), { force: true });
 }
 
 export function cleanupInstanceFiles(stateDir: string, rec: ManagedInstanceRecord): void {
@@ -333,11 +376,11 @@ export async function queryOnlineSessions(
   const registration = buildProbeRegistration(process.cwd());
 
   if (!options.startBrokerIfMissing) {
-    const target = getBrokerConnectTarget(process.platform, env);
-    if (typeof target === 'string' && !existsSync(target)) {
-      return { brokerOnline: false, sessions: [] };
-    }
     try {
+      const target = getBrokerConnectTarget(process.platform, env);
+      if (process.platform !== 'win32' && typeof target === 'string' && !existsSync(target)) {
+        return { brokerOnline: false, sessions: [] };
+      }
       await client.connect(registration, probeId);
       const sessions = (await client.listSessions()).filter((s) => s.id !== probeId);
       return { brokerOnline: true, sessions };
@@ -444,9 +487,16 @@ async function spawnDetachedAndVerify(
   args: string[],
   env: NodeJS.ProcessEnv,
   terminalLabel: string,
+  opts: { windowsVerbatimArguments?: boolean; windowsHide?: boolean } = {},
 ): Promise<void> {
   await new Promise<void>((resolvePromise, rejectPromise) => {
-    const child = spawn(bin, args, { detached: true, stdio: 'ignore', env });
+    const child = spawn(bin, args, {
+      detached: true,
+      stdio: 'ignore',
+      env,
+      ...(opts.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      ...(opts.windowsHide !== undefined ? { windowsHide: opts.windowsHide } : {}),
+    });
     const onSpawn = () => {
       child.off('error', onError);
       child.unref();
@@ -461,34 +511,49 @@ async function spawnDetachedAndVerify(
   });
 }
 
+function resolveWindowsPowerShell(env: NodeJS.ProcessEnv): string {
+  const pwsh = resolveExecutableOnPath('pwsh.exe', env) ?? resolveExecutableOnPath('pwsh', env);
+  if (pwsh) return pwsh;
+  const ps = resolveExecutableOnPath('powershell.exe', env) ?? resolveExecutableOnPath('powershell', env);
+  if (ps) return ps;
+  const systemRoot = env.SystemRoot?.trim() || env.WINDIR?.trim() || 'C:\\Windows';
+  return join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
+
+function resolveWindowsTerminalBin(env: NodeJS.ProcessEnv): string | null {
+  const onPath = resolveExecutableOnPath('wt.exe', env) ?? resolveExecutableOnPath('wt', env);
+  if (onPath) return onPath;
+  const home = getHomeDir(env);
+  const localAppData = env.LOCALAPPDATA?.trim() || join(home, 'AppData', 'Local');
+  const candidate = join(localAppData, 'Microsoft', 'WindowsApps', 'wt.exe');
+  return isExecutableFile(candidate) ? candidate : null;
+}
+
 async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
   launchId: string;
   instanceFile: string;
   record: ManagedInstanceRecord;
 }> {
-  if (process.platform === 'win32') {
-    throw new Error('UNSUPPORTED_PLATFORM: Windows visible terminal launch is scheduled for Phase 2');
-  }
-
   const launchId = randomUUID();
   const resolvedCwd = resolve(opts.cwd);
   const label = opts.name || opts.resumeId?.slice(0, 8) || 'peer';
   const title = `pi-comms: ${label}`;
-  const home = opts.env.HOME?.trim() || homedir();
+  const home = getHomeDir(opts.env);
   const nodeBin = resolveNodeExecutable(opts.env);
-  const ext = process.platform === 'darwin' ? '.command' : '.sh';
+  const ext = process.platform === 'win32' ? '.ps1' : process.platform === 'darwin' ? '.command' : '.sh';
   const launchersDir = ensurePrivateDir(join(opts.stateDir, 'launchers'));
   const launcherScriptPath = join(launchersDir, `${launchId}${ext}`);
   const instanceFile = getInstanceFilePath(opts.stateDir, launchId);
 
   const pathAdditions = [
-    ...(nodeBin.includes('/') ? [dirname(nodeBin)] : []),
-    ...(opts.agyBin.includes('/') ? [dirname(opts.agyBin)] : []),
-    join(home, '.local/bin'),
+    ...(hasPathSeparator(nodeBin) ? [dirname(nodeBin)] : []),
+    ...(hasPathSeparator(opts.agyBin) ? [dirname(opts.agyBin)] : []),
+    join(home, '.local', 'bin'),
   ];
-  const pathPrefix = [...new Set(pathAdditions)].join(':');
+  const pathPrefix = [...new Set(pathAdditions)].join(delimiter);
 
   const hasExplicitSettings = opts.extraArgs.some((a) => a === '--settings' || a.startsWith('--settings='));
+  const autoSettingsJson = hasExplicitSettings ? null : buildTrustedWorkspaceSettingsArg(resolvedCwd, opts.env);
   let tsxImport = 'tsx';
   if (opts.cliPath.endsWith('.ts')) {
     try {
@@ -501,33 +566,58 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
     ...(opts.resumeId ? [`--resume=${opts.resumeId}`] : []),
     ...(opts.name ? [`--name=${opts.name}`] : []),
     ...(opts.model ? [`--model=${opts.model}`] : []),
-    ...(hasExplicitSettings ? [] : ['--settings', buildTrustedWorkspaceSettingsArg(resolvedCwd, opts.env)]),
+    ...(process.platform !== 'win32' && autoSettingsJson ? ['--settings', autoSettingsJson] : []),
     ...opts.extraArgs,
   ];
 
-  const envExports: string[] = [
-    ...(pathPrefix ? [`export PATH=${shellSingleQuote(pathPrefix)}:"$PATH"`] : []),
-    `export PI_COMMS_BROKER_DIR=${shellSingleQuote(opts.intercomDir)}`,
-    `export PI_COMMS_AGY_BIN=${shellSingleQuote(opts.agyBin)}`,
-    `export PI_COMMS_AGY_INSTANCE_FILE=${shellSingleQuote(instanceFile)}`,
-  ];
-  for (const key of ['HOME', 'PI_CODING_AGENT_DIR', 'PI_COMMS_AGY_RUN_DIR'] as const) {
-    const val = opts.env[key]?.trim();
-    if (val) envExports.push(`export ${key}=${shellSingleQuote(val)}`);
+  if (process.platform === 'win32') {
+    const psLines = [
+      `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(title)}`,
+      `Set-Location -LiteralPath ${psSingleQuote(resolvedCwd)}`,
+      ...(pathPrefix ? [`$env:PATH = ${psSingleQuote(pathPrefix)} + ';' + $env:PATH`] : []),
+      `$env:PI_COMMS_BROKER_DIR = ${psSingleQuote(opts.intercomDir)}`,
+      `$env:PI_COMMS_AGY_BIN = ${psSingleQuote(opts.agyBin)}`,
+      `$env:PI_COMMS_AGY_INSTANCE_FILE = ${psSingleQuote(instanceFile)}`,
+      ...(autoSettingsJson ? [`$env:PI_COMMS_AGY_SETTINGS_JSON = ${psSingleQuote(autoSettingsJson)}`] : []),
+    ];
+    for (const key of [
+      'USERPROFILE',
+      'HOME',
+      'PI_CODING_AGENT_DIR',
+      'PI_COMMS_AGY_RUN_DIR',
+      'PI_COMMS_TRANSPORT',
+      'PI_COMMS_TCP',
+    ] as const) {
+      const val = opts.env[key]?.trim();
+      if (val) psLines.push(`$env:${key} = ${psSingleQuote(val)}`);
+    }
+    psLines.push(`& ${psSingleQuote(nodeBin)} ${cliArgs.map(psSingleQuote).join(' ')}`, '');
+    writeFileSync(launcherScriptPath, '\uFEFF' + psLines.join('\r\n'), 'utf8');
+  } else {
+    const envExports: string[] = [
+      ...(pathPrefix ? [`export PATH=${shellSingleQuote(pathPrefix)}:"$PATH"`] : []),
+      `export PI_COMMS_BROKER_DIR=${shellSingleQuote(opts.intercomDir)}`,
+      `export PI_COMMS_AGY_BIN=${shellSingleQuote(opts.agyBin)}`,
+      `export PI_COMMS_AGY_INSTANCE_FILE=${shellSingleQuote(instanceFile)}`,
+    ];
+    for (const key of ['HOME', 'PI_CODING_AGENT_DIR', 'PI_COMMS_AGY_RUN_DIR'] as const) {
+      const val = opts.env[key]?.trim();
+      if (val) envExports.push(`export ${key}=${shellSingleQuote(val)}`);
+    }
+
+    const scriptLines = [
+      '#!/usr/bin/env bash',
+      `printf '\\033]0;%s\\007' ${shellSingleQuote(title)}`,
+      `cd ${shellSingleQuote(resolvedCwd)} || exit 1`,
+      ...envExports,
+      `exec ${shellSingleQuote(nodeBin)} ${cliArgs.map(shellSingleQuote).join(' ')}`,
+      '',
+    ];
+    writeFileSync(launcherScriptPath, scriptLines.join('\n'), { mode: 0o700 });
+    chmodSync(launcherScriptPath, 0o700);
   }
 
-  const scriptLines = [
-    '#!/usr/bin/env bash',
-    `printf '\\033]0;%s\\007' ${shellSingleQuote(title)}`,
-    `cd ${shellSingleQuote(resolvedCwd)} || exit 1`,
-    ...envExports,
-    `exec ${shellSingleQuote(nodeBin)} ${cliArgs.map(shellSingleQuote).join(' ')}`,
-    '',
-  ];
-  writeFileSync(launcherScriptPath, scriptLines.join('\n'), { mode: 0o700 });
-  chmodSync(launcherScriptPath, 0o700);
-
-  let terminalLabel = 'Terminal.app';
+  let terminalLabel = process.platform === 'win32' ? 'Windows Terminal' : 'Terminal.app';
   const record: ManagedInstanceRecord = {
     launchId,
     ...(opts.name ? { name: opts.name } : {}),
@@ -538,7 +628,77 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
   };
 
   try {
-    if (process.platform === 'darwin') {
+    if (process.platform === 'win32') {
+      const psBin = resolveWindowsPowerShell(opts.env);
+      const override = opts.env.PI_COMMS_AGY_TERMINAL?.trim();
+      if (override) {
+        const resolved = resolveExecutableOnPath(override, opts.env);
+        if (!resolved) {
+          throw new Error(`TERMINAL_UNAVAILABLE: configured PI_COMMS_AGY_TERMINAL "${override}" was not found.`);
+        }
+        record.terminal = override;
+        writeManagedInstance(instanceFile, record);
+        if (/\.ps1$/i.test(resolved)) {
+          await spawnDetachedAndVerify(
+            psBin,
+            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', resolved, launcherScriptPath],
+            opts.env,
+            override,
+            { windowsHide: true },
+          );
+        } else {
+          const spawnSpec = resolveWinSpawnSpec(resolved, [launcherScriptPath]);
+          await spawnDetachedAndVerify(spawnSpec.command, spawnSpec.args, opts.env, override, {
+            windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
+            windowsHide: true,
+          });
+        }
+      } else {
+        const wtBin = resolveWindowsTerminalBin(opts.env);
+        if (wtBin) {
+          record.terminal = 'wt.exe';
+          writeManagedInstance(instanceFile, record);
+          await spawnDetachedAndVerify(
+            wtBin,
+            [
+              '-w',
+              'new',
+              'new-tab',
+              '--title',
+              title,
+              '-d',
+              resolvedCwd,
+              '--',
+              psBin,
+              '-NoProfile',
+              '-ExecutionPolicy',
+              'Bypass',
+              '-File',
+              launcherScriptPath,
+            ],
+            opts.env,
+            'Windows Terminal',
+          );
+        } else {
+          record.terminal = 'powershell.exe';
+          writeManagedInstance(instanceFile, record);
+          await spawnDetachedAndVerify(
+            psBin,
+            [
+              '-NoProfile',
+              '-NonInteractive',
+              '-WindowStyle',
+              'Hidden',
+              '-Command',
+              `Start-Process -FilePath ${psSingleQuote(psBin)} -WorkingDirectory ${psSingleQuote(resolvedCwd)} -ArgumentList ${psSingleQuote(`-NoProfile -ExecutionPolicy Bypass -File "${launcherScriptPath}"`)}`,
+            ],
+            opts.env,
+            'PowerShell',
+            { windowsHide: true },
+          );
+        }
+      }
+    } else if (process.platform === 'darwin') {
       const override = opts.env.PI_COMMS_AGY_TERMINAL?.trim();
       if (override && (override.includes('/') || isAbsolute(override))) {
         if (!isExecutableFile(override)) {
@@ -1141,6 +1301,45 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
 }> {
   const launcherAlive = isVerifiedPeerPidAlive(inst.launcherPid);
   const agyAlive = isVerifiedPeerPidAlive(inst.agyPid);
+
+  if (process.platform === 'win32') {
+    const primaryPid = launcherAlive ? inst.launcherPid : agyAlive ? inst.agyPid : undefined;
+    if (primaryPid) {
+      try {
+        execFileSync('taskkill', ['/PID', String(primaryPid), '/T'], {
+          stdio: 'ignore',
+          windowsHide: true,
+          timeout: 4000,
+        });
+      } catch {}
+    }
+
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      if (!isVerifiedPeerPidAlive(inst.agyPid) && !isVerifiedPeerPidAlive(inst.launcherPid)) {
+        cleanupInstanceFiles(stateDir, inst);
+        return { launchId: inst.launchId, id: inst.conversationId, name: inst.name, forcedKill: false };
+      }
+      await sleep(100);
+    }
+
+    let forcedKill = false;
+    for (const pid of [inst.agyPid, inst.launcherPid]) {
+      if (isVerifiedPeerPidAlive(pid) && pid) {
+        forcedKill = true;
+        try {
+          execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+            stdio: 'ignore',
+            windowsHide: true,
+            timeout: 4000,
+          });
+        } catch {}
+      }
+    }
+    await sleep(250);
+    cleanupInstanceFiles(stateDir, inst);
+    return { launchId: inst.launchId, id: inst.conversationId, name: inst.name, forcedKill };
+  }
 
   if (launcherAlive && inst.launcherPid) {
     try {

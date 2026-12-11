@@ -53,7 +53,7 @@ export type HookNotification = {
   explicitConnect?: boolean;
 };
 
-const MAX_HOST_ARG_BYTES = 96 * 1024;
+const MAX_HOST_ARG_BYTES = process.platform === 'win32' ? 24 * 1024 : 96 * 1024;
 const MAX_HOST_TITLE_BYTES = 256;
 const MAX_IDLE_POLL_RETRIES = 8;
 

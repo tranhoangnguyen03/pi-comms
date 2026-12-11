@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { resolveWinSpawnSpec } from './paths.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -23,7 +24,8 @@ export function cleanSubprocessEnv(
   const out: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
-    if (key.startsWith('ANTIGRAVITY_') || key.startsWith('AGY_') || key.startsWith('ORCA_')) {
+    const upper = key.toUpperCase();
+    if (upper.startsWith('ANTIGRAVITY_') || upper.startsWith('AGY_') || upper.startsWith('ORCA_')) {
       continue;
     }
     out[key] = value;
@@ -133,9 +135,17 @@ export async function injectAgentMessage(
     ANTIGRAVITY_CSRF_TOKEN: creds.csrfToken,
     ANTIGRAVITY_CONVERSATION_ID: creds.conversationId,
   });
-  return execFileAsync(
-    exe,
-    ['agentapi', 'send-message', `--title=${title}`, creds.conversationId, content],
-    { env, timeout: 10_000 },
-  );
+  const spawnSpec = resolveWinSpawnSpec(exe, [
+    'agentapi',
+    'send-message',
+    `--title=${title}`,
+    creds.conversationId,
+    content,
+  ]);
+  return execFileAsync(spawnSpec.command, spawnSpec.args, {
+    env,
+    timeout: 10_000,
+    windowsHide: true,
+    ...(spawnSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
 }

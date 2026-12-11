@@ -6,7 +6,7 @@
 
 Read the [product and development principles](https://github.com/tranhoangnguyen03/pi-comms/blob/main/docs/PRINCIPLES.md), [proposed features and milestones](https://github.com/tranhoangnguyen03/pi-comms/blob/main/docs/ROADMAP.md), [contributor guidance](https://github.com/tranhoangnguyen03/pi-comms/blob/main/AGENTS.md), and [release lifecycle](https://github.com/tranhoangnguyen03/pi-comms/blob/main/RELEASING.md). Published packages are on [npm](https://www.npmjs.com/package/pi-comms) and [GitHub Releases](https://github.com/tranhoangnguyen03/pi-comms/releases).
 
-**Compatibility:** Node `>=22.19.0`; tested with **Pi `1.8.0`** (Linux and macOS) and **Antigravity CLI `1.5.27–1.5.28`** (macOS/Linux only; Antigravity integration refuses Windows). **Pi does not need to be installed to use `pi-comms` with Antigravity.** CI verifies Linux Node 22.19.0/24 and macOS Node 24. See [Base integration evidence and limits](docs/BASE-3.md) and historical [spike delivery](docs/GATE-C-DELIVERY.md) / [Gate A/B report](docs/SPIKE-2-REPORT.md).
+**Compatibility:** Node `>=22.19.0`; tested with **Pi `1.8.0`** and **Antigravity CLI `1.5.27–1.5.28`** on **Windows, macOS, and Linux**. **Pi does not need to be installed to use `pi-comms` with Antigravity.** CI verifies Linux Node 22.19.0/24, macOS Node 24, and Windows Node 24. See [Base integration evidence and limits](docs/BASE-3.md) and historical [spike delivery](docs/GATE-C-DELIVERY.md) / [Gate A/B report](docs/SPIKE-2-REPORT.md).
 
 ---
 
@@ -29,7 +29,7 @@ Read the [product and development principles](https://github.com/tranhoangnguyen
 
 ### 2. Antigravity (`agy`) only — no Pi required
 
-Works standalone with **Node `>=22.19.0`** and **`agy`** on macOS or Linux. Even without Pi installed, the plugin auto-creates its local broker and conversation state directory under `~/.pi/agent/comms` (override with an absolute `PI_COMMS_BROKER_DIR`).
+Works standalone with **Node `>=22.19.0`** and **`agy`** on Windows, macOS, and Linux. Even without Pi installed, the plugin auto-creates its local broker and conversation state directory under `~/.pi/agent/comms` (`%USERPROFILE%\.pi\agent\comms` on Windows; override with an absolute `PI_COMMS_BROKER_DIR`).
 
 1. **Install (choose one):**
    - **Recommended — global npm + `pi-comms-agy` CLI** (gives you `--name`, `list`, `--resume`, and easy upgrades via `npm install -g pi-comms@latest`):
@@ -51,7 +51,7 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on macOS or Linux. Even
      ```
      *(Passes `--dangerously-skip-permissions` to `agy` by default so peers run unattended; pass `--ask-permissions` to keep interactive prompts, or extra flags such as `--model <model>` and `--mode auto`.)*
    - **With bare `agy`:** Start `agy` in two terminals and type `/pi-comms:comms-connect` on Turn 1 in each to opt that conversation in (optionally `/rename lead` / `/rename reviewer`).
-   - *Note on Turn 1 MCP loading:* `bootstrap.mjs` returning `ok: true` confirms credentials reached the local FIFO; on a fresh session, MCP tool declarations may finish loading for Turn 2+ (`comms_status` confirms `connected: true`).
+   - *Note on Turn 1 MCP loading:* `bootstrap.mjs` returning `ok: true` confirms credentials reached the local credential endpoint (`cred.sock` on macOS/Linux, named pipe on Windows); on a fresh session, MCP tool declarations may finish loading for Turn 2+ (`comms_status` confirms `connected: true`).
 3. **Approve once from either terminal** *(target peer must be online)*:
    - Run `/pi-comms:comms-approve` to list visible peers, IDs, and approval status.
      *(In the `agy` TUI, plugin slash commands are namespaced: typing `/comms-approve` opens the autocomplete menu for `/pi-comms:comms-approve`, whereas submitting bare `/comms-approve` directly prints `Unknown command`. Press Enter to select from the menu, then add any arguments or press Enter again to submit.)*
@@ -74,11 +74,13 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on macOS or Linux. Even
    ```sh
    pi install npm:pi-comms
    ~/.pi/agent/npm/node_modules/.bin/pi-comms-agy install --link-bin
+   # On Windows PowerShell:
+   # & "$env:USERPROFILE\.pi\agent\npm\node_modules\.bin\pi-comms-agy.cmd" install --link-bin
    ```
-   Ensure `~/.local/bin` is on your `PATH`. Avoid mixing `pi install npm:pi-comms` with a separate global `npm install -g pi-comms` so both harnesses run the same version.
-2. **Broker discovery:** Both Pi and Antigravity default to `~/.pi/agent/comms/broker.sock` automatically. If you run separate `PI_CODING_AGENT_DIR` homes or PiG-Agent, export the same **absolute** `PI_COMMS_BROKER_DIR` in every Pi, PiG, and `agy` shell while keeping each `PI_CODING_AGENT_DIR` private.
+   Ensure `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows) is on your `PATH`. Avoid mixing `pi install npm:pi-comms` with a separate global `npm install -g pi-comms` so both harnesses run the same version.
+2. **Broker discovery:** Both Pi and Antigravity default to `~/.pi/agent/comms` (`broker.sock` on macOS/Linux, Windows named pipe on Windows) automatically. If you run separate `PI_CODING_AGENT_DIR` homes or PiG-Agent, export the same **absolute** `PI_COMMS_BROKER_DIR` in every Pi, PiG, and `agy` shell while keeping each `PI_CODING_AGENT_DIR` private.
 3. **Start and approve:**
-   - Start your Pi session (e.g. `main`) and an Antigravity peer either directly (`pi-comms-agy --name reviewer`, or `agy` + `/pi-comms:comms-connect`) **or right from Pi chat** via `comms_agy` (on macOS/Linux, ask Pi: *"Spin up an Antigravity peer named reviewer"* — it opens a visible terminal window automatically, no terminal commands needed).
+   - Start your Pi session (e.g. `main`) and an Antigravity peer either directly (`pi-comms-agy --name reviewer`, or `agy` + `/pi-comms:comms-connect`) **or right from Pi chat** via `comms_agy` (ask Pi: *"Spin up an Antigravity peer named reviewer"* — it opens a visible terminal window automatically, no terminal commands needed).
    - Approving from **either** side unlocks **both** directions:
      - **Pi sends first:** Pi opens its first-contact dialog (`Allow this session` default, or `Allow & remember`) and immediately sends upon approval.
      - **Antigravity sends first:** Run `/pi-comms:comms-approve main` in Antigravity (remembered by default; `--session` optional) — or `/comms approve <agy-conv-id>` in Pi — then send.
@@ -102,7 +104,7 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on macOS or Linux. Even
 | **History & F12 offline mail** | Saved Pi session records + broker mailbox | `<brokerDir>/agy-state/conversations/<uuid>.jsonl` + broker mailbox |
 | **`/clear` or fork** | New ID needs its own approval | `/clear` fences old handles (`E_CONVERSATION_FENCED`); run `/pi-comms:comms-connect` + approve again |
 | **Max message payload** | `900,000` serialized bytes | `900,000` outgoing / `96 KiB` CLI injection inline (larger bodies fetched via `comms_inspect`) |
-| **Platform** | Node `>=22.19.0` (Linux/macOS tested) | macOS and Linux only (refuses Windows) |
+| **Platform** | Node `>=22.19.0` (Windows, Linux, macOS) | Node `>=22.19.0` (Windows, macOS, Linux) |
 
 ---
 
@@ -241,13 +243,13 @@ Saved Pi sessions and opted-in Antigravity conversations (`<brokerDir>/agy-state
   - `pi-comms-agy status [--json]`
   - `pi-comms-agy [--name <label>] [--ask-permissions] [--resume | -r [name|uuid]] [-i <prompt>] [agy args...]`
 - **In-TUI slash commands:**
-  - `/pi-comms:comms-connect`: opt current conversation in and run `bootstrap.mjs` into `cred.fifo`.
+  - `/pi-comms:comms-connect`: opt current conversation in and run `bootstrap.mjs` against the local credential socket (`cred.sock` on macOS/Linux, Windows named pipe on Windows).
   - `/pi-comms:comms-approve`: list visible peers; `/pi-comms:comms-approve <peer-id|name> [--session|--remember] [topic]` approves exact pairs (`remembered` default).
   - `/pi-comms:comms-revoke`: list approved peers; `/pi-comms:comms-revoke <peer-id|name>` revokes both directions (including offline peers).
 - **Environment variables:**
-  - `PI_COMMS_BROKER_DIR`: absolute directory for shared `broker.sock`, `pair-approvals.json`, `mailbox.json`, and `agy-state/` (defaults to `~/.pi/agent/comms` or `$PI_CODING_AGENT_DIR/comms`).
+  - `PI_COMMS_BROKER_DIR`: absolute directory for shared `broker.sock` (named pipe on Windows), `pair-approvals.json`, `mailbox.json`, and `agy-state/` (defaults to `~/.pi/agent/comms` or `$PI_CODING_AGENT_DIR/comms`).
   - `PI_COMMS_AGY_BIN`: override path to `agy` executable.
-  - `PI_COMMS_AGY_RUN_DIR`: override base temp dir for per-process `ipc.sock` / `cred.fifo`.
+  - `PI_COMMS_AGY_RUN_DIR`: override base temp dir for per-process `ipc.sock` / `cred.sock` (named pipes on Windows).
 
 ## Agent tools reference
 
@@ -256,7 +258,7 @@ Saved Pi sessions and opted-in Antigravity conversations (`<brokerDir>/agy-state
 - `comms_message({respondTo, text, refs?, corrects?, structured?, report?})`: reply on a **reusable** return handle (omit `to` and `subject`). `respondTo` handles persist in saved Pi sessions and `agy-state/` journals across restarts.
 - `comms_ask({requests:[messageInput,...], timeoutSeconds?})`: 1–30 independent requests in parallel. Wait clock (`0.1–600s`, default `60s`) starts per item after acceptance (excluding Pi approval dialog time). Returns first linked reply, timeout, or local ending per item.
 - `comms_inspect({}| {requests} | {peer,cursor?} | {workRef} | {exchange,cursor?} | {message} | {queue:"self",cursor?} | {outbox:"self",cursor?})`: non-consuming runtime evidence using one selector at a time. Never exposes withheld unapproved content/handles.
-- `comms_agy({action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, timeoutSeconds?})` *(Pi only, macOS/Linux)*: open or wake visible Antigravity (`agy`) terminal windows sharing the active `pi-comms` broker (auto-installing the plugin on first use and passing session-only workspace trust), inspect online/offline saved `agy` peers, or stop managed windows.
+- `comms_agy({action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, timeoutSeconds?})` *(Pi only)*: open or wake visible Antigravity (`agy`) terminal windows sharing the active `pi-comms` broker (Windows Terminal `wt.exe` / PowerShell console on Windows, `Terminal.app` on macOS, desktop terminal emulators on Linux; auto-installing the plugin on first use and passing session-only workspace trust), inspect online/offline saved `agy` peers, or stop managed windows.
 - `comms_status({})` *(Antigravity only)*: inspect `conversationId`, `name`, `enabled`, `connected`, `hasLiveCreds`, `busy`, `paused`, `holdReason`, `approvedPeers`, and `bootstrapCommand`.
 
 ### Provider schema recovery

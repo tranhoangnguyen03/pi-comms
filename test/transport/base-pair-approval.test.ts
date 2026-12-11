@@ -77,7 +77,7 @@ test('F11: an unreadable file is kept aside and grants nothing; other approvals 
   assert.equal(new PairApprovalStore(root).state(undefined, c, a).mode, 'remembered');
 });
 
-test('F11: a failed save rejects only that decision and keeps earlier state', { skip: process.getuid?.() === 0 }, t => {
+test('F11: a failed save rejects only that decision and keeps earlier state', { skip: process.getuid?.() === 0 || process.platform === 'win32' }, t => {
   const root = tempRoot(t, 'pair-fail-');
   const a = randomUUID(), b = randomUUID(), c = randomUUID();
   const rt = () => 'r';

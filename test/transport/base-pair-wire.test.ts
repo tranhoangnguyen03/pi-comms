@@ -7,7 +7,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import net from 'node:net';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = mkdtempSync(join(tmpdir(), 'pc-pair-broker-'));
 process.env.PI_CODING_AGENT_DIR = root;
@@ -15,11 +15,12 @@ after(() => rmSync(root, { recursive: true, force: true }));
 const { IntercomClient } = await import('../../src/transport/broker/client.ts');
 const { connect: connectClient } = await import('../../src/transport/start.ts');
 const connect = (id: string, registration: any, client: InstanceType<typeof IntercomClient>) => connectClient(id, registration, client, new URL('../../dist/transport/broker/broker.js', import.meta.url));
-const { getBrokerSpawnOptions, spawnBrokerIfNeeded, verifyBrokerProcess } = await import('../../src/transport/broker/spawn.ts');
+const { getBrokerSpawnArgs, getBrokerSpawnOptions, spawnBrokerIfNeeded, verifyBrokerProcess } = await import('../../src/transport/broker/spawn.ts');
 const { PairApprovalStore } = await import('../../src/transport/broker/pair-approvals.ts');
 const { getBrokerSocketPath } = await import('../../src/transport/broker/paths.ts');
 const {
   compareSemver,
+  extractBrokerDirArg,
   INTERCOM_PACKAGE_VERSION,
   isBrokerVersionOlder,
 } = await import('../../src/transport/broker/runtime-claim.ts');
@@ -219,7 +220,7 @@ test('Issue #37: verified older compiled broker held open by 32 clients is retir
 
   try {
     const spawnOpts = getBrokerSpawnOptions(process.env, true);
-    legacyBroker = spawn(process.execPath, [legacyBrokerPath], { ...spawnOpts, stdio: ['ignore', 'pipe', 'pipe'] });
+    legacyBroker = spawn(process.execPath, getBrokerSpawnArgs(pathToFileURL(legacyBrokerPath), commsDir), { ...spawnOpts, stdio: ['ignore', 'pipe', 'pipe'] });
     const logs: string[] = [];
     legacyBroker.stdout!.on('data', chunk => logs.push(String(chunk)));
     legacyBroker.stderr!.on('data', chunk => logs.push(String(chunk)));
@@ -305,7 +306,9 @@ test('Issue #37: unverified PID in broker.pid is never killed or recommended for
   const socketPath = getBrokerSocketPath();
   const pidPath = join(commsDir, 'broker.pid');
   const lockPath = join(commsDir, 'broker.spawn.lock');
-  try { rmSync(socketPath, { force: true }); } catch {}
+  if (process.platform !== 'win32') {
+    try { rmSync(socketPath, { force: true }); } catch {}
+  }
 
   let bystander: ChildProcess | undefined;
   let deceptiveBroker: ChildProcess | undefined;
@@ -347,11 +350,17 @@ test('Issue #37: unverified PID in broker.pid is never killed or recommended for
     assert.equal(isBrokerVersionOlder('0.1.11-rc.1', '0.1.11'), true);
     assert.equal(isBrokerVersionOlder('0.1.12', '0.1.11'), false);
 
+    assert.equal(extractBrokerDirArg('node C:\\pkg\\dist\\transport\\broker\\broker.js --broker-dir "C:\\Program Files\\Pi Comms\\comms"'), 'C:\\Program Files\\Pi Comms\\comms');
+    assert.equal(extractBrokerDirArg('node broker.js --broker-dir=C:\\tmp\\comms'), 'C:\\tmp\\comms');
+    assert.equal(extractBrokerDirArg('node /opt/broker.js --broker-dir /tmp/pi-comms'), '/tmp/pi-comms');
+    assert.equal(extractBrokerDirArg("node C:\\Users\\O'Brien\\broker.js --broker-dir C:\\Users\\O'Brien\\comms", 'win32'), "C:\\Users\\O'Brien\\comms");
+    assert.equal(extractBrokerDirArg('node /opt/broker.js'), undefined);
+
     // 2. When a verified broker PID is known, formatBrokerOutdatedError advises asking the user to stop that verified PID.
     await new Promise(resolve => fakeServer!.close(resolve));
     fakeServer = undefined;
     rmSync(pidPath, { force: true });
-    rmSync(socketPath, { force: true });
+    if (process.platform !== 'win32') rmSync(socketPath, { force: true });
 
     // Seed a stale lock from a dead process and verify a contender reclaims it and starts the broker.
     const deadOwner = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
@@ -377,7 +386,7 @@ test('Issue #37: unverified PID in broker.pid is never killed or recommended for
     try { process.kill(Number(readFileSync(pidPath, 'utf8')), 'SIGTERM'); } catch {}
     await new Promise(resolve => setTimeout(resolve, 100));
     rmSync(pidPath, { force: true });
-    rmSync(socketPath, { force: true });
+    if (process.platform !== 'win32') rmSync(socketPath, { force: true });
     rmSync(lockPath, { force: true });
   }
 });
@@ -400,7 +409,7 @@ test('Issue #37: waiting client reclaims and replaces outdated broker when first
   let waitingClient: InstanceType<typeof IntercomClient> | undefined;
   try {
     const spawnOpts = getBrokerSpawnOptions(process.env, true);
-    legacyBroker = spawn(process.execPath, [legacyBrokerPath], { ...spawnOpts, stdio: ['ignore', 'pipe', 'pipe'] });
+    legacyBroker = spawn(process.execPath, getBrokerSpawnArgs(pathToFileURL(legacyBrokerPath), commsDir), { ...spawnOpts, stdio: ['ignore', 'pipe', 'pipe'] });
     const logs: string[] = [];
     legacyBroker.stdout!.on('data', chunk => logs.push(String(chunk)));
     legacyBroker.stderr!.on('data', chunk => logs.push(String(chunk)));

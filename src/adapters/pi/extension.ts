@@ -82,7 +82,7 @@ const recovery: Record<string, string> = {
   TERMINAL_LAUNCH_FAILED: 'Could not open the visible Antigravity terminal window. Check OS permissions or launch manually.',
   PEER_NOT_MANAGED: 'That Antigravity peer is running in an external window not started by Pi, so Pi cannot stop it remotely. The user can inspect or close that window directly.',
   AGY_CLI_UNAVAILABLE: 'The bundled pi-comms Antigravity launcher could not be found. Reinstall or update pi-comms.',
-  UNSUPPORTED_PLATFORM: 'Spawning Antigravity windows is supported on macOS and Linux (Windows support is coming next).',
+  UNSUPPORTED_PLATFORM: 'The requested platform operation is not supported in this environment.',
 };
 
 export default function comms(pi: ExtensionAPI) {
