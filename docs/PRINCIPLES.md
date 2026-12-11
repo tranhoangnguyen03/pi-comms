@@ -24,7 +24,7 @@ The opportunity is shared communication across independent agent systems. Preser
 | Model execution, native tool permissions and native session behavior | Host harness |
 | Findings, questions, progress and completion reports | Participating agents, attributed to their authors |
 
-Carry useful roles, work references and reports supplied by those owners. Keep organization choices outside the transport. Standalone use should remain useful without a team manager or another package.
+Carry useful roles, work references and reports supplied by those owners. Keep organization choices outside the transport. Standalone use should remain useful without a team manager or another package. Optional host-side peer window helpers (such as Pi's `comms_agy` launcher for visible Antigravity windows) act strictly as an explicit user-triggered convenience to open, wake, or close a peer terminal while keeping credentials, transcripts, permissions, and work ownership independent.
 
 ## 2. Grow one coherent product
 
