@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.4.4] - 2026-12-11
+
+- Instruct Antigravity peers (in incoming message footers, `comms_message`/`comms_ask` MCP tool descriptions, and the `pi-comms` Antigravity skill) to briefly quote sent and received message contents in chat replies since Antigravity hides incoming `SYSTEM_MESSAGE` payloads and collapses MCP arguments behind `Ctrl+O`.
+
 ## [0.4.3] - 2026-12-11
 
 - Pass `--dangerously-skip-permissions` to `agy` by default in `pi-comms-agy` so Antigravity peers run without repeated interactive tool-permission prompts; pass `--ask-permissions` to opt back into interactive confirmation prompts.

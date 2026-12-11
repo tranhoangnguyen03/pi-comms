@@ -665,6 +665,7 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   await waitFor(() => readInjections(convB).length === 1, 5000, 'AGY B receives injected message from AGY A');
   const injB1 = readInjections(convB)[0]!;
   assert.match(injB1.content, /AGY_A_TO_B_PAYLOAD/);
+  assert.match(injB1.content, /briefly quote the incoming message/i);
   const reqIdMatch = /Message ID:\s*([0-9a-f-]{36})/i.exec(injB1.content);
   const replyHandleMatch = /Reply with respondTo:\s*"([0-9a-f-]{36})"/i.exec(injB1.content);
   assert.ok(reqIdMatch && replyHandleMatch);
