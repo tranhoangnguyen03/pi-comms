@@ -51,7 +51,7 @@ process.env.PI_COMMS_BROKER_DIR = brokerDir;
 const [
   { IntercomClient },
   { connect },
-  { buildTrustedWorkspaceSettingsArg, checkManagedPeerPid, isPeerProcessCommand, isPidAlive },
+  { buildTrustedWorkspaceSettingsArg, checkManagedPeerPid, decodeProcCmdline, isPeerProcessCommand, isPidAlive },
   { pathsEqual, resolveWinSpawnSpec },
 ] = await Promise.all([
   import('../../src/transport/broker/client.ts'),
@@ -280,7 +280,39 @@ test('isPeerProcessCommand rejects mismatched --resume before substring match an
   );
   assert.equal(
     isPeerProcessCommand(
-      '"C:\\tools\\othercmd.exe" /c agy launch-1',
+      'node -ep "0" agy launch-1',
+      { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      'node -S agy launch-1',
+      { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      '/usr/bin/env -S "bash -c agy" launch-1',
+      { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      'bash -c "agy launch-1"',
+      { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      `"C:\\tools\\othercmd.exe" /c agy launch-1`,
       { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
       'agy',
     ),
@@ -296,7 +328,7 @@ test('isPeerProcessCommand rejects mismatched --resume before substring match an
   );
   assert.equal(
     isPeerProcessCommand(
-      `C:\\Windows\\system32\\cmd.exe /d /s /c ""C:\\Users\\Alice\\agy.cmd" --dangerously-skip-permissions -i /pi-comms:comms-connect --settings C:\\Users\\Alice\\launchers\\launch-1.settings.json"`,
+      `C:\\Windows\\system32\\cmd.exe /d /e:on /s /c ""C:\\Users\\Alice\\agy.cmd" --dangerously-skip-permissions -i /pi-comms:comms-connect --settings C:\\Users\\Alice\\launchers\\launch-1.settings.json"`,
       { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
       'agy',
     ),
@@ -310,9 +342,17 @@ test('isPeerProcessCommand rejects mismatched --resume before substring match an
     ),
     true,
   );
+
+  // Real temp spaced paths and Linux NUL cmdline empty-arg boundary + unbalanced quote rewinding.
+  const spacedAgyPath = join(shortRoot, 'Alice Smith', '.local', 'bin', 'agy');
+  const spacedCliPath = join(shortRoot, 'Alice Smith', 'proj', 'dist', 'antigravity', 'cli.js');
+  mkdirSync(dirname(spacedAgyPath), { recursive: true });
+  mkdirSync(dirname(spacedCliPath), { recursive: true });
+  writeFileSync(spacedAgyPath, '#!/usr/bin/env bash\n', 'utf8');
+  writeFileSync(spacedCliPath, '// cli\n', 'utf8');
   assert.equal(
     isPeerProcessCommand(
-      `/Users/Alice Smith/.local/bin/agy --resume ${expectedId}`,
+      `${spacedAgyPath} --resume ${expectedId}`,
       { launchId: 'launch-1', conversationId: expectedId, cwd: wsDir, startedAt: new Date().toISOString() },
       'agy',
     ),
@@ -320,7 +360,7 @@ test('isPeerProcessCommand rejects mismatched --resume before substring match an
   );
   assert.equal(
     isPeerProcessCommand(
-      'node /Users/Alice Smith/proj/dist/antigravity/cli.js --name=peer-1',
+      `node ${spacedCliPath} --name=peer-1`,
       { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
       'launcher',
     ),
@@ -331,6 +371,34 @@ test('isPeerProcessCommand rejects mismatched --resume before substring match an
       '/bin/cat foo/agy launch-1',
       { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
       'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      '/opt/missing/tool foo/agy launch-1',
+      { launchId: 'launch-1', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  assert.equal(
+    isPeerProcessCommand(
+      `/opt/bin/agy -i "unterminated --resume ${otherId} --settings launch-1.json`,
+      { launchId: 'launch-1', agyStartMarker: 'Fri Dec 11 10:00:00 2026', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+    ),
+    false,
+  );
+  const rawProcEmpty = ['/opt/bin/agy', '-i', '', '--resume', otherId, '--settings', 'launch-1.json'].join('\0') + '\0';
+  const decodedProcEmpty = decodeProcCmdline(rawProcEmpty);
+  assert.deepEqual(decodedProcEmpty, ['/opt/bin/agy', '-i', '', '--resume', otherId, '--settings', 'launch-1.json']);
+  assert.equal(
+    isPeerProcessCommand(
+      decodedProcEmpty.join(' '),
+      { launchId: 'launch-1', agyStartMarker: 'Fri Dec 11 10:00:00 2026', cwd: wsDir, startedAt: new Date().toISOString() },
+      'agy',
+      decodedProcEmpty,
     ),
     false,
   );
@@ -400,6 +468,7 @@ test('checkManagedPeerPid keeps pre-marker agy process unknown during startup gr
       graceChild.stdin!.end();
       process.kill(graceChild.pid, 'SIGKILL');
     } catch {}
+    await waitFor(() => !isPidAlive(graceChild.pid!), 2000, 'graceChild exited').catch(() => {});
   }
 });
 

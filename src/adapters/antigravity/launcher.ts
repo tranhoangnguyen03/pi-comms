@@ -115,15 +115,21 @@ export function isPidAlive(pid: number): boolean {
   }
 }
 
+export function decodeProcCmdline(rawCmdline: string): string[] {
+  if (!rawCmdline) return [];
+  const trimmed = rawCmdline.endsWith('\0') ? rawCmdline.slice(0, -1) : rawCmdline;
+  if (!trimmed) return [];
+  return trimmed.split('\0');
+}
+
 export function inspectProcess(pid: number): ProcessInspection {
   if (!Number.isSafeInteger(pid) || pid <= 0 || !isPidAlive(pid)) {
     return { alive: false, cmd: null, startMarker: null, lookupFailed: false };
   }
   if (process.platform === 'linux') {
     try {
-      const rawCmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
-      const argv = rawCmdline.split('\0').filter((s) => s.length > 0);
-      const cmd = argv.join(' ').trim() || null;
+      const argv = decodeProcCmdline(readFileSync(`/proc/${pid}/cmdline`, 'utf8'));
+      const cmd = argv.filter((s) => s.length > 0).join(' ').trim() || null;
       const statRaw = readFileSync(`/proc/${pid}/stat`, 'utf8');
       const rparen = statRaw.lastIndexOf(')');
       const after = rparen >= 0 ? statRaw.slice(rparen + 2).trim().split(/\s+/) : [];
@@ -380,6 +386,8 @@ function extractTargetInvocation(
       '--check',
       '-i',
       '--interactive',
+      '-S',
+      '--split-string',
       '-v',
       '--version',
       '-h',
@@ -425,13 +433,20 @@ function extractTargetInvocation(
   }
   if (idx >= tokens.length) return null;
 
+  const isRegularFile = (p: string): boolean => {
+    try {
+      return statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  };
   const targetPredicate = role === 'launcher' ? LAUNCHER_TARGET_RE : AGY_TARGET_RE;
   if (
     !hasExplicitArgv &&
     !targetPredicate.test(tokens[idx].value) &&
     !tokens[idx].quoted &&
     /^(?:[./\\]|[A-Za-z]:[\\/])/.test(tokens[idx].value) &&
-    !existsSync(tokens[idx].value)
+    !isRegularFile(tokens[idx].value)
   ) {
     let joined = tokens[idx].value;
     const maxEnd = Math.min(tokens.length, idx + 7);
@@ -441,7 +456,7 @@ function extractTargetInvocation(
         break;
       }
       joined = `${joined} ${part.value}`;
-      if (targetPredicate.test(joined)) {
+      if (targetPredicate.test(joined) && isRegularFile(joined)) {
         return { target: joined, args: tokens.slice(k + 1) };
       }
     }
