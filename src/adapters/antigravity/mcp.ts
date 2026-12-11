@@ -29,6 +29,7 @@ import {
   resolveNodeBin,
   resolveTempRunDir,
 } from './paths.ts';
+import { PiManageInput } from './pi-launcher.ts';
 import { writeAtomicPrivateJson } from './store.ts';
 
 const runDir = resolveTempRunDir(process.ppid);
@@ -438,6 +439,12 @@ const TOOL_DEFINITIONS = [
       'Inspect current Antigravity pi-comms connection status, bound conversationId, and bootstrap command.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
+  {
+    name: 'comms_pi',
+    description:
+      'Spawn, wake, list, or stop visible Pi terminal windows sharing the active pi-comms broker: {action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, timeoutSeconds?}. Spawn opens a visible Pi window (or wakes an existing saved offline Pi peer with that name unless fresh:true) and waits until online. Wake reopens a saved offline Pi session with the same sessionId and history. When offline Pi peers exist, check comms_pi({action:"list"}) and wake them before sending. Before messaging a newly spawned Pi peer, ask the user to run /pi-comms:comms-approve <peer> in Antigravity (or /comms approve in Pi).',
+    inputSchema: PiManageInput,
+  },
 ];
 
 async function handleRpc(msg: {
@@ -491,6 +498,7 @@ async function handleRpc(msg: {
     else if (toolName === 'comms_ask') result = await adapter.toolAsk(args);
     else if (toolName === 'comms_inspect') result = await adapter.toolInspect(args);
     else if (toolName === 'comms_status') result = await adapter.toolStatus();
+    else if (toolName === 'comms_pi') result = await adapter.toolPi(args);
     else {
       if (id !== undefined) {
         sendRpc({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${rawName}` } });

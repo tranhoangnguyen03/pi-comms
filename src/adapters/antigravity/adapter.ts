@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { basename, dirname } from 'node:path';
 import { Asks, type AskItem } from '../../core/ask.ts';
 import { messageContextLines, peerActivity } from '../../core/communication-view.ts';
 import { modelView } from '../../core/model-view.ts';
@@ -16,6 +17,7 @@ import {
   type MessageInput as MessageInputType,
 } from '../../core/schema.ts';
 import { IntercomClient } from '../../transport/broker/client.ts';
+import { getAgentDirPath, getIntercomDirPath } from '../../transport/broker/paths.ts';
 import { INTERCOM_PACKAGE_VERSION, readBrokerArtifactVersion } from '../../transport/broker/runtime-claim.ts';
 import { sendExactSession } from '../../transport/send.ts';
 import { connect } from '../../transport/start.ts';
@@ -43,6 +45,7 @@ import {
   type LiveCreds,
 } from './ls.ts';
 import { resolveAgyBin, resolveAgyStateDir, resolveBrokerEntryUrl } from './paths.ts';
+import { formatPiManageResult, managePiPeer, validatePiManageInput } from './pi-launcher.ts';
 import { AgySessionStore, PeerRegistry, assertConversationId } from './store.ts';
 
 export type HookNotification = {
@@ -1918,6 +1921,81 @@ export class AgyCommsAdapter {
       observedAt: new Date().toISOString(),
       text: JSON.stringify(status, null, 2),
     };
+  }
+
+  async toolPi(rawInput: Record<string, unknown> = {}): Promise<ToolResultEnvelope> {
+    try {
+      const convId = this.boundConvId;
+      const startGen = this.generation;
+      if (!this.runtime || !convId) {
+        throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
+      }
+      if (this.fencedConvIds.has(convId)) {
+        throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
+      }
+      if (!this.registry.isEnabled(convId)) {
+        throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
+      }
+      const input = validatePiManageInput(rawInput);
+      const needsBroker = input.action === 'spawn' || input.action === 'wake';
+      if (needsBroker) {
+        await this.ensureConnection();
+      }
+      const owner = this.runtime;
+      if (
+        this.stopped ||
+        this.generation !== startGen ||
+        this.boundConvId !== convId ||
+        !owner ||
+        (needsBroker && !this.client?.isConnected())
+      ) {
+        throw new Error('CONTEXT_LOST');
+      }
+      const intercomDir =
+        basename(this.stateDir) === 'agy-state'
+          ? dirname(this.stateDir)
+          : getIntercomDirPath(getAgentDirPath(process.env), process.env);
+      const activeClient =
+        this.client?.isConnected() && this.client.sessionId === convId && this.claimedConvIds.has(convId)
+          ? this.client
+          : undefined;
+      const res = await managePiPeer(input, {
+        stateDir: this.stateDir,
+        intercomDir,
+        brokerUrl: this.brokerUrl,
+        defaultCwd: this.defaultCwd,
+        env: process.env,
+        agyRegistry: this.registry,
+        ...(activeClient
+          ? { listOnlineSessions: () => activeClient.listSessions().then((all) => all.filter((s) => s.id !== convId)) }
+          : {}),
+      });
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+        throw new Error('CONTEXT_LOST');
+      }
+      const text = formatPiManageResult(res, (id) => owner.isApproved(id));
+      return {
+        ok: true,
+        data: res,
+        observedAt: new Date().toISOString(),
+        text,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const code = errorCode(error, 'INVALID_INPUT');
+      const nextAction =
+        code === 'PI_NOT_INSTALLED'
+          ? 'Install Pi ("pi") and run "pi install npm:pi-comms", or set PI_COMMS_PI_BIN.'
+          : code === 'PEER_START_TIMEOUT'
+            ? 'Check the opened Pi terminal window and confirm "pi install npm:pi-comms" is installed.'
+            : nextActionFor(code, this.boundConvId);
+      return {
+        ok: false,
+        error: { code, message, nextAction },
+        observedAt: new Date().toISOString(),
+        text: `${message}\nNext action: ${nextAction}`,
+      };
+    }
   }
 
   async stop(): Promise<void> {

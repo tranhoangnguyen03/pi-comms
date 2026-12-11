@@ -179,7 +179,8 @@ try {
             mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
             mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n');
           } else if (msg.id === 2) {
-            assert.equal(msg.result.tools.length, 5);
+            assert.equal(msg.result.tools.length, 6);
+            assert.ok(msg.result.tools.some((t) => t.name === 'comms_pi'));
             mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
           } else if (msg.id === 3) {
             assert.equal(msg.result.isError, false);

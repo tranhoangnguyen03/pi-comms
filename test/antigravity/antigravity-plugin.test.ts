@@ -862,7 +862,7 @@ test('mcp.js leaves caller PI_COMMS_AGY_RUN_DIR files untouched and responds ove
   await waitFor(() => responses.has(2), 4000, 'mcp tools/list');
   assert.deepEqual(
     responses.get(2).result.tools.map((tool: { name: string }) => tool.name),
-    ['comms_peers', 'comms_message', 'comms_ask', 'comms_inspect', 'comms_status'],
+    ['comms_peers', 'comms_message', 'comms_ask', 'comms_inspect', 'comms_status', 'comms_pi'],
   );
 
   mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');

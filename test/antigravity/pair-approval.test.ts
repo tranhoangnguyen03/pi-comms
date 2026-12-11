@@ -430,9 +430,9 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
     await nodeC?.stop();
   });
 
-  // 1. Strict 5-tool surface & pre-opt-in guard.
+  // 1. Strict 6-tool surface & pre-opt-in guard.
   const toolsA = await nodeA.listTools();
-  assert.deepEqual(toolsA, ['comms_peers', 'comms_message', 'comms_ask', 'comms_inspect', 'comms_status']);
+  assert.deepEqual(toolsA, ['comms_peers', 'comms_message', 'comms_ask', 'comms_inspect', 'comms_status', 'comms_pi']);
 
   await nodeA.runHook({ hookEventName: 'SessionStart', conversationId: convA, cwd: repoRoot });
   const preOptInApprove = await nodeA.runHook({

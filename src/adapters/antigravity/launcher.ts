@@ -82,7 +82,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function readJsonSafe<T>(filePath: string): T | null {
+export function readJsonSafe<T>(filePath: string): T | null {
   try {
     return JSON.parse(readFileSync(filePath, 'utf8')) as T;
   } catch {
@@ -147,7 +147,7 @@ function isVerifiedPeerPidAlive(pid: number | undefined): boolean {
   );
 }
 
-function isExecutableFile(filePath: string): boolean {
+export function isExecutableFile(filePath: string): boolean {
   try {
     accessSync(filePath, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
     return statSync(filePath).isFile();
@@ -156,11 +156,11 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
-function hasPathSeparator(value: string): boolean {
+export function hasPathSeparator(value: string): boolean {
   return value.includes('/') || value.includes('\\') || isAbsolute(value);
 }
 
-function resolveExecutableOnPath(binName: string, env: NodeJS.ProcessEnv): string | null {
+export function resolveExecutableOnPath(binName: string, env: NodeJS.ProcessEnv): string | null {
   if (hasPathSeparator(binName)) {
     return isExecutableFile(binName) ? resolve(binName) : null;
   }
@@ -191,7 +191,7 @@ function resolveNvmNodeBins(home: string): string[] {
   }
 }
 
-function resolveNodeExecutable(env: NodeJS.ProcessEnv): string {
+export function resolveNodeExecutable(env: NodeJS.ProcessEnv): string {
   const fromRuntime = resolveNodeBin();
   if (fromRuntime !== 'node' && isExecutableFile(fromRuntime)) return fromRuntime;
   const onPath = resolveExecutableOnPath('node', env);
@@ -348,7 +348,7 @@ export function pruneStaleInstances(stateDir: string, now = Date.now()): Managed
   return live;
 }
 
-function buildProbeRegistration(cwd: string) {
+export function buildProbeRegistration(cwd: string) {
   const now = Date.now();
   return {
     name: `pi-comms-ctl-${process.pid}`,
@@ -418,8 +418,14 @@ function isAgySession(session: SessionInfo, savedById: Map<string, PeerRegistryR
   return session.model === 'antigravity' || savedById.has(session.id);
 }
 
-function resolveLinuxTerminal(env: NodeJS.ProcessEnv, title: string, scriptPath: string) {
-  const custom = env.PI_COMMS_AGY_TERMINAL?.trim();
+function resolveLinuxTerminal(
+  env: NodeJS.ProcessEnv,
+  title: string,
+  scriptPath: string,
+  customOverride?: string,
+  overrideEnvName = 'PI_COMMS_AGY_TERMINAL',
+) {
+  const custom = customOverride?.trim() || env.PI_COMMS_AGY_TERMINAL?.trim();
   if (custom) {
     const matchingSpec = LINUX_TERMINALS.find((t) => t.bin === custom || custom.endsWith(`/${t.bin}`));
     if (matchingSpec && !env.DISPLAY?.trim() && !env.WAYLAND_DISPLAY?.trim()) {
@@ -429,7 +435,7 @@ function resolveLinuxTerminal(env: NodeJS.ProcessEnv, title: string, scriptPath:
     }
     const resolved = resolveExecutableOnPath(custom, env);
     if (!resolved) {
-      throw new Error(`TERMINAL_UNAVAILABLE: configured PI_COMMS_AGY_TERMINAL "${custom}" was not found.`);
+      throw new Error(`TERMINAL_UNAVAILABLE: configured ${overrideEnvName} "${custom}" was not found.`);
     }
     return {
       bin: resolved,
@@ -529,6 +535,116 @@ function resolveWindowsTerminalBin(env: NodeJS.ProcessEnv): string | null {
   return isExecutableFile(candidate) ? candidate : null;
 }
 
+export interface OpenVisibleTerminalOptions {
+  scriptPath: string;
+  title: string;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  terminalOverride?: string;
+  overrideEnvName?: string;
+  onBeforeLaunch?: (terminalLabel: string) => void;
+}
+
+export async function openScriptInVisibleTerminal(opts: OpenVisibleTerminalOptions): Promise<string> {
+  const override = opts.terminalOverride?.trim();
+  const overrideEnvName = opts.overrideEnvName || 'PI_COMMS_AGY_TERMINAL';
+
+  if (process.platform === 'win32') {
+    const psBin = resolveWindowsPowerShell(opts.env);
+    if (override) {
+      const resolved = resolveExecutableOnPath(override, opts.env);
+      if (!resolved) {
+        throw new Error(`TERMINAL_UNAVAILABLE: configured ${overrideEnvName} "${override}" was not found.`);
+      }
+      opts.onBeforeLaunch?.(override);
+      if (/\.ps1$/i.test(resolved)) {
+        await spawnDetachedAndVerify(
+          psBin,
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', resolved, opts.scriptPath],
+          opts.env,
+          override,
+          { windowsHide: true },
+        );
+      } else {
+        const spawnSpec = resolveWinSpawnSpec(resolved, [opts.scriptPath]);
+        await spawnDetachedAndVerify(spawnSpec.command, spawnSpec.args, opts.env, override, {
+          windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
+          windowsHide: true,
+        });
+      }
+      return override;
+    }
+
+    const wtBin = resolveWindowsTerminalBin(opts.env);
+    if (wtBin) {
+      opts.onBeforeLaunch?.('wt.exe');
+      await spawnDetachedAndVerify(
+        wtBin,
+        [
+          '-w',
+          'new',
+          'new-tab',
+          '--title',
+          opts.title,
+          '-d',
+          opts.cwd,
+          '--',
+          psBin,
+          '-NoProfile',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          opts.scriptPath,
+        ],
+        opts.env,
+        'Windows Terminal',
+      );
+      return 'wt.exe';
+    }
+
+    opts.onBeforeLaunch?.('powershell.exe');
+    await spawnDetachedAndVerify(
+      psBin,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-WindowStyle',
+        'Hidden',
+        '-Command',
+        `Start-Process -FilePath ${psSingleQuote(psBin)} -WorkingDirectory ${psSingleQuote(opts.cwd)} -ArgumentList ${psSingleQuote(`-NoProfile -ExecutionPolicy Bypass -File "${opts.scriptPath}"`)}`,
+      ],
+      opts.env,
+      'PowerShell',
+      { windowsHide: true },
+    );
+    return 'powershell.exe';
+  }
+
+  if (process.platform === 'darwin') {
+    if (override && (override.includes('/') || isAbsolute(override))) {
+      if (!isExecutableFile(override)) {
+        throw new Error(`TERMINAL_UNAVAILABLE: configured ${overrideEnvName} "${override}" is not executable.`);
+      }
+      opts.onBeforeLaunch?.(override);
+      await spawnDetachedAndVerify(override, [opts.scriptPath], opts.env, override);
+      return override;
+    }
+    const appName = override || 'Terminal';
+    opts.onBeforeLaunch?.(appName);
+    const res = spawnSync('open', ['-a', appName, opts.scriptPath], { encoding: 'utf8' });
+    if (res.error || res.status !== 0) {
+      const detail = res.error?.message || res.stderr?.trim() || `exit status ${res.status}`;
+      throw new Error(`TERMINAL_LAUNCH_FAILED: could not open ${appName} (${detail})`);
+    }
+    return appName;
+  }
+
+  const term = resolveLinuxTerminal(opts.env, opts.title, opts.scriptPath, override, overrideEnvName);
+  opts.onBeforeLaunch?.(term.label);
+  await spawnDetachedAndVerify(term.bin, term.args, opts.env, term.label);
+  return term.label;
+}
+
 async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
   launchId: string;
   instanceFile: string;
@@ -617,7 +733,6 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
     chmodSync(launcherScriptPath, 0o700);
   }
 
-  let terminalLabel = process.platform === 'win32' ? 'Windows Terminal' : 'Terminal.app';
   const record: ManagedInstanceRecord = {
     launchId,
     ...(opts.name ? { name: opts.name } : {}),
@@ -628,103 +743,18 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
   };
 
   try {
-    if (process.platform === 'win32') {
-      const psBin = resolveWindowsPowerShell(opts.env);
-      const override = opts.env.PI_COMMS_AGY_TERMINAL?.trim();
-      if (override) {
-        const resolved = resolveExecutableOnPath(override, opts.env);
-        if (!resolved) {
-          throw new Error(`TERMINAL_UNAVAILABLE: configured PI_COMMS_AGY_TERMINAL "${override}" was not found.`);
-        }
-        record.terminal = override;
-        writeManagedInstance(instanceFile, record);
-        if (/\.ps1$/i.test(resolved)) {
-          await spawnDetachedAndVerify(
-            psBin,
-            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', resolved, launcherScriptPath],
-            opts.env,
-            override,
-            { windowsHide: true },
-          );
-        } else {
-          const spawnSpec = resolveWinSpawnSpec(resolved, [launcherScriptPath]);
-          await spawnDetachedAndVerify(spawnSpec.command, spawnSpec.args, opts.env, override, {
-            windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
-            windowsHide: true,
-          });
-        }
-      } else {
-        const wtBin = resolveWindowsTerminalBin(opts.env);
-        if (wtBin) {
-          record.terminal = 'wt.exe';
-          writeManagedInstance(instanceFile, record);
-          await spawnDetachedAndVerify(
-            wtBin,
-            [
-              '-w',
-              'new',
-              'new-tab',
-              '--title',
-              title,
-              '-d',
-              resolvedCwd,
-              '--',
-              psBin,
-              '-NoProfile',
-              '-ExecutionPolicy',
-              'Bypass',
-              '-File',
-              launcherScriptPath,
-            ],
-            opts.env,
-            'Windows Terminal',
-          );
-        } else {
-          record.terminal = 'powershell.exe';
-          writeManagedInstance(instanceFile, record);
-          await spawnDetachedAndVerify(
-            psBin,
-            [
-              '-NoProfile',
-              '-NonInteractive',
-              '-WindowStyle',
-              'Hidden',
-              '-Command',
-              `Start-Process -FilePath ${psSingleQuote(psBin)} -WorkingDirectory ${psSingleQuote(resolvedCwd)} -ArgumentList ${psSingleQuote(`-NoProfile -ExecutionPolicy Bypass -File "${launcherScriptPath}"`)}`,
-            ],
-            opts.env,
-            'PowerShell',
-            { windowsHide: true },
-          );
-        }
-      }
-    } else if (process.platform === 'darwin') {
-      const override = opts.env.PI_COMMS_AGY_TERMINAL?.trim();
-      if (override && (override.includes('/') || isAbsolute(override))) {
-        if (!isExecutableFile(override)) {
-          throw new Error(`TERMINAL_UNAVAILABLE: configured PI_COMMS_AGY_TERMINAL "${override}" is not executable.`);
-        }
-        terminalLabel = override;
+    await openScriptInVisibleTerminal({
+      scriptPath: launcherScriptPath,
+      title,
+      cwd: resolvedCwd,
+      env: opts.env,
+      terminalOverride: opts.env.PI_COMMS_AGY_TERMINAL,
+      overrideEnvName: 'PI_COMMS_AGY_TERMINAL',
+      onBeforeLaunch: (terminalLabel) => {
         record.terminal = terminalLabel;
         writeManagedInstance(instanceFile, record);
-        await spawnDetachedAndVerify(override, [launcherScriptPath], opts.env, terminalLabel);
-      } else {
-        const appName = override || 'Terminal';
-        terminalLabel = appName;
-        record.terminal = appName;
-        writeManagedInstance(instanceFile, record);
-        const res = spawnSync('open', ['-a', appName, launcherScriptPath], { encoding: 'utf8' });
-        if (res.error || res.status !== 0) {
-          const detail = res.error?.message || res.stderr?.trim() || `exit status ${res.status}`;
-          throw new Error(`TERMINAL_LAUNCH_FAILED: could not open ${appName} (${detail})`);
-        }
-      }
-    } else {
-      const term = resolveLinuxTerminal(opts.env, title, launcherScriptPath);
-      record.terminal = term.label;
-      writeManagedInstance(instanceFile, record);
-      await spawnDetachedAndVerify(term.bin, term.args, opts.env, term.label);
-    }
+      },
+    });
   } catch (err) {
     cleanupInstanceFiles(opts.stateDir, record);
     throw err;

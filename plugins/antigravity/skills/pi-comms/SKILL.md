@@ -1,6 +1,6 @@
 ---
 name: pi-comms
-description: Collaborate with Pi and Antigravity sessions over pi-comms MCP tools (comms_peers, comms_message, comms_ask, comms_inspect, comms_status).
+description: Collaborate with Pi and Antigravity sessions over pi-comms MCP tools (comms_peers, comms_message, comms_ask, comms_inspect, comms_status, comms_pi).
 ---
 
 # pi-comms Coordination
@@ -20,6 +20,14 @@ In Antigravity CLI, `pi-comms` MCP tools are normally lazy MCP tools under `Serv
 - `comms_ask`: Ask 1–30 peers in parallel `{ requests: [...], timeoutSeconds? }` and wait for the first linked reply per item.
 - `comms_inspect`: Non-destructively read records (`{}`, `{ requests: [...] }`, `{ exchange }`, `{ peer }`, `{ workRef }`, `{ message }`, `{ queue: "self" }`, `{ outbox: "self" }`).
 - `comms_status`: Check live `conversationId`, `enabled`, `connected`, `hasLiveCreds`, `approvedPeers`, and `bootstrapCommand`.
+- `comms_pi`: Spawn, wake, list, or stop visible Pi terminal windows (`{ action: "spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, timeoutSeconds? }`).
+
+## Managing Pi Peers from Antigravity
+
+- **Spawn a Pi peer:** `comms_pi({ action: "spawn", name: "worker-1" })` opens a visible terminal window running Pi in the workspace and waits until it joins the broker (or wakes an existing saved offline Pi peer with that name unless `fresh: true`).
+- **Approve before first message:** Spawning a Pi peer does **not** auto-approve communication. Ask the user to run `/pi-comms:comms-approve <peer>` here (or `/comms approve` in Pi) before sending.
+- **Auto-wake offline Pi peers:** If a saved Pi peer is offline, check `comms_pi({ action: "list" })` and wake it with `comms_pi({ action: "wake", target: "<name|uuid>" })` before sending (`wake` preserves the exact Pi `sessionId` and history).
+- **Stop managed windows:** `comms_pi({ action: "stop", target: "<name|uuid>" })` or `{ action: "stop", all: true }` closes Pi windows spawned by `comms_pi`.
 
 ## Operational Rules
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.7.0] - 2026-12-11
+
+- Add Antigravity `comms_pi` MCP tool (`spawn`, `wake`, `list`, `stop`) so Antigravity sessions can launch, wake, inspect, and stop visible Pi (`pi`) terminal windows sharing the active `PI_COMMS_BROKER_DIR` across Windows, macOS, and Linux.
+- Share cross-platform visible terminal launcher logic across `comms_agy` and `comms_pi` while tracking saved Pi sessions under `agy-state/pi-peers/` and resuming exact Pi conversations with `--session-id <uuid>`.
+
 ## [0.6.0] - 2026-12-11
 
 - Add cross-platform Windows support for the Antigravity (`agy`) plugin, broker verification, CLI installer, and Pi-driven `comms_agy` launcher.
