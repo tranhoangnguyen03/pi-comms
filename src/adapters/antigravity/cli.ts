@@ -21,10 +21,11 @@ import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { INTERCOM_PACKAGE_VERSION } from '../../transport/broker/runtime-claim.ts';
 import { cleanSubprocessEnv, deleteEnvKeys } from './ls.ts';
-import { cmdSpawn, cmdStatus, cmdStop, cmdWake, inspectProcess } from './launcher.ts';
+import { cmdSpawn, cmdStatus, cmdStop, cmdWake, inspectProcess, updateInstanceFileLocked } from './launcher.ts';
 import {
   getEnvPath,
   getHomeDir,
+  isDirectChildOfRealDir,
   isWithinDir,
   pathsEqual,
   resolveAgyBin,
@@ -32,7 +33,7 @@ import {
   resolveNodeBin,
   resolveWinSpawnSpec,
 } from './paths.ts';
-import { PeerRegistry, type PeerRegistryRecord, writeAtomicPrivateJson } from './store.ts';
+import { PeerRegistry, type PeerRegistryRecord } from './store.ts';
 
 function writeAtomicPrivateFile(filePath: string, value: unknown): void {
   mkdirSync(dirname(filePath), { recursive: true });
@@ -827,11 +828,12 @@ function cleanupTrackedInstanceFiles(
 ): void {
   if (instanceFile) {
     rmSync(instanceFile, { force: true });
+    rmSync(`${instanceFile}.lock`, { force: true });
   }
   const stateDir = resolveAgyStateDir();
   const launchersRoot = join(stateDir, 'launchers');
   for (const extraPath of [scriptPath, settingsFilePath]) {
-    if (extraPath && isWithinDir(launchersRoot, extraPath)) {
+    if (extraPath && isDirectChildOfRealDir(launchersRoot, extraPath)) {
       rmSync(resolve(extraPath), { force: true });
     }
   }
@@ -1063,26 +1065,19 @@ async function main() {
   }
 
   if (instanceFile && child.pid) {
-    const readLatest = (): Record<string, unknown> | null => {
-      try {
-        if (existsSync(instanceFile)) {
-          return JSON.parse(readFileSync(instanceFile, 'utf8')) as Record<string, unknown>;
-        }
-      } catch {}
-      return null;
-    };
+    const childPid = child.pid;
     try {
-      const latest = readLatest();
-      if (latest && !isLaunchCancelled()) {
-        writeAtomicPrivateJson(instanceFile, {
+      await updateInstanceFileLocked(instanceFile, (latest) => {
+        if (isLaunchCancelled()) return null;
+        return {
           ...latest,
           launcherPid: process.pid,
           ...(launcherStartMarker ? { launcherStartMarker } : {}),
-          agyPid: child.pid,
+          agyPid: childPid,
           pgid: process.pid,
           updatedAt: new Date().toISOString(),
-        });
-      }
+        };
+      });
       if (isLaunchCancelled()) {
         await killCancelledChild(child);
         cleanupTrackedInstanceFiles(
@@ -1094,20 +1089,20 @@ async function main() {
         );
         return;
       }
-      const agyStartMarker = inspectProcess(child.pid).startMarker ?? undefined;
+      const agyStartMarker = inspectProcess(childPid).startMarker ?? undefined;
       if (agyStartMarker && !isLaunchCancelled()) {
-        const latestAfter = readLatest();
-        if (latestAfter) {
-          writeAtomicPrivateJson(instanceFile, {
+        await updateInstanceFileLocked(instanceFile, (latestAfter) => {
+          if (isLaunchCancelled()) return null;
+          return {
             ...latestAfter,
             launcherPid: process.pid,
             ...(launcherStartMarker ? { launcherStartMarker } : {}),
-            agyPid: child.pid,
+            agyPid: childPid,
             agyStartMarker,
             pgid: process.pid,
             updatedAt: new Date().toISOString(),
-          });
-        }
+          };
+        });
       }
       if (isLaunchCancelled()) {
         await killCancelledChild(child);

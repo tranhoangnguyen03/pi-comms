@@ -397,12 +397,6 @@ export class AgyCommsAdapter {
     }
     this.lastSeenLsTitle = lsTitle ?? saved?.lsTitle ?? null;
 
-    this.registry.upsert(convId, {
-      enabled: true,
-      ...(title ? { name: title } : {}),
-      ...(lsTitle ? { lsTitle } : {}),
-      cwd: this.defaultCwd,
-    });
     if (envLaunchId && isValidUuid(envLaunchId) && isBrandNewConv && !this.claimedLaunchIds.has(envLaunchId)) {
       const claimsRoot = join(this.stateDir, 'launch-claims');
       const claimPath = join(claimsRoot, `${envLaunchId}.json`);
@@ -415,6 +409,13 @@ export class AgyCommsAdapter {
       }
       this.claimedLaunchIds.add(envLaunchId);
     }
+
+    this.registry.upsert(convId, {
+      enabled: true,
+      ...(title ? { name: title } : {}),
+      ...(lsTitle ? { lsTitle } : {}),
+      cwd: this.defaultCwd,
+    });
 
     await this.ensureConnection();
     if (this.stopped || this.boundConvId !== convId || this.liveCreds !== boundCreds) {

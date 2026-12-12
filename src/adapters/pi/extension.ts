@@ -927,6 +927,7 @@ export default function comms(pi: ExtensionAPI) {
             text: formatAgyManageResult(data, (id) => Boolean(owner?.isApproved(id)), {
               hasUI: Boolean(ctx?.hasUI),
               holdReason: owner?.holdReason() ?? null,
+              selfId: owner?.self ?? null,
             }),
           },
         ];

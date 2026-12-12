@@ -51,7 +51,7 @@ const [
   { PiManageInput, checkManagedPiPid, formatPiManageResult, managePiPeer, pruneStalePiInstances, validatePiManageInput, verifyPiBinary },
   { AgyCommsAdapter },
   { isPidAlive },
-  { formatWinCmdCommandLine, getTempRunFiles, resolveTempRunDir },
+  { formatWinCmdCommandLine, getTempRunFiles, pathsEqual, resolveTempRunDir },
   { PeerRegistry },
   { IntercomClient },
   { connect },
@@ -710,6 +710,14 @@ nohup bash "$1" >/dev/null 2>&1 &
       const symSecond = await managePiPeer({ action: 'spawn', name: 'sym-worker', cwd: wsLink }, opts);
       assert.equal(symSecond.action, 'spawned');
       assert.notEqual(symSecond.peer?.id, symFirst.peer?.id);
+
+      // Stopping symFirst and waking it by UUID while wsLink points to symB still resumes in physical symA.
+      await managePiPeer({ action: 'stop', target: symFirst.peer!.id }, opts);
+      const symWoke = await managePiPeer({ action: 'wake', target: symFirst.peer!.id }, opts);
+      assert.equal(symWoke.action, 'woken');
+      assert.equal(pathsEqual(symWoke.peer!.cwd!, realpathSync(symA)), true);
+      const wokeInv = JSON.parse(readFileSync(invocationsFile, 'utf8').trim().split('\n').pop()!);
+      assert.equal(pathsEqual(wokeInv.cwd, realpathSync(symA)), true);
     } finally {
       await managePiPeer({ action: 'stop', all: true }, opts);
     }
@@ -737,12 +745,23 @@ nohup bash "$1" >/dev/null 2>&1 &
     assert.equal(leakedEntry.agyName, null);
     await managePiPeer({ action: 'stop', target: leakedEnvSpawn.peer!.id }, opts);
 
-    // 9) Path-traversal `launchId` in `pi-instances/` cannot unlink files outside `pi-instances/`.
+    // 9) Path-traversal `launchId`, empty `sessionId`, and intermediate symlink subdirectories cannot escape `pi-instances/` or `pi-launchers/`.
     const piVictimPath = join(stateDir, 'pi-peers', 'victim.json');
     const piEvilInstPath = join(stateDir, 'pi-instances', 'evil.json');
+    const badSidLaunchId = randomUUID();
+    const piEmptySidPath = join(stateDir, 'pi-instances', `${badSidLaunchId}.json`);
+    const piExtDir = join(shortRoot, 'ext-outside');
+    const piOutsideFile = join(piExtDir, 'outside.txt');
+    const piSubLink = join(stateDir, 'pi-launchers', 'sub-link');
+    const subLinkLaunchId = randomUUID();
+    const piLinkInstPath = join(stateDir, 'pi-instances', `${subLinkLaunchId}.json`);
     mkdirSync(join(stateDir, 'pi-peers'), { recursive: true });
     mkdirSync(join(stateDir, 'pi-instances'), { recursive: true });
+    mkdirSync(join(stateDir, 'pi-launchers'), { recursive: true });
+    mkdirSync(piExtDir, { recursive: true });
     writeFileSync(piVictimPath, '{"keep":true}\n', 'utf8');
+    writeFileSync(piOutsideFile, 'must-stay\n', 'utf8');
+    symlinkSync(piExtDir, piSubLink, isWin ? 'junction' : 'dir');
     writeFileSync(
       piEvilInstPath,
       JSON.stringify({
@@ -753,13 +772,63 @@ nohup bash "$1" >/dev/null 2>&1 &
       }),
       'utf8',
     );
+    writeFileSync(
+      piEmptySidPath,
+      JSON.stringify({
+        launchId: badSidLaunchId,
+        sessionId: '',
+        piPid: process.ppid,
+        cwd: wsDir,
+        startedAt: '2020-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      piLinkInstPath,
+      JSON.stringify({
+        launchId: subLinkLaunchId,
+        sessionId: randomUUID(),
+        cwd: wsDir,
+        launcherScriptPath: join(piSubLink, 'outside.txt'),
+        startedAt: '2020-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    );
     try {
-      pruneStalePiInstances(stateDir);
+      assert.equal(
+        checkManagedPiPid(
+          process.ppid,
+          { launchId: '', sessionId: '', cwd: wsDir, startedAt: new Date().toISOString() },
+          'pi',
+        ),
+        'dead',
+      );
+      const remainingLive = pruneStalePiInstances(stateDir);
+      assert.equal(remainingLive.some((r) => r.launchId === badSidLaunchId), false);
       assert.equal(existsSync(piVictimPath), true, 'path traversal launchId must never unlink outside pi-instances/');
+      assert.equal(existsSync(piOutsideFile), true, 'symlink subdir inside pi-launchers/ must never unlink outside');
     } finally {
       rmSync(piVictimPath, { force: true });
       rmSync(piEvilInstPath, { force: true });
+      rmSync(piEmptySidPath, { force: true });
+      rmSync(piLinkInstPath, { force: true });
+      if (isWin) {
+        try {
+          rmSync(piSubLink, { force: true });
+        } catch {
+          rmdirSync(piSubLink);
+        }
+      } else {
+        rmSync(piSubLink, { force: true });
+      }
+      rmSync(piExtDir, { recursive: true, force: true });
     }
+
+    // 10) User-visible peer named `pi-comms-ctl-review` is never misclassified as a control probe.
+    const ctlNamed = await managePiPeer({ action: 'spawn', name: 'pi-comms-ctl-review', cwd: wsDir }, opts);
+    assert.equal(ctlNamed.action, 'spawned');
+    assert.equal(ctlNamed.peer?.name, 'pi-comms-ctl-review');
+    await managePiPeer({ action: 'stop', target: ctlNamed.peer!.id }, opts);
 
     // Wait: re-spawn once so existing `stopAll` + `stopAllAgain` assertions check 1 -> 0 cleanly.
     await managePiPeer({ action: 'spawn', name: 'worker-1', fresh: true }, opts);
@@ -1181,7 +1250,7 @@ async function main() {
   await connect(sessionId, {
     name: initialName,
     cwd: process.cwd(),
-    model: 'claude-sonnet-4-5',
+    model: peerName === 'session-upgrade-pi' ? 'control' : 'claude-sonnet-4-5',
     pid: process.pid,
     startedAt: Date.now(),
     lastActivity: Date.now(),
@@ -1197,7 +1266,7 @@ async function main() {
       await client.decidePair(boss.id, 'session', 'Temp session pre-approval');
       await new Promise((r) => setTimeout(r, 80));
     }
-    client.updatePresence({ name: peerName });
+    client.updatePresence({ name: peerName, model: 'claude-sonnet-4-5' });
   }
 
   const shutdown = async () => {

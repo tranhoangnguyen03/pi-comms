@@ -17,6 +17,13 @@ export interface ConversationMetadata {
   runState?: string;
 }
 
+export function getEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (typeof env[name] === 'string') return env[name];
+  const target = name.toUpperCase();
+  const match = Object.keys(env).find((key) => key.toUpperCase() === target);
+  return match ? env[match] : undefined;
+}
+
 export function deleteEnvKeys(env: NodeJS.ProcessEnv, keys: readonly string[]): void {
   const targets = new Set(keys.map((k) => k.toUpperCase()));
   for (const key of Object.keys(env)) {

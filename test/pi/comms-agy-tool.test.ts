@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import net from 'node:net';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -510,11 +510,29 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
       peer: { id: existingAgyId, name: 'existing-agy', cwd: sessionWorkDir, status: 'online' },
     },
     undefined,
-    { hasUI: false },
+    { hasUI: false, selfId },
   );
   assert.doesNotMatch(headlessText, /first contact will ask/i);
   assert.match(headlessText, /headless Pi session/i);
-  assert.match(headlessText, /\/pi-comms:comms-approve/);
+  assert.ok(headlessText.includes(`/pi-comms:comms-approve ${selfId}`), 'headless hint must point AGY at Pi selfId');
+  assert.equal(
+    headlessText.includes(`/pi-comms:comms-approve ${existingAgyId}`),
+    false,
+    'headless hint must never point AGY at its own UUID',
+  );
+
+  const failedUpgradeSessionText = formatAgyManageResult(
+    {
+      action: 'spawned',
+      autoApproved: false,
+      autoApproveError: 'TIMEOUT',
+      peer: { id: spawnAgyId, name: 'auto-agy', cwd: sessionWorkDir, status: 'online' },
+    },
+    () => true,
+    { hasUI: false, selfId },
+  );
+  assert.match(failedUpgradeSessionText, /Remembered auto-approval did not complete \(TIMEOUT\)/);
+  assert.match(failedUpgradeSessionText, /approved for this session only/);
 
   const heldSpawnText = formatAgyManageResult(
     {
@@ -524,7 +542,7 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
       peer: { id: spawnAgyId, name: 'auto-agy', cwd: sessionWorkDir, status: 'online' },
     },
     undefined,
-    { hasUI: false, holdReason: 'corrupt log' },
+    { hasUI: false, holdReason: 'corrupt log', selfId },
   );
   assert.match(heldSpawnText, /RECOVERY_BLOCKED: corrupt log/);
   assert.match(heldSpawnText, /Sending is blocked until the session recovery hold is resolved/);
@@ -536,12 +554,20 @@ test('submitPairDecision refuses to mutate a newly switched Pi session when ensu
   const raceBrokerDir = join(raceRoot, 'comms');
   const raceWs = join(raceRoot, 'ws');
   const raceCliPath = join(raceRoot, 'fake-race-agy.mjs');
+  const cliReadyPath = join(raceRoot, 'cli-ready');
+  const cliGoPath = join(raceRoot, 'cli-go');
   mkdirSync(raceBrokerDir, { recursive: true, mode: 0o700 });
   mkdirSync(raceWs, { recursive: true });
   const spawnedChildId = randomUUID();
   writeFileSync(
     raceCliPath,
-    `console.log(JSON.stringify({
+    `import { existsSync, writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(cliReadyPath)}, '1', 'utf8');
+const waitEnd = Date.now() + 15_000;
+while (!existsSync(${JSON.stringify(cliGoPath)}) && Date.now() < waitEnd) {
+  await new Promise((r) => setTimeout(r, 10));
+}
+console.log(JSON.stringify({
   ok: true,
   action: 'spawned',
   pluginState: 'present',
@@ -569,6 +595,7 @@ test('submitPairDecision refuses to mutate a newly switched Pi session when ensu
   let notifyHeld: (() => void) | null = null;
 
   const server = net.createServer((socket) => {
+    socket.on('error', () => undefined);
     let boundSessionId: string | null = null;
     const reader = createMessageReader(
       (raw: any) => {
@@ -692,7 +719,7 @@ test('submitPairDecision refuses to mutate a newly switched Pi session when ensu
     const raceRunner = raceRuntime.session.extensionRunner!;
     const raceAgyDef = raceRunner.getToolDefinition('comms_agy')!;
 
-    // Wait for session A's initial socket, then drop it while holding its reconnect `pair_list`.
+    // Wait for session A's initial socket, start comms_agy while sockA is healthy, then drop sockA and release fake CLI.
     const deadlineSock = Date.now() + 3000;
     while (!socketsBySession.get(sessionAId) && Date.now() < deadlineSock) {
       await new Promise((r) => setTimeout(r, 20));
@@ -700,13 +727,9 @@ test('submitPairDecision refuses to mutate a newly switched Pi session when ensu
     const sockA = socketsBySession.get(sessionAId);
     assert.ok(sockA, 'session A must connect to mock broker');
 
-    holdSessionId = sessionAId;
     const pairListHeldPromise = new Promise<void>((resolveHeld) => {
       notifyHeld = resolveHeld;
     });
-    sockA.destroy();
-    await new Promise((r) => setTimeout(r, 50));
-
     const spawnPromise = raceAgyDef.execute(
       randomUUID(),
       { action: 'spawn', name: 'race-child' },
@@ -714,8 +737,19 @@ test('submitPairDecision refuses to mutate a newly switched Pi session when ensu
       undefined,
       raceRunner.createToolContext(randomUUID()),
     );
+    const cliDeadline = Date.now() + 3000;
+    while (!existsSync(cliReadyPath) && Date.now() < cliDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(existsSync(cliReadyPath), true, 'fake race CLI must start before dropping session A socket');
+
+    holdSessionId = sessionAId;
+    sockA.destroy();
+    await new Promise((r) => setTimeout(r, 50));
+    writeFileSync(cliGoPath, 'go', 'utf8');
+
     await pairListHeldPromise;
-    assert.ok(heldPairList, 'session A reconnect must reach pair_list');
+    assert.ok(heldPairList, 'session A submitPairDecision must reach held pair_list');
 
     // Switch to session B while A's ensureConnection is suspended on pair_list.
     await raceRuntime.newSession();
@@ -731,6 +765,9 @@ test('submitPairDecision refuses to mutate a newly switched Pi session when ensu
     assert.equal(raceRes.details.error.code, 'CONTACT_CANCELLED');
     assert.equal(decidePairCalls.length, 0, 'stale session A spawn must never decide_pair via session B client');
   } finally {
+    try {
+      writeFileSync(cliGoPath, 'go', 'utf8');
+    } catch {}
     await raceRuntime?.session.abort().catch(() => {});
     await raceRuntime?.dispose().catch(() => {});
     for (const s of socketsBySession.values()) {

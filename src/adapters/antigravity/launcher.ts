@@ -20,11 +20,12 @@ import { IntercomClient } from '../../transport/broker/client.ts';
 import { getAgentDirPath, getBrokerConnectTarget, getIntercomDirPath } from '../../transport/broker/paths.ts';
 import { connect } from '../../transport/start.ts';
 import type { SessionInfo } from '../../transport/types.ts';
-import { deleteEnvKeys } from './ls.ts';
+import { deleteEnvKeys, getEnvValue } from './ls.ts';
 import {
   ensurePrivateDir,
   getEnvPath,
   getHomeDir,
+  isDirectChildOfRealDir,
   isWithinDir,
   pathsEqual,
   psSingleQuote,
@@ -721,7 +722,26 @@ function readLaunchClaim(stateDir: string, launchId: string): string | null {
   return null;
 }
 
-function reconcileLaunchClaims(stateDir: string, instances: ManagedInstanceRecord[]): void {
+export async function updateInstanceFileLocked(
+  instanceFile: string,
+  updater: (current: ManagedInstanceRecord) => ManagedInstanceRecord | null,
+  timeoutMs = 5_000,
+): Promise<ManagedInstanceRecord | null> {
+  return withLaunchLock(
+    `${instanceFile}.lock`,
+    async () => {
+      const current = readJsonSafe<ManagedInstanceRecord>(instanceFile);
+      if (!current) return null;
+      const next = updater(current);
+      if (!next) return null;
+      writeManagedInstance(instanceFile, next);
+      return next;
+    },
+    timeoutMs,
+  );
+}
+
+export async function reconcileLaunchClaims(stateDir: string, instances: ManagedInstanceRecord[]): Promise<void> {
   const instancesRoot = join(stateDir, 'instances');
   const claimsRoot = join(stateDir, 'launch-claims');
   for (const inst of instances) {
@@ -729,11 +749,20 @@ function reconcileLaunchClaims(stateDir: string, instances: ManagedInstanceRecor
     if (!isSafeLaunchId(inst.launchId)) continue;
     const claimedId = readLaunchClaim(stateDir, inst.launchId);
     if (!claimedId) continue;
-    inst.conversationId = claimedId;
-    inst.updatedAt = new Date().toISOString();
     const instPath = getInstanceFilePath(stateDir, inst.launchId);
     if (isWithinDir(instancesRoot, instPath) && existsSync(instPath)) {
-      writeManagedInstance(instPath, inst);
+      const merged = await updateInstanceFileLocked(instPath, (current) => ({
+        ...current,
+        conversationId: claimedId,
+        updatedAt: new Date().toISOString(),
+      }));
+      if (merged) {
+        Object.assign(inst, merged);
+      } else {
+        inst.conversationId = claimedId;
+      }
+    } else {
+      inst.conversationId = claimedId;
     }
     const claimPath = getLaunchClaimPath(stateDir, inst.launchId);
     if (isWithinDir(claimsRoot, claimPath)) {
@@ -753,7 +782,7 @@ function formatAgyCandidate(item: { id: string; name?: string; status?: string; 
 function safeUnlinkLauncherScript(stateDir: string, scriptPath: string | undefined): void {
   if (!scriptPath) return;
   const launchersRoot = join(stateDir, 'launchers');
-  if (!isWithinDir(launchersRoot, scriptPath)) return;
+  if (!isDirectChildOfRealDir(launchersRoot, scriptPath)) return;
   rmSync(resolve(scriptPath), { force: true });
 }
 
@@ -768,6 +797,10 @@ export function cleanupInstanceFiles(
     const instanceFile = getInstanceFilePath(stateDir, rec.launchId);
     if (isWithinDir(instancesRoot, instanceFile)) {
       rmSync(resolve(instanceFile), { force: true });
+      const lockFile = `${instanceFile}.lock`;
+      if (isWithinDir(instancesRoot, lockFile)) {
+        rmSync(resolve(lockFile), { force: true });
+      }
       if (!keepCancel) {
         const cancelFile = `${instanceFile}.cancel`;
         if (isWithinDir(instancesRoot, cancelFile)) {
@@ -872,6 +905,10 @@ export function pruneStaleInstances(stateDir: string, now = Date.now()): Managed
     } catch {}
   }
   return live;
+}
+
+export function isControlProbeSession(session: SessionInfo): boolean {
+  return session.model === 'control' && Boolean(session.name?.startsWith('pi-comms-ctl-'));
 }
 
 export function buildProbeRegistration(cwd: string) {
@@ -1260,6 +1297,7 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
 }> {
   const launchId = randomUUID();
   const resolvedCwd = resolve(opts.cwd);
+  const canonicalCwd = realpathOrResolve(resolvedCwd);
   const label = opts.name || opts.resumeId?.slice(0, 8) || 'peer';
   const title = `pi-comms: ${label}`;
   const home = getHomeDir(opts.env);
@@ -1305,7 +1343,7 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
   if (process.platform === 'win32') {
     const psLines = [
       `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(title)}`,
-      `Set-Location -LiteralPath ${psSingleQuote(resolvedCwd)}`,
+      `Set-Location -LiteralPath ${psSingleQuote(canonicalCwd)}`,
       ...(pathPrefix ? [`$env:PATH = ${psSingleQuote(pathPrefix)} + ';' + $env:PATH`] : []),
       `$env:PI_COMMS_BROKER_DIR = ${psSingleQuote(opts.intercomDir)}`,
       `$env:PI_COMMS_AGY_BIN = ${psSingleQuote(opts.agyBin)}`,
@@ -1328,7 +1366,7 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
       'PI_COMMS_TRANSPORT',
       'PI_COMMS_TCP',
     ] as const) {
-      const val = opts.env[key]?.trim();
+      const val = getEnvValue(opts.env, key)?.trim();
       if (val) psLines.push(`$env:${key} = ${psSingleQuote(val)}`);
     }
     psLines.push(`& ${psSingleQuote(nodeBin)} ${cliArgs.map(psSingleQuote).join(' ')}`, '');
@@ -1343,14 +1381,14 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
       ...(!opts.name ? ['unset PI_COMMS_AGY_NAME'] : []),
     ];
     for (const key of ['HOME', 'PI_CODING_AGENT_DIR', 'PI_COMMS_AGY_RUN_DIR'] as const) {
-      const val = opts.env[key]?.trim();
+      const val = getEnvValue(opts.env, key)?.trim();
       if (val) envExports.push(`export ${key}=${shellSingleQuote(val)}`);
     }
 
     const scriptLines = [
       '#!/usr/bin/env bash',
       `printf '\\033]0;%s\\007' ${shellSingleQuote(title)}`,
-      `cd ${shellSingleQuote(resolvedCwd)} || exit 1`,
+      `cd ${shellSingleQuote(canonicalCwd)} || exit 1`,
       ...envExports,
       `exec ${shellSingleQuote(nodeBin)} ${cliArgs.map(shellSingleQuote).join(' ')}`,
       '',
@@ -1364,7 +1402,7 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
     ...(opts.name ? { name: opts.name } : {}),
     ...(opts.resumeId ? { conversationId: opts.resumeId } : {}),
     permissionMode,
-    cwd: resolvedCwd,
+    cwd: canonicalCwd,
     launcherScriptPath,
     ...(settingsFilePath ? { settingsFilePath } : {}),
     startedAt: new Date().toISOString(),
@@ -1383,7 +1421,7 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
     await openScriptInVisibleTerminal({
       scriptPath: launcherScriptPath,
       title,
-      cwd: resolvedCwd,
+      cwd: canonicalCwd,
       env: terminalEnv,
       terminalOverride: opts.env.PI_COMMS_AGY_TERMINAL,
       overrideEnvName: 'PI_COMMS_AGY_TERMINAL',
@@ -1419,7 +1457,7 @@ async function waitForPeerOnline(opts: {
     const deadline = Date.now() + opts.timeoutMs;
     while (Date.now() < deadline) {
       const sessions = (await client.listSessions()).filter(
-        (s) => s.id !== probeId && !s.name?.startsWith('pi-comms-ctl-'),
+        (s) => s.id !== probeId && !isControlProbeSession(s),
       );
       let match: SessionInfo | undefined;
       if (opts.targetId) {
@@ -1432,15 +1470,12 @@ async function waitForPeerOnline(opts: {
       }
 
       if (match) {
-        const current = readJsonSafe<ManagedInstanceRecord>(opts.instanceFile);
-        if (current) {
-          writeManagedInstance(opts.instanceFile, {
-            ...current,
-            conversationId: match.id,
-            name: match.name ?? current.name,
-            updatedAt: new Date().toISOString(),
-          });
-        }
+        await updateInstanceFileLocked(opts.instanceFile, (current) => ({
+          ...current,
+          conversationId: match!.id,
+          name: match!.name ?? current.name,
+          updatedAt: new Date().toISOString(),
+        }));
         if (opts.launchId) {
           rmSync(getLaunchClaimPath(opts.stateDir, opts.launchId), { force: true });
         }
@@ -1798,7 +1833,7 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
 
   const payload = await withLaunchLock(join(stateDir, 'agy-launch.lock'), async () => {
     const managedInstances = pruneStaleInstances(stateDir);
-    reconcileLaunchClaims(stateDir, managedInstances);
+    await reconcileLaunchClaims(stateDir, managedInstances);
     const { sessions: onlineSessions } = await queryOnlineSessions(brokerEntryUrl, env, { startBrokerIfMissing: true });
     const registry = new PeerRegistry(stateDir);
     const savedPeers = registry.list();
@@ -1900,7 +1935,7 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
         permissionMode,
         launchId: launched.launchId,
         name: label,
-        cwd: spawnCwd,
+        cwd: canonicalSpawnCwd,
       };
     }
 
@@ -1944,7 +1979,7 @@ export async function cmdWake(argv: string[], deps: LauncherDeps, env: NodeJS.Pr
 
   const payload = await withLaunchLock(join(stateDir, 'agy-launch.lock'), async () => {
     const managedInstances = pruneStaleInstances(stateDir);
-    reconcileLaunchClaims(stateDir, managedInstances);
+    await reconcileLaunchClaims(stateDir, managedInstances);
     const registry = new PeerRegistry(stateDir);
     const savedPeers = registry.list();
     const savedById = new Map(savedPeers.map((p) => [p.conversationId, p]));
@@ -2049,7 +2084,7 @@ export async function cmdStatus(argv: string[], env: NodeJS.ProcessEnv = process
   const stateDir = resolveAgyStateDir(env);
   const brokerEntryUrl = resolveBrokerEntryUrl(import.meta.url);
   const managedInstances = pruneStaleInstances(stateDir);
-  reconcileLaunchClaims(stateDir, managedInstances);
+  await reconcileLaunchClaims(stateDir, managedInstances);
   const { brokerOnline, sessions: onlineSessions } = await queryOnlineSessions(brokerEntryUrl, env, {
     startBrokerIfMissing: false,
   });
@@ -2281,7 +2316,7 @@ export async function cmdStop(argv: string[], env: NodeJS.ProcessEnv = process.e
   const opts = parseStopArgs(argv);
   const stateDir = resolveAgyStateDir(env);
   const instances = pruneStaleInstances(stateDir);
-  reconcileLaunchClaims(stateDir, instances);
+  await reconcileLaunchClaims(stateDir, instances);
 
   let targets: ManagedInstanceRecord[];
   if (opts.all) {

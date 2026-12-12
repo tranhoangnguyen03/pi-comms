@@ -11,6 +11,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  rmdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -51,7 +52,17 @@ process.env.PI_COMMS_BROKER_DIR = brokerDir;
 const [
   { IntercomClient },
   { connect },
-  { buildTrustedWorkspaceSettingsArg, checkManagedPeerPid, decodeProcCmdline, isPeerProcessCommand, isPidAlive, pruneStaleInstances, readManagedInstances },
+  {
+    buildTrustedWorkspaceSettingsArg,
+    checkManagedPeerPid,
+    cleanupInstanceFiles,
+    decodeProcCmdline,
+    isPeerProcessCommand,
+    isPidAlive,
+    pruneStaleInstances,
+    readManagedInstances,
+    reconcileLaunchClaims,
+  },
   { cleanSubprocessEnv, deleteEnvKeys },
   { pathsEqual, resolveWinSpawnSpec },
   { PeerRegistry },
@@ -1270,6 +1281,67 @@ nohup bash "$1" >/dev/null 2>&1 &
     } finally {
       rmSync(victimPeerPath, { force: true });
       rmSync(evilInstPath, { force: true });
+    }
+
+    // K) Locked claim reconciliation merges without clobbering newer PIDs/markers, and symlink subdirs under launchers/ stay safe.
+    const mergeLaunchId = randomUUID();
+    const mergeConvId = randomUUID();
+    const mergeInstPath = join(agyStateDir, 'instances', `${mergeLaunchId}.json`);
+    const mergeClaimPath = join(agyStateDir, 'launch-claims', `${mergeLaunchId}.json`);
+    const staleSnapshot = {
+      launchId: mergeLaunchId,
+      name: 'merge-peer',
+      cwd: wsDir,
+      startedAt: new Date().toISOString(),
+    };
+    const diskWithPids = {
+      ...staleSnapshot,
+      launcherPid: process.pid,
+      agyPid: process.pid,
+      agyStartMarker: 'Sat Dec 12 10:00:00 2026',
+    };
+    writeFileSync(mergeInstPath, JSON.stringify(diskWithPids), 'utf8');
+    mkdirSync(join(agyStateDir, 'launch-claims'), { recursive: true });
+    writeFileSync(
+      mergeClaimPath,
+      JSON.stringify({ launchId: mergeLaunchId, conversationId: mergeConvId, claimedAt: new Date().toISOString() }),
+      'utf8',
+    );
+    const agyExtDir = join(shortRoot, 'agy-ext-outside');
+    const agyOutsideFile = join(agyExtDir, 'outside.txt');
+    const agySubLink = join(agyStateDir, 'launchers', 'sub-link');
+    mkdirSync(join(agyStateDir, 'launchers'), { recursive: true });
+    mkdirSync(agyExtDir, { recursive: true });
+    writeFileSync(agyOutsideFile, 'keep-me\n', 'utf8');
+    symlinkSync(agyExtDir, agySubLink, isWin ? 'junction' : 'dir');
+    try {
+      await reconcileLaunchClaims(agyStateDir, [staleSnapshot]);
+      const reconciledOnDisk = JSON.parse(readFileSync(mergeInstPath, 'utf8'));
+      assert.equal(reconciledOnDisk.conversationId, mergeConvId);
+      assert.equal(reconciledOnDisk.launcherPid, process.pid);
+      assert.equal(reconciledOnDisk.agyPid, process.pid);
+      assert.equal(reconciledOnDisk.agyStartMarker, 'Sat Dec 12 10:00:00 2026');
+      assert.equal(existsSync(mergeClaimPath), false);
+
+      cleanupInstanceFiles(agyStateDir, {
+        ...reconciledOnDisk,
+        launcherScriptPath: join(agySubLink, 'outside.txt'),
+      });
+      assert.equal(existsSync(agyOutsideFile), true, 'symlink subdir inside launchers/ must never unlink outside');
+    } finally {
+      rmSync(mergeInstPath, { force: true });
+      rmSync(`${mergeInstPath}.lock`, { force: true });
+      rmSync(mergeClaimPath, { force: true });
+      if (isWin) {
+        try {
+          rmSync(agySubLink, { force: true });
+        } catch {
+          rmdirSync(agySubLink);
+        }
+      } else {
+        rmSync(agySubLink, { force: true });
+      }
+      rmSync(agyExtDir, { recursive: true, force: true });
     }
   } finally {
     await piClient.disconnect();

@@ -36,6 +36,23 @@ export function isWithinDir(
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
 }
 
+export function isDirectChildOfRealDir(
+  rootDir: string,
+  targetPath: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const resolvedRoot = resolve(rootDir);
+  const resolvedTarget = resolve(targetPath);
+  if (!isWithinDir(resolvedRoot, resolvedTarget, platform)) return false;
+  if (!pathsEqual(dirname(resolvedTarget), resolvedRoot, platform)) return false;
+  try {
+    const stat = lstatSync(resolvedRoot);
+    return stat.isDirectory() && !stat.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 export function pathsEqual(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
   const ra = resolve(a);
   const rb = resolve(b);

@@ -24,6 +24,7 @@ import {
   buildProbeRegistration,
   hasPathSeparator,
   inspectProcess,
+  isControlProbeSession,
   isExecutableFile,
   isPidAlive,
   openScriptInVisibleTerminal,
@@ -34,12 +35,12 @@ import {
   withLaunchLock,
   type PidCheckState,
 } from './launcher.ts';
-import { cleanSubprocessEnv, deleteEnvKeys } from './ls.ts';
+import { cleanSubprocessEnv, deleteEnvKeys, getEnvValue } from './ls.ts';
 import {
   ensurePrivateDir,
   formatWinCmdCommandLine,
   getHomeDir,
-  isWithinDir,
+  isDirectChildOfRealDir,
   pathsEqual,
   psSingleQuote,
   shellSingleQuote,
@@ -393,7 +394,7 @@ function readManagedPiPeers(stateDir: string): ManagedPiPeerRecord[] {
 
 function safeUnlinkUnderDir(rootDir: string, targetPath: string | undefined): void {
   if (!targetPath) return;
-  if (!isWithinDir(rootDir, targetPath)) return;
+  if (!isDirectChildOfRealDir(rootDir, targetPath)) return;
   rmSync(resolve(targetPath), { force: true });
 }
 
@@ -425,6 +426,7 @@ function readManagedPiInstances(stateDir: string): ManagedPiInstanceRecord[] {
       isSafeLaunchId(parsed.launchId) &&
       parsed.launchId === expectedLaunchId &&
       typeof parsed.sessionId === 'string' &&
+      UUID_RE.test(parsed.sessionId) &&
       typeof parsed.cwd === 'string' &&
       typeof parsed.startedAt === 'string'
     ) {
@@ -487,7 +489,10 @@ export function checkManagedPiPid(
   if (info.lookupFailed || !info.cmd) return 'unknown';
   if (/transport[\\/]broker[\\/]broker\.js|\bbroker\.js\b/i.test(info.cmd)) return 'dead';
 
-  if (info.cmd.includes(rec.launchId) || info.cmd.includes(rec.sessionId)) {
+  if (
+    (isSafeLaunchId(rec.launchId) && info.cmd.includes(rec.launchId)) ||
+    (UUID_RE.test(rec.sessionId) && info.cmd.includes(rec.sessionId))
+  ) {
     return 'alive';
   }
   if (isBarePiExecutableCommand(info.cmd)) {
@@ -619,7 +624,7 @@ async function queryPiState(
   if (opts.listOnlineSessions) {
     try {
       const all = await opts.listOnlineSessions();
-      const allOnlineSessions = all.filter((s) => !s.name?.startsWith('pi-comms-ctl-'));
+      const allOnlineSessions = all.filter((s) => !isControlProbeSession(s));
       const onlineSessions = allOnlineSessions.filter((s) => !isAgySession(s, opts.agyRegistry));
       const synced = syncSavedPeersFromOnline(opts.stateDir, onlineSessions, savedPeers, liveInstances, env);
       return {
@@ -643,7 +648,7 @@ async function queryPiState(
     { ...env, PI_COMMS_BROKER_DIR: opts.intercomDir },
     { startBrokerIfMissing: false },
   );
-  let allOnlineSessions = res.sessions.filter((s) => !s.name?.startsWith('pi-comms-ctl-'));
+  let allOnlineSessions = res.sessions.filter((s) => !isControlProbeSession(s));
   let onlineSessions = allOnlineSessions.filter((s) => !isAgySession(s, opts.agyRegistry));
   let brokerOnline = res.brokerOnline;
 
@@ -653,7 +658,7 @@ async function queryPiState(
     try {
       ensureClient = await connectBrokerProbe(ensureId, opts.intercomDir, opts.defaultCwd, opts.brokerUrl, env);
       const all = (await ensureClient.listSessions()).filter(
-        (s) => s.id !== ensureId && !s.name?.startsWith('pi-comms-ctl-'),
+        (s) => s.id !== ensureId && !isControlProbeSession(s),
       );
       allOnlineSessions = all;
       onlineSessions = all.filter((s) => !isAgySession(s, opts.agyRegistry));
@@ -728,7 +733,7 @@ function buildPiStatusItems(
   }
 
   for (const s of online) {
-    if (!UUID_RE.test(s.id) || s.name?.startsWith('pi-comms-ctl-')) continue;
+    if (!UUID_RE.test(s.id) || isControlProbeSession(s)) continue;
     const prev = byId.get(s.id);
     const inst = instByConv.get(s.id);
     const piPid = inst?.piPid ?? s.pid;
@@ -821,7 +826,7 @@ async function launchPiTerminalWindow(opts: {
       'PI_COMMS_TRANSPORT',
       'PI_COMMS_TCP',
     ] as const) {
-      const val = cleanEnv[key]?.trim();
+      const val = getEnvValue(cleanEnv, key)?.trim();
       if (val) psLines.push(`$env:${key} = ${psSingleQuote(val)}`);
     }
     if (winCmdLine !== null) {
@@ -844,7 +849,7 @@ async function launchPiTerminalWindow(opts: {
       'unset PI_COMMS_AGY_LAUNCH_ID PI_COMMS_AGY_NAME',
     ];
     for (const key of ['HOME', 'PI_CODING_AGENT_DIR', 'PI_CODING_AGENT_SESSION_DIR'] as const) {
-      const val = cleanEnv[key]?.trim();
+      const val = getEnvValue(cleanEnv, key)?.trim();
       if (val) envExports.push(`export ${key}=${shellSingleQuote(val)}`);
     }
     const execCmd = /\.(?:mjs|js|cjs)$/i.test(opts.piBin)
@@ -1113,9 +1118,10 @@ async function waitForPiPeerOnline(opts: ManagePiPeerOptions & {
           ? await opts.listOnlineSessions()
           : (await client!.listSessions()).filter((s) => s.id !== probeId);
       } catch {}
-      const liveAll = sessions.filter((s) => !s.name?.startsWith('pi-comms-ctl-'));
-
-      const match = liveAll.find((s) => s.id === opts.record.sessionId && !isAgySession(s, opts.agyRegistry));
+      const match = sessions.find(
+        (s) => s.id === opts.record.sessionId && s.id !== probeId && !isAgySession(s, opts.agyRegistry),
+      );
+      const liveAll = sessions.filter((s) => !isControlProbeSession(s));
       if (match) {
         const current = readJsonSafe<ManagedPiInstanceRecord>(opts.instanceFile);
         if (current) {
@@ -1211,9 +1217,10 @@ async function runWakeLocked(
   }
 
   const targetCwd = validateWorkspaceCwd(saved.cwd);
+  const canonicalTargetCwd = realpathOrResolve(targetCwd);
 
   const resolvedModel = rawInput.model?.trim() || saved.model;
-  const transcriptPath = findPiSessionFile(saved.sessionId, targetCwd, env, saved.transcriptPath);
+  const transcriptPath = findPiSessionFile(saved.sessionId, canonicalTargetCwd, env, saved.transcriptPath);
   const allowNoTranscript = saved.transcriptState === 'empty_at_stop' && !saved.transcriptPath;
   if (!transcriptPath && !allowNoTranscript) {
     const lastLocation = saved.transcriptPath ? ` (last seen at ${saved.transcriptPath})` : '';
@@ -1229,7 +1236,7 @@ async function runWakeLocked(
     sessionId: saved.sessionId,
     ...(transcriptPath ? { transcriptPath } : {}),
     name: saved.name,
-    cwd: targetCwd,
+    cwd: canonicalTargetCwd,
     model: resolvedModel,
     env,
   });
@@ -1239,7 +1246,7 @@ async function runWakeLocked(
     writeManagedPiPeer(opts.stateDir, {
       sessionId: saved.sessionId,
       ...(saved.name ? { name: saved.name } : {}),
-      cwd: targetCwd,
+      cwd: canonicalTargetCwd,
       ...(resolvedModel ? { model: resolvedModel } : {}),
       updatedAt: new Date().toISOString(),
     });
@@ -1254,14 +1261,14 @@ async function runWakeLocked(
       timeoutMs,
     });
     const observedTranscript =
-      transcriptPath ?? findPiSessionFile(saved.sessionId, targetCwd, env) ?? undefined;
+      transcriptPath ?? findPiSessionFile(saved.sessionId, canonicalTargetCwd, env) ?? undefined;
     const finalName =
       onlineSession.name && onlineSession.name !== onlineSession.id ? onlineSession.name : saved.name;
     const nextState: 'present' | undefined = observedTranscript ? 'present' : undefined;
     const updatedRecord: ManagedPiPeerRecord = {
       sessionId: saved.sessionId,
       ...(finalName ? { name: finalName } : {}),
-      cwd: targetCwd,
+      cwd: canonicalTargetCwd,
       ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(observedTranscript ? { transcriptPath: observedTranscript } : {}),
       ...(nextState ? { transcriptState: nextState } : {}),
@@ -1275,7 +1282,7 @@ async function runWakeLocked(
       peer: {
         id: saved.sessionId,
         ...(finalName ? { name: finalName } : {}),
-        cwd: onlineSession.cwd ?? targetCwd,
+        cwd: onlineSession.cwd ?? canonicalTargetCwd,
         status: 'online',
         managed: true,
         resumedTranscript: Boolean(transcriptPath),
@@ -1411,7 +1418,7 @@ export async function managePiPeer(
         (s) =>
           UUID_RE.test(s.id) &&
           s.name === targetName &&
-          !s.name?.startsWith('pi-comms-ctl-') &&
+          !isControlProbeSession(s) &&
           Boolean(s.cwd) &&
           pathsEqual(realpathOrResolve(s.cwd!), canonicalTargetCwd),
       );
@@ -1448,7 +1455,7 @@ export async function managePiPeer(
         piBin,
         sessionId,
         name: targetName,
-        cwd: targetCwd,
+        cwd: canonicalTargetCwd,
         model: resolvedModel,
         env,
       });
@@ -1461,13 +1468,13 @@ export async function managePiPeer(
           instanceFile: launched.instanceFile,
           timeoutMs,
         });
-        const observedTranscript = findPiSessionFile(sessionId, targetCwd, env) ?? undefined;
+        const observedTranscript = findPiSessionFile(sessionId, canonicalTargetCwd, env) ?? undefined;
         const finalName =
           onlineSession.name && onlineSession.name !== onlineSession.id ? onlineSession.name : targetName;
         const peerRecord: ManagedPiPeerRecord = {
           sessionId,
           name: finalName,
-          cwd: targetCwd,
+          cwd: canonicalTargetCwd,
           ...(resolvedModel ? { model: resolvedModel } : {}),
           ...(observedTranscript ? { transcriptPath: observedTranscript, transcriptState: 'present' } : {}),
           updatedAt: new Date().toISOString(),
@@ -1475,7 +1482,7 @@ export async function managePiPeer(
         writeManagedPiPeer(opts.stateDir, peerRecord);
         const updatedInst = readJsonSafe<ManagedPiInstanceRecord>(launched.instanceFile);
         const duplicateOnlineName = allOnline.some(
-          (s) => s.id !== sessionId && !s.name?.startsWith('pi-comms-ctl-') && s.name === finalName,
+          (s) => s.id !== sessionId && !isControlProbeSession(s) && s.name === finalName,
         );
         return {
           ok: true,
@@ -1484,7 +1491,7 @@ export async function managePiPeer(
           peer: {
             id: sessionId,
             name: finalName,
-            cwd: onlineSession.cwd ?? targetCwd,
+            cwd: onlineSession.cwd ?? canonicalTargetCwd,
             status: 'online',
             managed: true,
             launchId: launched.launchId,
@@ -1530,10 +1537,12 @@ export function formatPiManageResult(
     const nextHint =
       res.action === 'spawned' && res.autoApproved
         ? 'Auto-approved (remembered) — you can message or ask it right away.'
-        : approved
-          ? 'Already approved — you can message or ask it right away.'
-          : res.action === 'spawned' && res.autoApproveError
-            ? `Auto-approval did not complete (${res.autoApproveError}). Before messaging, ask the user to run /pi-comms:comms-approve ${peer.id} here (or /comms approve in Pi).`
+        : res.action === 'spawned' && res.autoApproveError
+          ? approved
+            ? `Remembered auto-approval did not complete (${res.autoApproveError}); contact remains approved for this session only.`
+            : `Auto-approval did not complete (${res.autoApproveError}). Before messaging, ask the user to run /pi-comms:comms-approve ${peer.id} here (or /comms approve in Pi).`
+          : approved
+            ? 'Already approved — you can message or ask it right away.'
             : `Before messaging, ask the user to run /pi-comms:comms-approve ${peer.id} here (or /comms approve in Pi).`;
     const duplicateNote =
       res.action === 'spawned' && res.duplicateOnlineName && peer.name

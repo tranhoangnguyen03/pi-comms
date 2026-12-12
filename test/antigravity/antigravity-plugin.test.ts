@@ -2636,4 +2636,48 @@ test('launch claim survives initial ensureConnection failure and connects cleanl
   await waitFor(() => adapter.getStatus().connected === true, 5000, 'adapter connected after retry');
   assert.equal(existsSync(claimPath), true);
   assert.equal(JSON.parse(readFileSync(claimPath, 'utf8')).conversationId, convId);
+
+  // If writing the claim fails on first credentials, registry.upsert does NOT run so retry still claims and enables.
+  const convId2 = randomUUID();
+  const launchId2 = randomUUID();
+  const isoRoot2 = join(shortRunRoot, `lc-fail2-${randomUUID().slice(0, 8)}`);
+  const isoState2 = join(isoRoot2, 'agy-state');
+  mkdirSync(isoState2, { recursive: true, mode: 0o700 });
+  const blockerClaimsFile = join(isoState2, 'launch-claims');
+  writeFileSync(blockerClaimsFile, 'occupy-launch-claims-path', 'utf8');
+  process.env.PI_COMMS_AGY_LAUNCH_ID = launchId2;
+  process.env.PI_COMMS_BROKER_DIR = isoRoot2;
+  const adapter2 = new AgyCommsAdapter({
+    stateDir: isoState2,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'claim-retry-peer', runState: 'RUN_STATE_IDLE' }),
+  });
+  t.after(async () => {
+    await adapter2.stop().catch(() => {});
+    try {
+      const pid = Number(readFileSync(join(isoRoot2, 'broker.pid'), 'utf8').trim());
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGTERM');
+    } catch {}
+    rmSync(isoRoot2, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  await adapter2.handleHookEvent({ hookEventName: 'SessionStart', conversationId: convId2, cwd: repoRoot });
+  await adapter2.handleHookEvent({
+    hookEventName: 'PreInvocation',
+    conversationId: convId2,
+    cwd: repoRoot,
+    explicitConnect: true,
+  });
+  await assert.rejects(() =>
+    adapter2.receiveLiveCredentials({ conversationId: convId2, lsAddress: '127.0.0.1:1', csrfToken: 'tok-lc-c2' }),
+  );
+  assert.equal(new PeerRegistry(isoState2).isEnabled(convId2), false, 'registry must not mark peer saved when claim write fails');
+
+  rmSync(blockerClaimsFile, { force: true });
+  await adapter2.receiveLiveCredentials({ conversationId: convId2, lsAddress: '127.0.0.1:1', csrfToken: 'tok-lc-c2' });
+  await waitFor(() => adapter2.getStatus().connected === true, 5000, 'adapter2 connected after claim retry');
+  const claimPath2 = join(isoState2, 'launch-claims', `${launchId2}.json`);
+  assert.equal(existsSync(claimPath2), true);
+  assert.equal(JSON.parse(readFileSync(claimPath2, 'utf8')).conversationId, convId2);
+  assert.equal(new PeerRegistry(isoState2).isEnabled(convId2), true);
 });

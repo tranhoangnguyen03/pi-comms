@@ -295,7 +295,7 @@ export async function runAgyManage(
 export function formatAgyManageResult(
   data: unknown,
   isApprovedPeer?: (id: string) => boolean,
-  opts?: { hasUI?: boolean; holdReason?: string | null },
+  opts?: { hasUI?: boolean; holdReason?: string | null; selfId?: string | null },
 ): string {
   if (!data || typeof data !== 'object') return String(data);
   const obj = data as {
@@ -331,7 +331,8 @@ export function formatAgyManageResult(
         : '';
     const approved = Boolean(obj.autoApproved || (peer.id && isApprovedPeer?.(peer.id)));
     const isHeld = Boolean(holdReason || obj.autoApproveError?.startsWith('RECOVERY_BLOCKED'));
-    const targetHint = peer.id || '<uuid>';
+    const selfHint = opts?.selfId || '<this-pi-session-id>';
+    const peerLabel = peer.name || peer.id || 'the Antigravity peer';
     let approvalNote: string;
     if (obj.action === 'spawned' && obj.autoApproved === true) {
       approvalNote = ' Auto-approved (remembered) — you can message or ask it directly with comms_message or comms_ask.';
@@ -340,18 +341,18 @@ export function formatAgyManageResult(
         obj.action === 'spawned' && obj.autoApproveError
           ? ` Auto-approval skipped (${obj.autoApproveError}). Sending is blocked until the session recovery hold is resolved.`
           : ` Sending is blocked until the session recovery hold is resolved${holdReason ? ` (${holdReason})` : ''}.`;
+    } else if (obj.action === 'spawned' && obj.autoApproveError) {
+      approvalNote = approved
+        ? ` Remembered auto-approval did not complete (${obj.autoApproveError}); contact remains approved for this session only.`
+        : !hasUI
+          ? ` Auto-approval did not complete (${obj.autoApproveError}). Before messaging from this headless Pi session, run /pi-comms:comms-approve ${selfHint} in the Antigravity peer window (${peerLabel}) — or reopen this exact Pi session interactively and run /comms approve.`
+          : ` Auto-approval did not complete (${obj.autoApproveError}). You can contact it with comms_message or comms_ask (first contact will ask the user to approve).`;
     } else if (approved) {
       approvalNote = ' Already approved — you can message or ask it directly with comms_message or comms_ask.';
     } else if (!hasUI) {
-      approvalNote =
-        obj.action === 'spawned' && obj.autoApproveError
-          ? ` Auto-approval did not complete (${obj.autoApproveError}). Before messaging from a headless Pi session, run /pi-comms:comms-approve ${targetHint} in Antigravity or approve via /comms approve in an interactive Pi session.`
-          : ` Before messaging from a headless Pi session, run /pi-comms:comms-approve ${targetHint} in Antigravity or approve via /comms approve in an interactive Pi session.`;
+      approvalNote = ` Before messaging from this headless Pi session, run /pi-comms:comms-approve ${selfHint} in the Antigravity peer window (${peerLabel}) — or reopen this exact Pi session interactively and run /comms approve.`;
     } else {
-      approvalNote =
-        obj.action === 'spawned' && obj.autoApproveError
-          ? ` Auto-approval did not complete (${obj.autoApproveError}). You can contact it with comms_message or comms_ask (first contact will ask the user to approve).`
-          : ' You can contact it with comms_message or comms_ask (first contact will ask the user to approve).';
+      approvalNote = ' You can contact it with comms_message or comms_ask (first contact will ask the user to approve).';
     }
     const duplicateNote =
       obj.action === 'spawned' && obj.duplicateOnlineName && peer.name && peer.id
