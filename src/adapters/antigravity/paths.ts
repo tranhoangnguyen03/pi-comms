@@ -53,6 +53,15 @@ export function isDirectChildOfRealDir(
   }
 }
 
+export function isRegularFileNoSymlink(filePath: string): boolean {
+  try {
+    const stat = lstatSync(filePath);
+    return stat.isFile() && !stat.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 export function pathsEqual(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
   const ra = resolve(a);
   const rb = resolve(b);

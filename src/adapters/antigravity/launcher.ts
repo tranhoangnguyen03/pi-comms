@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { IntercomClient } from '../../transport/broker/client.ts';
 import { getAgentDirPath, getBrokerConnectTarget, getIntercomDirPath } from '../../transport/broker/paths.ts';
 import { connect } from '../../transport/start.ts';
@@ -26,6 +26,7 @@ import {
   getEnvPath,
   getHomeDir,
   isDirectChildOfRealDir,
+  isRegularFileNoSymlink,
   pathsEqual,
   psSingleQuote,
   resolveAgyStateDir,
@@ -704,11 +705,19 @@ export function getLaunchClaimPath(stateDir: string, launchId: string): string {
   return join(stateDir, 'launch-claims', `${launchId}.json`);
 }
 
+export function isValidInstanceFilePath(stateDir: string, instanceFile: string): boolean {
+  const instancesRoot = join(stateDir, 'instances');
+  if (!isDirectChildOfRealDir(instancesRoot, instanceFile)) return false;
+  const base = basename(resolve(instanceFile));
+  if (!base.endsWith('.json') || base.includes('.tmp.')) return false;
+  return isSafeLaunchId(base.slice(0, -'.json'.length));
+}
+
 function readLaunchClaim(stateDir: string, launchId: string): string | null {
   if (!isSafeLaunchId(launchId)) return null;
   const claimsRoot = join(stateDir, 'launch-claims');
   const claimPath = getLaunchClaimPath(stateDir, launchId);
-  if (!isDirectChildOfRealDir(claimsRoot, claimPath) || !existsSync(claimPath)) return null;
+  if (!isDirectChildOfRealDir(claimsRoot, claimPath) || !isRegularFileNoSymlink(claimPath)) return null;
   const parsed = readJsonSafe<{ launchId?: unknown; conversationId?: unknown }>(claimPath);
   if (
     parsed &&
@@ -745,23 +754,20 @@ export async function removeInstanceFileLocked(
   instanceFile: string,
   timeoutMs = 5_000,
 ): Promise<void> {
-  const instancesRoot = join(stateDir, 'instances');
-  if (!isDirectChildOfRealDir(instancesRoot, instanceFile)) return;
+  if (!isValidInstanceFilePath(stateDir, instanceFile)) return;
   const resolvedInstanceFile = resolve(instanceFile);
   try {
     await withLaunchLock(
       `${resolvedInstanceFile}.lock`,
       async () => {
-        if (isDirectChildOfRealDir(instancesRoot, resolvedInstanceFile)) {
+        if (isValidInstanceFilePath(stateDir, resolvedInstanceFile)) {
           rmSync(resolvedInstanceFile, { force: true });
         }
       },
       timeoutMs,
     );
   } catch {
-    if (isDirectChildOfRealDir(instancesRoot, resolvedInstanceFile)) {
-      rmSync(resolvedInstanceFile, { force: true });
-    }
+    // Never unlink without lock ownership; stale records are reclaimed by pruneStaleInstances once exited.
   }
 }
 
@@ -820,16 +826,43 @@ export function cleanupInstanceFiles(
     const claimsRoot = join(stateDir, 'launch-claims');
     const instanceFile = getInstanceFilePath(stateDir, rec.launchId);
     if (isDirectChildOfRealDir(instancesRoot, instanceFile)) {
-      rmSync(resolve(instanceFile), { force: true });
       const lockFile = `${instanceFile}.lock`;
       if (isDirectChildOfRealDir(instancesRoot, lockFile) && existsSync(lockFile)) {
         tryReclaimStaleLock(resolve(lockFile));
+      }
+      if (!existsSync(lockFile)) {
+        rmSync(resolve(instanceFile), { force: true });
       }
       if (!keepCancel) {
         const cancelFile = `${instanceFile}.cancel`;
         if (isDirectChildOfRealDir(instancesRoot, cancelFile)) {
           rmSync(resolve(cancelFile), { force: true });
         }
+      }
+    }
+    const claimPath = getLaunchClaimPath(stateDir, rec.launchId);
+    if (isDirectChildOfRealDir(claimsRoot, claimPath)) {
+      rmSync(resolve(claimPath), { force: true });
+    }
+  }
+  safeUnlinkLauncherScript(stateDir, rec.launcherScriptPath);
+  safeUnlinkLauncherScript(stateDir, rec.settingsFilePath);
+}
+
+async function cleanupInstanceFilesLocked(
+  stateDir: string,
+  rec: ManagedInstanceRecord,
+  keepCancel = false,
+): Promise<void> {
+  if (isSafeLaunchId(rec.launchId)) {
+    const instancesRoot = join(stateDir, 'instances');
+    const claimsRoot = join(stateDir, 'launch-claims');
+    const instanceFile = getInstanceFilePath(stateDir, rec.launchId);
+    await removeInstanceFileLocked(stateDir, instanceFile);
+    if (!keepCancel) {
+      const cancelFile = `${instanceFile}.cancel`;
+      if (isDirectChildOfRealDir(instancesRoot, cancelFile)) {
+        rmSync(resolve(cancelFile), { force: true });
       }
     }
     const claimPath = getLaunchClaimPath(stateDir, rec.launchId);
@@ -865,7 +898,7 @@ export function readManagedInstances(stateDir: string): ManagedInstanceRecord[] 
     if (!file.endsWith('.json') || file.includes('.tmp.')) continue;
     const expectedLaunchId = file.slice(0, -'.json'.length);
     const fullPath = join(dir, file);
-    if (!isDirectChildOfRealDir(dir, fullPath)) continue;
+    if (!isDirectChildOfRealDir(dir, fullPath) || !isRegularFileNoSymlink(fullPath)) continue;
     const parsed = readJsonSafe<Partial<ManagedInstanceRecord>>(fullPath);
     if (
       parsed &&
@@ -1273,7 +1306,7 @@ function isLaunchLockStale(lockPath: string): boolean {
   }
 }
 
-function tryReclaimStaleLock(lockPath: string): void {
+export function tryReclaimStaleLock(lockPath: string): void {
   const reclaimDir = `${lockPath}.reclaim`;
   let acquired = false;
   try {
@@ -1474,7 +1507,7 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
       },
     });
   } catch (err) {
-    cleanupInstanceFiles(opts.stateDir, record);
+    await cleanupInstanceFilesLocked(opts.stateDir, record);
     throw err;
   }
 
@@ -2248,7 +2281,7 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
         `STOP_FAILED: could not publish cancellation marker for pending Antigravity launch (${latest.launchId}); instance record retained.`,
       );
     }
-    cleanupInstanceFiles(stateDir, latest, true);
+    await cleanupInstanceFilesLocked(stateDir, latest, true);
     return { launchId: latest.launchId, id: latest.conversationId, name: latest.name, forcedKill: false };
   }
 
@@ -2269,7 +2302,7 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
     const deadline = Date.now() + 2500;
     while (Date.now() < deadline) {
       if (allCandidates.every((t) => !isPidAlive(t.pid))) {
-        cleanupInstanceFiles(stateDir, latest);
+        await cleanupInstanceFilesLocked(stateDir, latest);
         return { launchId: latest.launchId, id: latest.conversationId, name: latest.name, forcedKill };
       }
       await sleep(50);
@@ -2304,7 +2337,7 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
         `STOP_FAILED: managed Antigravity process (${remaining.join(', ')}) did not exit; instance record retained.`,
       );
     }
-    cleanupInstanceFiles(stateDir, latest);
+    await cleanupInstanceFilesLocked(stateDir, latest);
     return { launchId: latest.launchId, id: latest.conversationId, name: latest.name, forcedKill };
   }
 
@@ -2321,7 +2354,7 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
     if (allCandidates.every((t) => !isPidAlive(t.pid))) {
-      cleanupInstanceFiles(stateDir, latest);
+      await cleanupInstanceFilesLocked(stateDir, latest);
       return { launchId: latest.launchId, id: latest.conversationId, name: latest.name, forcedKill: false };
     }
     await sleep(50);
@@ -2353,7 +2386,7 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
       `STOP_FAILED: managed Antigravity process (${remaining.join(', ')}) did not exit; instance record retained.`,
     );
   }
-  cleanupInstanceFiles(stateDir, latest);
+  await cleanupInstanceFilesLocked(stateDir, latest);
   return { launchId: latest.launchId, id: latest.conversationId, name: latest.name, forcedKill };
 }
 

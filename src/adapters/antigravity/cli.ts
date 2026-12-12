@@ -27,6 +27,7 @@ import {
   cmdStop,
   cmdWake,
   inspectProcess,
+  isValidInstanceFilePath,
   removeInstanceFileLocked,
   updateInstanceFileLocked,
 } from './launcher.ts';
@@ -950,9 +951,8 @@ async function main() {
   }
 
   const rawInstanceFile = process.env.PI_COMMS_AGY_INSTANCE_FILE?.trim() || undefined;
-  const instancesRoot = join(resolveAgyStateDir(), 'instances');
   const instanceFile =
-    rawInstanceFile && isDirectChildOfRealDir(instancesRoot, rawInstanceFile)
+    rawInstanceFile && isValidInstanceFilePath(resolveAgyStateDir(), rawInstanceFile)
       ? resolve(rawInstanceFile)
       : undefined;
   const cancelFile = instanceFile ? `${instanceFile}.cancel` : undefined;

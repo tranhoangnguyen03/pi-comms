@@ -1404,11 +1404,20 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(fastExitNode)} "$@"
         () => ({ code: 0 }),
         (err: any) => ({ code: typeof err?.code === 'number' ? err.code : 1 }),
       );
-      await waitFor(() => existsSync(fastExitPidFile), 10_000, 'fast-exit child wrote pid');
-      const fastPid = Number(readFileSync(fastExitPidFile, 'utf8').trim());
-      assert.ok(Number.isSafeInteger(fastPid) && fastPid > 0);
+      let fastPid = 0;
+      await waitFor(() => {
+        try {
+          const n = Number(readFileSync(fastExitPidFile, 'utf8').trim());
+          if (Number.isSafeInteger(n) && n > 0) {
+            fastPid = n;
+            return true;
+          }
+        } catch {}
+        return false;
+      }, 10_000, 'fast-exit child wrote pid');
       await waitFor(() => !isPidAlive(fastPid), 10_000, 'fast-exit child exited');
       await new Promise((r) => setTimeout(r, 150));
+      assert.equal(existsSync(contendInstPath), true, 'instance file must remain until lock is released');
       assert.equal(existsSync(contendLockPath), true, 'lock must remain held until after child exits');
       rmSync(contendLockPath, { force: true });
       const contendRes = await contendPromise;
@@ -1477,23 +1486,91 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(fastExitNode)} "$@"
       rmSync(extClaimDir, { recursive: true, force: true });
     }
 
-    // N) Locked instance removal prevents clobbering, external/symlink PI_COMMS_AGY_INSTANCE_FILE is ignored, and pruneStaleInstances reclaims orphan dead locks.
+    // N) Locked instance removal waits for lock & refuses unlocked timeout deletion, external/non-instance/symlink PI_COMMS_AGY_INSTANCE_FILE is ignored, symlinked .json entries are skipped, and pruneStaleInstances reclaims orphan dead locks.
     const lockRaceLaunchId = randomUUID();
     const lockRaceInstPath = join(agyStateDir, 'instances', `${lockRaceLaunchId}.json`);
+    const lockRaceLockPath = `${lockRaceInstPath}.lock`;
     writeFileSync(
       lockRaceInstPath,
       JSON.stringify({ launchId: lockRaceLaunchId, name: 'lock-race', cwd: wsDir, startedAt: new Date().toISOString() }),
       'utf8',
     );
-    await removeInstanceFileLocked(agyStateDir, lockRaceInstPath);
-    assert.equal(existsSync(lockRaceInstPath), false);
-    assert.equal(existsSync(`${lockRaceInstPath}.lock`), false);
-    const recreated = await updateInstanceFileLocked(lockRaceInstPath, (current) => ({
-      ...current,
-      name: 'recreated',
-    }));
-    assert.equal(recreated, null, 'updateInstanceFileLocked must not recreate a removed instance file');
-    assert.equal(existsSync(lockRaceInstPath), false);
+    writeFileSync(lockRaceLockPath, `${process.pid}\n${Date.now()}\nheld-token\n`, { mode: 0o600 });
+    try {
+      const removePromise = removeInstanceFileLocked(agyStateDir, lockRaceInstPath);
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(existsSync(lockRaceInstPath), true, 'removeInstanceFileLocked must wait while instance lock is held');
+      await removeInstanceFileLocked(agyStateDir, lockRaceInstPath, 120);
+      assert.equal(existsSync(lockRaceInstPath), true, 'LAUNCH_BUSY timeout must not unlink instance without lock ownership');
+      assert.equal(existsSync(lockRaceLockPath), true, 'LAUNCH_BUSY timeout must preserve holder lock');
+      rmSync(lockRaceLockPath, { force: true });
+      await removePromise;
+      assert.equal(existsSync(lockRaceInstPath), false);
+      assert.equal(existsSync(lockRaceLockPath), false);
+      const recreated = await updateInstanceFileLocked(lockRaceInstPath, (current) => ({
+        ...current,
+        name: 'recreated',
+      }));
+      assert.equal(recreated, null, 'updateInstanceFileLocked must not recreate a removed instance file');
+      assert.equal(existsSync(lockRaceInstPath), false);
+    } finally {
+      rmSync(lockRaceLockPath, { force: true });
+      rmSync(lockRaceInstPath, { force: true });
+    }
+
+    const dotLockLaunchId = randomUUID();
+    const dotLockInstPath = join(agyStateDir, 'instances', `${dotLockLaunchId}.json.lock`);
+    writeFileSync(dotLockInstPath, `${process.pid}\n${Date.now()}\nactive-token\n`, { mode: 0o600 });
+    const symEntryLaunchId = randomUUID();
+    const symEntryOutside = join(shortRoot, 'sym-entry-outside.json');
+    const symEntryLink = join(agyStateDir, 'instances', `${symEntryLaunchId}.json`);
+    writeFileSync(
+      symEntryOutside,
+      JSON.stringify({ launchId: symEntryLaunchId, name: 'sym-entry', cwd: wsDir, startedAt: new Date().toISOString() }),
+      'utf8',
+    );
+    let agyEntrySymlinked = false;
+    try {
+      symlinkSync(symEntryOutside, symEntryLink);
+      agyEntrySymlinked = true;
+    } catch (err) {
+      if (!isWin || (err as NodeJS.ErrnoException)?.code !== 'EPERM') throw err;
+    }
+    try {
+      const dotLockRes = await execFileAsync(
+        process.execPath,
+        ['--import', tsxLoader, srcCliPath, '--name', 'dot-lock-check'],
+        {
+          env: {
+            ...testEnv,
+            PI_COMMS_AGY_BIN: fastExitBin,
+            PI_COMMS_AGY_INSTANCE_FILE: dotLockInstPath,
+          },
+          encoding: 'utf8',
+          timeout: 15_000,
+        },
+      ).then(
+        () => ({ code: 0 }),
+        (err: any) => ({ code: typeof err?.code === 'number' ? err.code : 1 }),
+      );
+      assert.equal(dotLockRes.code, 7);
+      assert.equal(existsSync(dotLockInstPath), true, 'cli.ts must ignore PI_COMMS_AGY_INSTANCE_FILE ending in .json.lock');
+      assert.equal(existsSync(`${dotLockInstPath}.lock`), false);
+
+      if (agyEntrySymlinked) {
+        assert.equal(
+          readManagedInstances(agyStateDir).some((r) => r.launchId === symEntryLaunchId),
+          false,
+          'readManagedInstances must ignore symlinked .json entries inside real instances/',
+        );
+        assert.equal(existsSync(symEntryOutside), true);
+      }
+    } finally {
+      rmSync(dotLockInstPath, { force: true });
+      rmSync(`${dotLockInstPath}.lock`, { force: true });
+      rmSync(symEntryLink, { force: true });
+      rmSync(symEntryOutside, { force: true });
+    }
 
     const outsideInst = join(shortRoot, 'outside-instance.json');
     writeFileSync(outsideInst, JSON.stringify({ keep: true }), 'utf8');

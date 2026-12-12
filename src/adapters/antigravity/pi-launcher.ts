@@ -14,7 +14,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { Type, type Static } from 'typebox';
 import { validate } from '../../core/schema.ts';
 import { getAgentDirPath } from '../../transport/broker/paths.ts';
@@ -33,6 +33,7 @@ import {
   readJsonSafe,
   resolveExecutableOnPath,
   resolveNodeExecutable,
+  tryReclaimStaleLock,
   withLaunchLock,
   type PidCheckState,
 } from './launcher.ts';
@@ -42,6 +43,7 @@ import {
   formatWinCmdCommandLine,
   getHomeDir,
   isDirectChildOfRealDir,
+  isRegularFileNoSymlink,
   pathsEqual,
   psSingleQuote,
   shellSingleQuote,
@@ -399,9 +401,74 @@ function safeUnlinkUnderDir(rootDir: string, targetPath: string | undefined): vo
   rmSync(resolve(targetPath), { force: true });
 }
 
+function isValidPiInstanceFilePath(stateDir: string, instanceFile: string): boolean {
+  const instancesRoot = join(stateDir, 'pi-instances');
+  if (!isDirectChildOfRealDir(instancesRoot, instanceFile)) return false;
+  const base = basename(resolve(instanceFile));
+  if (!base.endsWith('.json') || base.includes('.tmp.')) return false;
+  return isSafeLaunchId(base.slice(0, -'.json'.length));
+}
+
+async function updatePiInstanceFileLocked(
+  stateDir: string,
+  instanceFile: string,
+  updater: (current: ManagedPiInstanceRecord) => ManagedPiInstanceRecord | null,
+  timeoutMs = 5_000,
+): Promise<ManagedPiInstanceRecord | null> {
+  if (!isValidPiInstanceFilePath(stateDir, instanceFile)) return null;
+  const resolvedInstanceFile = resolve(instanceFile);
+  return withLaunchLock(
+    `${resolvedInstanceFile}.lock`,
+    async () => {
+      if (!isValidPiInstanceFilePath(stateDir, resolvedInstanceFile)) return null;
+      const current = readJsonSafe<ManagedPiInstanceRecord>(resolvedInstanceFile);
+      if (!current) return null;
+      const next = updater(current);
+      if (!next) return null;
+      writeAtomicPrivateJson(resolvedInstanceFile, next);
+      return next;
+    },
+    timeoutMs,
+  );
+}
+
 function cleanupPiInstanceFiles(stateDir: string, rec: ManagedPiInstanceRecord): void {
   if (isSafeLaunchId(rec.launchId)) {
-    safeUnlinkUnderDir(join(stateDir, 'pi-instances'), getPiInstanceFilePath(stateDir, rec.launchId));
+    const instancesRoot = join(stateDir, 'pi-instances');
+    const instanceFile = getPiInstanceFilePath(stateDir, rec.launchId);
+    if (isDirectChildOfRealDir(instancesRoot, instanceFile)) {
+      const lockFile = `${instanceFile}.lock`;
+      if (isDirectChildOfRealDir(instancesRoot, lockFile) && existsSync(lockFile)) {
+        tryReclaimStaleLock(resolve(lockFile));
+      }
+      if (!existsSync(lockFile)) {
+        safeUnlinkUnderDir(instancesRoot, instanceFile);
+      }
+    }
+  }
+  safeUnlinkUnderDir(join(stateDir, 'pi-launchers'), rec.launcherScriptPath);
+  safeUnlinkUnderDir(join(stateDir, 'pi-launchers'), rec.pidFilePath);
+}
+
+async function cleanupPiInstanceFilesLocked(stateDir: string, rec: ManagedPiInstanceRecord): Promise<void> {
+  if (isSafeLaunchId(rec.launchId)) {
+    const instanceFile = getPiInstanceFilePath(stateDir, rec.launchId);
+    if (isValidPiInstanceFilePath(stateDir, instanceFile)) {
+      const resolvedInstanceFile = resolve(instanceFile);
+      try {
+        await withLaunchLock(
+          `${resolvedInstanceFile}.lock`,
+          async () => {
+            if (isValidPiInstanceFilePath(stateDir, resolvedInstanceFile)) {
+              rmSync(resolvedInstanceFile, { force: true });
+            }
+          },
+          5_000,
+        );
+      } catch {
+        // Never unlink without lock ownership; stale records are reclaimed by pruneStalePiInstances once exited.
+      }
+    }
   }
   safeUnlinkUnderDir(join(stateDir, 'pi-launchers'), rec.launcherScriptPath);
   safeUnlinkUnderDir(join(stateDir, 'pi-launchers'), rec.pidFilePath);
@@ -427,7 +494,7 @@ function readManagedPiInstances(stateDir: string): ManagedPiInstanceRecord[] {
     if (!file.endsWith('.json') || file.includes('.tmp.')) continue;
     const expectedLaunchId = file.slice(0, -'.json'.length);
     const fullPath = join(dir, file);
-    if (!isDirectChildOfRealDir(dir, fullPath)) continue;
+    if (!isDirectChildOfRealDir(dir, fullPath) || !isRegularFileNoSymlink(fullPath)) continue;
     const parsed = readJsonSafe<Partial<ManagedPiInstanceRecord>>(fullPath);
     if (
       parsed &&
@@ -541,6 +608,23 @@ export function pruneStalePiInstances(stateDir: string, now = Date.now()): Manag
       cleanupPiInstanceFiles(stateDir, rec);
     }
   }
+  const instancesDir = join(stateDir, 'pi-instances');
+  if (existsSync(instancesDir)) {
+    try {
+      const dirStat = lstatSync(instancesDir);
+      if (dirStat.isDirectory() && !dirStat.isSymbolicLink()) {
+        for (const file of readdirSync(instancesDir)) {
+          if (!file.endsWith('.json.lock')) continue;
+          const full = join(instancesDir, file);
+          if (!isDirectChildOfRealDir(instancesDir, full)) continue;
+          const baseJson = join(instancesDir, file.slice(0, -'.lock'.length));
+          if (!existsSync(baseJson)) {
+            tryReclaimStaleLock(full);
+          }
+        }
+      }
+    } catch {}
+  }
   return live;
 }
 
@@ -548,13 +632,13 @@ function isAgySession(session: SessionInfo, agyRegistry?: PeerRegistry): boolean
   return session.model === 'antigravity' || (UUID_RE.test(session.id) && Boolean(agyRegistry?.get(session.id)));
 }
 
-function syncSavedPeersFromOnline(
+async function syncSavedPeersFromOnline(
   stateDir: string,
   onlineSessions: SessionInfo[],
   savedPeers: ManagedPiPeerRecord[],
   liveInstances: ManagedPiInstanceRecord[],
   env: NodeJS.ProcessEnv,
-): { savedPeers: ManagedPiPeerRecord[]; liveInstances: ManagedPiInstanceRecord[] } {
+): Promise<{ savedPeers: ManagedPiPeerRecord[]; liveInstances: ManagedPiInstanceRecord[] }> {
   const savedById = new Map(savedPeers.map((p) => [p.sessionId, p]));
   const nextInstances = [...liveInstances];
   let savedChanged = false;
@@ -592,17 +676,23 @@ function syncSavedPeersFromOnline(
     }
 
     if (s.name && s.name !== s.id) {
+      const nextSessionName = s.name;
       for (let i = 0; i < nextInstances.length; i++) {
         const inst = nextInstances[i];
-        if (inst.sessionId === s.id && inst.name !== s.name) {
-          const updatedInst: ManagedPiInstanceRecord = {
-            ...inst,
-            name: s.name,
-            updatedAt: new Date().toISOString(),
-          };
-          writeAtomicPrivateJson(getPiInstanceFilePath(stateDir, inst.launchId), updatedInst);
-          nextInstances[i] = updatedInst;
-          instChanged = true;
+        if (inst.sessionId === s.id && inst.name !== nextSessionName) {
+          const merged = await updatePiInstanceFileLocked(
+            stateDir,
+            getPiInstanceFilePath(stateDir, inst.launchId),
+            (current) => ({
+              ...current,
+              name: nextSessionName,
+              updatedAt: new Date().toISOString(),
+            }),
+          );
+          if (merged) {
+            nextInstances[i] = merged;
+            instChanged = true;
+          }
         }
       }
     }
@@ -635,7 +725,7 @@ async function queryPiState(
       const all = await opts.listOnlineSessions();
       const allOnlineSessions = all.filter((s) => !isControlProbeSession(s));
       const onlineSessions = allOnlineSessions.filter((s) => !isAgySession(s, opts.agyRegistry));
-      const synced = syncSavedPeersFromOnline(opts.stateDir, onlineSessions, savedPeers, liveInstances, env);
+      const synced = await syncSavedPeersFromOnline(opts.stateDir, onlineSessions, savedPeers, liveInstances, env);
       return {
         brokerOnline: true,
         allOnlineSessions,
@@ -681,7 +771,7 @@ async function queryPiState(
   }
 
   if (brokerOnline) {
-    const synced = syncSavedPeersFromOnline(opts.stateDir, onlineSessions, savedPeers, liveInstances, env);
+    const synced = await syncSavedPeersFromOnline(opts.stateDir, onlineSessions, savedPeers, liveInstances, env);
     savedPeers = synced.savedPeers;
     liveInstances = synced.liveInstances;
   }
@@ -902,7 +992,7 @@ async function launchPiTerminalWindow(opts: {
       },
     });
   } catch (err) {
-    cleanupPiInstanceFiles(opts.stateDir, record);
+    await cleanupPiInstanceFilesLocked(opts.stateDir, record);
     throw err;
   }
 
@@ -1001,7 +1091,7 @@ async function stopSinglePiInstance(
     while (Date.now() < deadline) {
       if (allCandidates.every((t) => !isPidAlive(t.pid))) {
         recordTranscriptStateOnStop();
-        cleanupPiInstanceFiles(stateDir, inst);
+        await cleanupPiInstanceFilesLocked(stateDir, inst);
         return { launchId: inst.launchId, id: inst.sessionId, ...(inst.name ? { name: inst.name } : {}), forcedKill };
       }
       await sleep(50);
@@ -1030,7 +1120,7 @@ async function stopSinglePiInstance(
       throw new Error(`STOP_FAILED: managed Pi process (${remaining.join(', ')}) did not exit; instance record retained.`);
     }
     recordTranscriptStateOnStop();
-    cleanupPiInstanceFiles(stateDir, inst);
+    await cleanupPiInstanceFilesLocked(stateDir, inst);
     return { launchId: inst.launchId, id: inst.sessionId, ...(inst.name ? { name: inst.name } : {}), forcedKill };
   }
 
@@ -1045,7 +1135,7 @@ async function stopSinglePiInstance(
   while (Date.now() < deadline) {
     if (allCandidates.every((t) => !isPidAlive(t.pid))) {
       recordTranscriptStateOnStop();
-      cleanupPiInstanceFiles(stateDir, inst);
+      await cleanupPiInstanceFilesLocked(stateDir, inst);
       return { launchId: inst.launchId, id: inst.sessionId, ...(inst.name ? { name: inst.name } : {}), forcedKill: false };
     }
     await sleep(50);
@@ -1071,7 +1161,7 @@ async function stopSinglePiInstance(
     throw new Error(`STOP_FAILED: managed Pi process (${remaining.join(', ')}) did not exit; instance record retained.`);
   }
   recordTranscriptStateOnStop();
-  cleanupPiInstanceFiles(stateDir, inst);
+  await cleanupPiInstanceFilesLocked(stateDir, inst);
   return { launchId: inst.launchId, id: inst.sessionId, ...(inst.name ? { name: inst.name } : {}), forcedKill };
 }
 
@@ -1108,15 +1198,14 @@ async function waitForPiPeerOnline(opts: ManagePiPeerOptions & {
           ) {
             capturedShellPid = filePid;
             capturedShellStartMarker = fileInfo.startMarker ?? undefined;
-            const cur = readJsonSafe<ManagedPiInstanceRecord>(opts.instanceFile);
-            if (cur) {
-              writeAtomicPrivateJson(opts.instanceFile, {
-                ...cur,
-                shellPid: capturedShellPid,
-                ...(capturedShellStartMarker ? { shellStartMarker: capturedShellStartMarker } : {}),
-                updatedAt: new Date().toISOString(),
-              });
-            }
+            const nextShellPid = capturedShellPid;
+            const nextShellMarker = capturedShellStartMarker;
+            await updatePiInstanceFileLocked(opts.stateDir, opts.instanceFile, (cur) => ({
+              ...cur,
+              shellPid: nextShellPid,
+              ...(nextShellMarker ? { shellStartMarker: nextShellMarker } : {}),
+              updatedAt: new Date().toISOString(),
+            }));
           }
         }
       }
@@ -1132,24 +1221,27 @@ async function waitForPiPeerOnline(opts: ManagePiPeerOptions & {
         (s) => s.id === opts.record.sessionId && !isAgySession(s, opts.agyRegistry),
       );
       if (match) {
-        const current = readJsonSafe<ManagedPiInstanceRecord>(opts.instanceFile);
-        if (!current) {
+        const matchPid = match.pid;
+        const matchName = match.name && match.name !== match.id ? match.name : undefined;
+        const piStartMarker = matchPid ? inspectProcess(matchPid).startMarker ?? undefined : undefined;
+        const merged = await updatePiInstanceFileLocked(opts.stateDir, opts.instanceFile, (current) => {
+          const finalFilePid = capturedShellPid ?? readPidFromFile(current.pidFilePath);
+          const finalShellMarker =
+            capturedShellStartMarker ??
+            (finalFilePid ? inspectProcess(finalFilePid).startMarker ?? undefined : undefined);
+          return {
+            ...current,
+            ...(finalFilePid ? { shellPid: finalFilePid } : {}),
+            ...(finalShellMarker ? { shellStartMarker: finalShellMarker } : {}),
+            ...(matchPid ? { piPid: matchPid } : {}),
+            ...(piStartMarker ? { piStartMarker } : {}),
+            name: matchName ?? current.name,
+            updatedAt: new Date().toISOString(),
+          };
+        });
+        if (!merged) {
           throw new Error(`PI_EXITED_EARLY: Pi peer "${label}" closed before connecting to pi-comms.`);
         }
-        const finalFilePid = capturedShellPid ?? readPidFromFile(current.pidFilePath);
-        const finalShellMarker =
-          capturedShellStartMarker ??
-          (finalFilePid ? inspectProcess(finalFilePid).startMarker ?? undefined : undefined);
-        const piStartMarker = match.pid ? inspectProcess(match.pid).startMarker ?? undefined : undefined;
-        writeAtomicPrivateJson(opts.instanceFile, {
-          ...current,
-          ...(finalFilePid ? { shellPid: finalFilePid } : {}),
-          ...(finalShellMarker ? { shellStartMarker: finalShellMarker } : {}),
-          ...(match.pid ? { piPid: match.pid } : {}),
-          ...(piStartMarker ? { piStartMarker } : {}),
-          name: match.name && match.name !== match.id ? match.name : current.name,
-          updatedAt: new Date().toISOString(),
-        });
         return { session: match, allOnline: liveAll };
       }
 

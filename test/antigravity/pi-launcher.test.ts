@@ -1087,6 +1087,48 @@ nohup bash "$1" >/dev/null 2>&1 &
       rmSync(symPiExtDir, { recursive: true, force: true });
     }
 
+    // Symlinked `<uuid>.json` entry inside real `pi-instances/` is ignored by `list` without reading or unlinking target.
+    const symPiEntryLaunchId = randomUUID();
+    const symPiEntryTarget = join(shortRoot, 'sym-pi-entry-outside.json');
+    const symPiEntryLink = join(stateDir, 'pi-instances', `${symPiEntryLaunchId}.json`);
+    mkdirSync(join(stateDir, 'pi-instances'), { recursive: true });
+    writeFileSync(
+      symPiEntryTarget,
+      JSON.stringify({
+        launchId: symPiEntryLaunchId,
+        sessionId: randomUUID(),
+        name: 'sym-entry-pi',
+        cwd: wsDir,
+        piPid: process.pid,
+        startedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+    let piEntrySymlinked = false;
+    try {
+      symlinkSync(symPiEntryTarget, symPiEntryLink);
+      piEntrySymlinked = true;
+    } catch (err) {
+      if (!isWin || (err as NodeJS.ErrnoException)?.code !== 'EPERM') throw err;
+    }
+    try {
+      if (piEntrySymlinked) {
+        const listedWithSymEntry = await managePiPeer(
+          { action: 'list' },
+          { ...opts, listOnlineSessions: async () => [] },
+        );
+        assert.equal(
+          listedWithSymEntry.peers?.some((p) => p.launchId === symPiEntryLaunchId) ?? false,
+          false,
+          'list must ignore symlinked .json entries inside real pi-instances/',
+        );
+        assert.equal(existsSync(symPiEntryTarget), true);
+      }
+    } finally {
+      rmSync(symPiEntryLink, { force: true });
+      rmSync(symPiEntryTarget, { force: true });
+    }
+
     // waitForPiPeerOnline throws PI_EXITED_EARLY if instanceFile vanishes right as the session appears online.
     const vanishTerminal = join(binDir, isWin ? 'vanish-terminal.ps1' : 'vanish-terminal');
     if (isWin) {
@@ -1119,6 +1161,11 @@ nohup bash "$1" >/dev/null 2>&1 &
           },
         ),
       /PI_EXITED_EARLY/,
+    );
+    assert.equal(
+      readdirSync(join(stateDir, 'pi-instances')).some((f) => f.endsWith('.lock')),
+      false,
+      'PI_EXITED_EARLY cleanup must leave no dangling .lock files in pi-instances/',
     );
   } finally {
     await agyClient.disconnect();
