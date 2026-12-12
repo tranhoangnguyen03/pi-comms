@@ -200,6 +200,10 @@ export function isSessionInfo(value: unknown): value is SessionInfo {
     return false;
   }
 
+  if (value.runtime !== undefined && value.runtime !== "pi" && value.runtime !== "agy") {
+    return false;
+  }
+
   if (value.runtimeFallbackAlias !== undefined && typeof value.runtimeFallbackAlias !== "boolean") {
     return false;
   }
@@ -256,6 +260,9 @@ export function isSessionRegistration(value: unknown): value is SessionRegistrat
   }
 
   if (value.name !== undefined && typeof value.name !== "string") {
+    return false;
+  }
+  if (value.runtime !== undefined && value.runtime !== "pi" && value.runtime !== "agy") {
     return false;
   }
   if (value.runtimeFallbackAlias !== undefined && typeof value.runtimeFallbackAlias !== "boolean") {

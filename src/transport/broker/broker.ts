@@ -609,6 +609,7 @@ class IntercomBroker {
           id,
           endpointEpoch: randomUUID(),
           ...(session.name !== undefined ? { name: session.name } : {}),
+          ...(session.runtime !== undefined ? { runtime: session.runtime } : {}),
           ...(session.runtimeFallbackAlias !== undefined ? { runtimeFallbackAlias: session.runtimeFallbackAlias } : {}),
           cwd: session.cwd,
           model: session.model,

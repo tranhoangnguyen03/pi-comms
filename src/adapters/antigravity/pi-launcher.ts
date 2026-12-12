@@ -905,7 +905,8 @@ async function launchPiTerminalWindow(opts: {
   const launchId = randomUUID();
   const resolvedCwd = resolve(opts.cwd);
   const label = opts.name || opts.sessionId.slice(0, 8);
-  const title = `pi-comms: ${label}`;
+  const title = `${label} (Pi) · pi-comms`;
+  const arrivalBanner = `[pi-comms] ${label} (Pi) · Workspace: ${resolvedCwd} · Waiting for first task from Main (type here anytime to steer).`;
   const home = getHomeDir(opts.env);
   const nodeBin = resolveNodeExecutable(opts.env);
   const ext = process.platform === 'win32' ? '.ps1' : process.platform === 'darwin' ? '.command' : '.sh';
@@ -948,6 +949,7 @@ async function launchPiTerminalWindow(opts: {
     const winCmdLine = isCmdBin ? formatWinCmdCommandLine(opts.piBin, piArgs) : null;
     const psLines = [
       `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(title)}`,
+      `Write-Host ${psSingleQuote(arrivalBanner)}`,
       `Set-Location -LiteralPath ${psSingleQuote(resolvedCwd)} -ErrorAction Stop`,
       ...(pathPrefix ? [`$env:PATH = ${psSingleQuote(pathPrefix)} + ';' + $env:PATH`] : []),
       `$env:PI_COMMS_BROKER_DIR = ${psSingleQuote(opts.intercomDir)}`,
@@ -995,6 +997,7 @@ async function launchPiTerminalWindow(opts: {
     const scriptLines = [
       '#!/usr/bin/env bash',
       `printf '\\033]0;%s\\007' ${shellSingleQuote(title)}`,
+      `printf '%s\\n' ${shellSingleQuote(arrivalBanner)}`,
       `cd ${shellSingleQuote(resolvedCwd)} || exit 1`,
       ...envExports,
       `printf '%s' "$$" > ${shellSingleQuote(pidFilePath)}`,
@@ -1364,7 +1367,7 @@ async function runWakeLocked(
   if (!transcriptPath && !allowNoTranscript) {
     const lastLocation = saved.transcriptPath ? ` (last seen at ${saved.transcriptPath})` : '';
     throw new Error(
-      `TRANSCRIPT_NOT_FOUND: saved Pi transcript for "${saved.name || saved.sessionId}" (${saved.sessionId}) could not be verified on disk${lastLocation}. Use comms_pi({ action: "spawn", name: "${saved.name || 'pi-1'}", fresh: true }) to start a fresh Pi session.`,
+      `TRANSCRIPT_NOT_FOUND: saved Pi transcript for "${saved.name || saved.sessionId}" (${saved.sessionId}) could not be verified on disk${lastLocation}. Use comms_windows({ action: "spawn", runtime: "pi", name: "${saved.name || 'pi-1'}", fresh: true }) to start a fresh Pi session.`,
     );
   }
 

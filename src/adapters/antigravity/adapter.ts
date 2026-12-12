@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Asks, type AskItem } from '../../core/ask.ts';
 import { messageContextLines, peerActivity } from '../../core/communication-view.ts';
 import { modelView } from '../../core/model-view.ts';
@@ -52,7 +53,7 @@ import {
   resolveAgyStateDir,
   resolveBrokerEntryUrl,
 } from './paths.ts';
-import { formatPiManageResult, managePiPeer, validatePiManageInput } from './pi-launcher.ts';
+import { formatWindowManageResult, manageWindows, validateWindowManageInput } from './windows.ts';
 import { AgySessionStore, PeerRegistry, assertConversationId, writeAtomicPrivateJson } from './store.ts';
 
 export type HookNotification = {
@@ -704,6 +705,7 @@ export class AgyCommsAdapter {
       const now = Date.now();
       const registration: SessionRegistration = {
         name: this.currentName ?? convId,
+        runtime: 'agy',
         cwd: this.defaultCwd,
         model: 'antigravity',
         pid: process.pid,
@@ -1355,9 +1357,17 @@ export class AgyCommsAdapter {
       const ranked = all.map((id) => {
         const approval = known.find((p) => p.id === id);
         const session = live.find((p) => p.id === id);
+        const runtimeTag =
+          session?.runtime ??
+          (session?.model === 'antigravity' || this.registry.get(id)
+            ? 'agy'
+            : existsSync(join(this.stateDir, 'pi-peers', `${id}.json`))
+              ? 'pi'
+              : undefined);
         return {
           id,
           name: session?.name ?? this.peerNames.get(id) ?? approval?.name ?? id,
+          ...(runtimeTag ? { runtime: runtimeTag } : {}),
           approved: Boolean(approval),
           context: approval?.context ?? null,
           peerLabels: owner.peerLabels(id),
@@ -1958,7 +1968,7 @@ export class AgyCommsAdapter {
     };
   }
 
-  async toolPi(rawInput: Record<string, unknown> = {}): Promise<ToolResultEnvelope> {
+  async toolWindows(rawInput: Record<string, unknown> = {}): Promise<ToolResultEnvelope> {
     try {
       const convId = this.boundConvId;
       const startGen = this.generation;
@@ -1971,7 +1981,7 @@ export class AgyCommsAdapter {
       if (!this.registry.isEnabled(convId)) {
         throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
       }
-      const input = validatePiManageInput(rawInput);
+      const input = validateWindowManageInput(rawInput);
       const needsBroker = input.action === 'spawn' || input.action === 'wake';
       if (needsBroker) {
         await this.ensureConnection();
@@ -1994,24 +2004,41 @@ export class AgyCommsAdapter {
         this.client?.isConnected() && this.client.sessionId === convId && this.claimedConvIds.has(convId)
           ? this.client
           : undefined;
-      let res = await managePiPeer(input, {
+      const here = dirname(fileURLToPath(import.meta.url));
+      const cliCandidates = [
+        join(here, 'cli.js'),
+        join(here, 'cli.ts'),
+        join(here, '..', '..', '..', 'dist', 'antigravity', 'cli.js'),
+      ];
+      const cliPath = cliCandidates.find((p) => existsSync(p)) ?? join(here, 'cli.js');
+      let res = await manageWindows(input as unknown as Record<string, unknown>, {
+        defaultRuntime: 'agy',
         stateDir: this.stateDir,
         intercomDir,
         brokerUrl: this.brokerUrl,
         defaultCwd: this.defaultCwd,
         env: process.env,
         agyRegistry: this.registry,
-        ...(activeClient
-          ? { listOnlineSessions: () => activeClient.listSessions() }
-          : {}),
+        ...(activeClient ? { listOnlineSessions: () => activeClient.listSessions() } : {}),
+        agyDeps: {
+          cliPath,
+          ensurePluginInstalled: () => 'present',
+        },
       });
       if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
         throw new Error('CONTEXT_LOST');
       }
-      if (res.action === 'spawned' && res.peer?.id && isValidUuid(res.peer.id) && res.peer.id !== convId) {
-        const peerId = res.peer.id;
-        const peerName = res.peer.name ?? this.displayName(peerId);
-        if (peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
+      const peer =
+        res.peer && typeof res.peer === 'object' && !Array.isArray(res.peer)
+          ? (res.peer as { id?: unknown; name?: unknown; runtime?: unknown })
+          : undefined;
+      const peerId = typeof peer?.id === 'string' ? peer.id : undefined;
+      const peerName = typeof peer?.name === 'string' && peer.name.trim() ? peer.name.trim() : undefined;
+      const peerRuntime = peer?.runtime === 'pi' || res.runtime === 'pi' ? 'Pi' : 'Antigravity';
+      if (peerId && peerName && peerName !== peerId) {
+        this.peerNames.set(peerId, peerName);
+      }
+      if (res.action === 'spawned' && peerId && isValidUuid(peerId) && peerId !== convId) {
         if (!owner.approval(peerId)?.remembered) {
           try {
             await this.ensureConnection();
@@ -2026,13 +2053,13 @@ export class AgyCommsAdapter {
               client,
               peerId,
               'remembered',
-              'Auto-approved spawned Pi peer',
+              `Auto-approved spawned ${peerRuntime} peer`,
             );
             if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
               throw new Error('CONTEXT_LOST');
             }
             try {
-              owner.syncPairStatus(pairStatus, peerName);
+              owner.syncPairStatus(pairStatus, peerName ?? this.displayName(peerId));
             } catch (syncError) {
               this.quarantineHeldConnection(owner);
               this.emitState();
@@ -2056,7 +2083,10 @@ export class AgyCommsAdapter {
           }
         }
       }
-      const text = formatPiManageResult(res, (id) => owner.isApproved(id));
+      const text = formatWindowManageResult(res, (id) => owner.isApproved(id), {
+        host: 'agy',
+        selfId: convId,
+      });
       return {
         ok: true,
         data: res,
@@ -2069,15 +2099,17 @@ export class AgyCommsAdapter {
       const nextAction =
         code === 'PI_NOT_INSTALLED'
           ? 'Install Pi ("pi") and run "pi install npm:pi-comms", or set PI_COMMS_PI_BIN.'
-          : code === 'PEER_START_TIMEOUT'
-            ? 'Inspect or close any open timed-out Pi terminal window, confirm "pi install npm:pi-comms" is installed, and retry.'
-            : code === 'TRANSCRIPT_NOT_FOUND'
-              ? 'Run comms_pi({ action: "spawn", name: "<peer-name>", fresh: true }) to create a new Pi session.'
-              : code === 'STOP_FAILED'
-                ? 'Close the Pi terminal window manually or inspect running processes, then retry comms_pi({ action: "list" }).'
-                : code === 'BROKER_UNAVAILABLE'
-                  ? 'Wait for pi-comms to reconnect or run /pi-comms:comms-connect, then retry.'
-                  : nextActionFor(code, this.boundConvId);
+          : code === 'AGY_NOT_INSTALLED'
+            ? 'Install Antigravity CLI ("agy") and sign in with "agy login", or set PI_COMMS_AGY_BIN.'
+            : code === 'PEER_START_TIMEOUT'
+              ? 'Inspect or close any timed-out terminal window, verify the target CLI is installed, and retry.'
+              : code === 'TRANSCRIPT_NOT_FOUND'
+                ? 'Run comms_windows({ action: "spawn", runtime: "pi", name: "<peer-name>", fresh: true }) to create a new Pi session.'
+                : code === 'STOP_FAILED'
+                  ? 'Close the terminal window manually or inspect running processes, then retry comms_windows({ action: "list" }).'
+                  : code === 'BROKER_UNAVAILABLE'
+                    ? 'Wait for pi-comms to reconnect or run /pi-comms:comms-connect, then retry.'
+                    : nextActionFor(code, this.boundConvId);
       return {
         ok: false,
         error: { code, message, nextAction },
@@ -2085,6 +2117,10 @@ export class AgyCommsAdapter {
         text: `${message}\nNext action: ${nextAction}`,
       };
     }
+  }
+
+  async toolPi(rawInput: Record<string, unknown> = {}): Promise<ToolResultEnvelope> {
+    return this.toolWindows({ ...rawInput, runtime: 'pi' });
   }
 
   async stop(): Promise<void> {

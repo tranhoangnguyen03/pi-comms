@@ -16,7 +16,7 @@ import {
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
 import { Check } from 'typebox/value';
-import { AgyManageInput, formatAgyManageResult, validateAgyManageInput } from '../../src/adapters/pi/agy-bridge.ts';
+import { WindowManageInput, formatWindowManageResult, validateWindowManageInput } from '../../src/adapters/pi/agy-bridge.ts';
 import { IntercomClient } from '../../src/transport/broker/client.ts';
 import { createMessageReader, writeMessage } from '../../src/transport/broker/framing.ts';
 import {
@@ -72,10 +72,10 @@ after(async () => {
   rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
-test('AgyManageInput provider schemas stay flat and action validation is enforced', async () => {
+test('WindowManageInput provider schemas stay flat and action validation is enforced', async () => {
   const { convertTools } = await import('../../node_modules/@earendil-works/pi-ai/dist/api/google-shared.js');
   const { convertResponsesTools } = await import('../../node_modules/@earendil-works/pi-ai/dist/api/openai-responses-shared.js');
-  const toolSpec = [{ name: 'comms_agy', description: 'Manage AGY peers', parameters: AgyManageInput }];
+  const toolSpec = [{ name: 'comms_windows', description: 'Manage Pi and AGY windows', parameters: WindowManageInput }];
 
   for (const legacy of [false, true]) {
     const decl = convertTools(toolSpec, legacy)![0].functionDeclarations[0] as any;
@@ -88,14 +88,15 @@ test('AgyManageInput provider schemas stay flat and action validation is enforce
   }
   const openaiSchema = convertResponsesTools(toolSpec)[0].parameters as any;
   assert.deepEqual(openaiSchema.required, ['action']);
-  assert.ok(Check(AgyManageInput, { action: 'spawn', name: 'researcher' }));
+  assert.ok(Check(WindowManageInput, { action: 'spawn', name: 'researcher' }));
+  assert.ok(Check(WindowManageInput, { action: 'spawn', runtime: 'agy', name: 'researcher' }));
 
-  assert.throws(() => validateAgyManageInput({ action: 'wake' }), /INVALID_INPUT.*requires "target"/);
-  assert.throws(() => validateAgyManageInput({ action: 'stop' }), /INVALID_INPUT.*requires "target" or all/);
-  assert.throws(() => validateAgyManageInput({ action: 'stop', target: 'a', all: true }), /INVALID_INPUT.*not both/);
+  assert.throws(() => validateWindowManageInput({ action: 'wake' }), /INVALID_INPUT.*requires "target"/);
+  assert.throws(() => validateWindowManageInput({ action: 'stop' }), /INVALID_INPUT.*requires "target" or all/);
+  assert.throws(() => validateWindowManageInput({ action: 'stop', target: 'a', all: true }), /INVALID_INPUT.*not both/);
 });
 
-test('extension comms_agy tool delegates lifecycle commands, forwards broker dir/cwd, and maps errors', async () => {
+test('extension comms_windows tool delegates lifecycle commands, forwards broker dir/cwd, and maps errors', async () => {
   const fakeCliPath = join(root, 'fake-agy-cli.mjs');
   const logPath = join(root, 'cli-calls.jsonl');
   const peerId = '11111111-2222-4333-8444-555555555555';
@@ -110,7 +111,10 @@ appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({
   brokerDir: process.env.PI_COMMS_BROKER_DIR,
 }) + '\\n');
 
-const cmd = args[0];
+const cmd = args[0] === 'windows' ? args[1] : args[0];
+const rtArg = args.find((a) => a.startsWith('--runtime='))?.split('=')[1];
+const defRtArg = args.find((a) => a.startsWith('--default-runtime='))?.split('=')[1];
+const runtime = rtArg || (cmd === 'spawn' ? (defRtArg || 'pi') : undefined);
 if (cmd === 'spawn' && args.some((a) => a === '--name=broken')) {
   console.log(JSON.stringify({ ok: false, error: { code: 'AGY_NOT_INSTALLED', message: 'AGY_NOT_INSTALLED: missing agy' } }));
   process.exit(1);
@@ -121,27 +125,31 @@ if (cmd === 'wake' && args.some((a) => a === '--target=slow')) {
   console.log(JSON.stringify({
     ok: true,
     action: 'spawned',
-    pluginState: 'installed',
-    peer: { id: ${JSON.stringify(peerId)}, name: 'researcher', cwd: process.cwd(), status: 'online', managed: true },
+    runtime,
+    pluginState: runtime === 'agy' ? 'installed' : undefined,
+    peer: { id: ${JSON.stringify(peerId)}, name: 'researcher', runtime, cwd: process.cwd(), status: 'online', managed: true },
   }));
-} else if (cmd === 'status') {
+} else if (cmd === 'list' || cmd === 'status') {
   console.log(JSON.stringify({
     ok: true,
+    action: 'listed',
+    ...(runtime ? { runtime } : {}),
     brokerOnline: true,
-    peers: [{ id: ${JSON.stringify(peerId)}, name: 'researcher', cwd: process.cwd(), status: 'offline', managed: false }],
+    peers: [{ id: ${JSON.stringify(peerId)}, name: 'researcher', runtime: 'agy', cwd: process.cwd(), status: 'offline', managed: false }],
   }));
 } else if (cmd === 'wake') {
   console.log(JSON.stringify({
     ok: true,
     action: 'woken',
+    runtime: runtime || 'agy',
     pluginState: 'present',
-    peer: { id: ${JSON.stringify(peerId)}, name: 'researcher', cwd: process.cwd(), status: 'online', managed: true },
+    peer: { id: ${JSON.stringify(peerId)}, name: 'researcher', runtime: runtime || 'agy', cwd: process.cwd(), status: 'online', managed: true },
   }));
 } else if (cmd === 'stop') {
   console.log(JSON.stringify({
     ok: true,
     action: 'stopped',
-    stopped: [{ launchId: 'l1', id: ${JSON.stringify(peerId)}, name: 'researcher', forcedKill: false }],
+    stopped: [{ launchId: 'l1', id: ${JSON.stringify(peerId)}, name: 'researcher', runtime: runtime || 'agy', forcedKill: false }],
   }));
 }
 `,
@@ -184,37 +192,40 @@ if (cmd === 'wake' && args.some((a) => a === '--target=slow')) {
   await runtime.session.bindExtensions({ mode: 'print' });
 
   const runner = runtime.session.extensionRunner!;
-  const def = runner.getToolDefinition('comms_agy');
-  assert.ok(def, 'comms_agy tool must be registered on Pi extension');
+  const def = runner.getToolDefinition('comms_windows');
+  assert.ok(def, 'comms_windows tool must be registered on Pi extension');
+  assert.equal(runner.getToolDefinition('comms_agy'), undefined, 'legacy comms_agy must not be advertised');
+  assert.equal(runner.getToolDefinition('comms_peer'), undefined, 'draft comms_peer must not be advertised');
 
   const execTool = async (input: unknown, signal?: AbortSignal) =>
     def.execute(randomUUID(), input, signal, undefined, runner.createToolContext(randomUUID(), signal));
 
   try {
-    const spawnRes: any = await execTool({ action: 'spawn', name: 'researcher' });
+    const spawnRes: any = await execTool({ action: 'spawn', runtime: 'agy', name: 'researcher' });
     assert.equal(spawnRes.details.ok, true);
     assert.equal(spawnRes.details.data.action, 'spawned');
     assert.equal(spawnRes.details.data.autoApproved, false);
     assert.match(String(spawnRes.details.data.autoApproveError), /TARGET_UNAVAILABLE/);
-    assert.match(spawnRes.content[0].text, /Opened visible Antigravity peer window: researcher/);
+    assert.match(spawnRes.content[0].text, /Opened visible Antigravity window: researcher/);
     assert.match(spawnRes.content[0].text, /Installed Antigravity pi-comms plugin automatically/);
     assert.match(spawnRes.content[0].text, /--dangerously-skip-permissions/);
     assert.match(spawnRes.content[0].text, /Auto-approval did not complete/);
 
     const listRes: any = await execTool({ action: 'list' });
     assert.equal(listRes.details.ok, true);
+    assert.match(listRes.content[0].text, /\[Antigravity\] researcher/);
     assert.match(listRes.content[0].text, /saved offline/);
-    assert.match(listRes.content[0].text, /comms_agy\(\{ action: "wake"/);
+    assert.match(listRes.content[0].text, /comms_windows\(\{ action: "wake"/);
 
     const wakeRes: any = await execTool({ action: 'wake', target: 'researcher', askPermissions: true });
     assert.equal(wakeRes.details.ok, true);
-    assert.match(wakeRes.content[0].text, /Woke visible Antigravity peer window: researcher/);
+    assert.match(wakeRes.content[0].text, /Woke visible Antigravity window: researcher/);
 
     const stopRes: any = await execTool({ action: 'stop', target: 'researcher' });
     assert.equal(stopRes.details.ok, true);
-    assert.match(stopRes.content[0].text, /Stopped researcher/);
+    assert.match(stopRes.content[0].text, /Stopped \[Antigravity\] researcher/);
 
-    const errRes: any = await execTool({ action: 'spawn', name: 'broken' });
+    const errRes: any = await execTool({ action: 'spawn', runtime: 'agy', name: 'broken' });
     assert.equal(errRes.details.ok, false);
     assert.equal(errRes.details.error.code, 'AGY_NOT_INSTALLED');
     assert.match(errRes.details.error.nextAction, /agy login/);
@@ -240,20 +251,20 @@ if (cmd === 'wake' && args.some((a) => a === '--target=slow')) {
       .split('\n')
       .map((l) => JSON.parse(l));
     assert.equal(calls.length, callsBeforePreAbort, 'pre-aborted signal must not spawn CLI');
-    assert.deepEqual(calls[0].args, ['spawn', '--name=researcher', `--cwd=${sessionWorkDir}`, '--json']);
+    assert.deepEqual(calls[0].args, ['windows', 'spawn', '--default-runtime=pi', '--runtime=agy', '--name=researcher', `--cwd=${sessionWorkDir}`, '--json']);
     assert.equal(calls[0].cwd, realpathSync(sessionWorkDir));
     assert.equal(calls[0].brokerDir, join(root, 'comms'));
-    assert.deepEqual(calls[1].args, ['status', '--json']);
-    assert.deepEqual(calls[2].args, ['wake', '--target=researcher', '--ask-permissions', '--json']);
-    assert.deepEqual(calls[3].args, ['stop', '--target=researcher', '--json']);
-    assert.deepEqual(calls[6].args, ['stop', '--target=--all', '--json']);
+    assert.deepEqual(calls[1].args, ['windows', 'list', '--json']);
+    assert.deepEqual(calls[2].args, ['windows', 'wake', '--target=researcher', '--ask-permissions', '--json']);
+    assert.deepEqual(calls[3].args, ['windows', 'stop', '--target=researcher', '--json']);
+    assert.deepEqual(calls[6].args, ['windows', 'stop', '--target=--all', '--json']);
   } finally {
     await runtime.session.abort();
     await runtime.dispose();
   }
 });
 
-test('comms_agy auto-approves strictly brand-new spawned AGY peers against real broker and never wake or already_online', async (t) => {
+test('comms_windows auto-approves strictly brand-new spawned AGY peers against real broker and never wake or already_online', async (t) => {
   const spawnAgyId = randomUUID();
   const existingAgyId = randomUUID();
   const upgradeAgyId = randomUUID();
@@ -263,37 +274,41 @@ test('comms_agy auto-approves strictly brand-new spawned AGY peers against real 
   writeFileSync(
     fakeCli2Path,
     `const args = process.argv.slice(2);
-const cmd = args[0];
+const cmd = args[0] === 'windows' ? args[1] : args[0];
 if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
   console.log(JSON.stringify({
     ok: true,
     action: 'spawned',
+    runtime: 'agy',
     pluginState: 'present',
     permissionMode: 'autonomous',
-    peer: { id: ${JSON.stringify(spawnAgyId)}, name: 'auto-agy', cwd: process.cwd(), status: 'online', managed: true },
+    peer: { id: ${JSON.stringify(spawnAgyId)}, name: 'auto-agy', runtime: 'agy', cwd: process.cwd(), status: 'online', managed: true },
   }));
 } else if (cmd === 'spawn' && args.some((a) => a === '--name=upgrade-agy')) {
   console.log(JSON.stringify({
     ok: true,
     action: 'spawned',
+    runtime: 'agy',
     pluginState: 'present',
     permissionMode: 'autonomous',
-    peer: { id: ${JSON.stringify(upgradeAgyId)}, name: 'upgrade-agy', cwd: process.cwd(), status: 'online', managed: true },
+    peer: { id: ${JSON.stringify(upgradeAgyId)}, name: 'upgrade-agy', runtime: 'agy', cwd: process.cwd(), status: 'online', managed: true },
   }));
 } else if (cmd === 'wake' && args.some((a) => a === '--target=existing-agy')) {
   console.log(JSON.stringify({
     ok: true,
     action: 'woken',
+    runtime: 'agy',
     pluginState: 'present',
     permissionMode: 'autonomous',
-    peer: { id: ${JSON.stringify(existingAgyId)}, name: 'existing-agy', cwd: process.cwd(), status: 'online', managed: true },
+    peer: { id: ${JSON.stringify(existingAgyId)}, name: 'existing-agy', runtime: 'agy', cwd: process.cwd(), status: 'online', managed: true },
   }));
 } else if (cmd === 'spawn' && args.some((a) => a === '--name=existing-agy')) {
   console.log(JSON.stringify({
     ok: true,
     action: 'already_online',
+    runtime: 'agy',
     pluginState: 'present',
-    peer: { id: ${JSON.stringify(existingAgyId)}, name: 'existing-agy', cwd: process.cwd(), status: 'online', managed: false },
+    peer: { id: ${JSON.stringify(existingAgyId)}, name: 'existing-agy', runtime: 'agy', cwd: process.cwd(), status: 'online', managed: false },
   }));
 } else {
   console.log(JSON.stringify({ ok: false, error: { code: 'INVALID_INPUT', message: 'unexpected args: ' + args.join(' ') } }));
@@ -402,7 +417,7 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
   });
 
   const runner2 = runtime2.session.extensionRunner!;
-  const agyDef = runner2.getToolDefinition('comms_agy')!;
+  const agyDef = runner2.getToolDefinition('comms_windows')!;
   const msgDef = runner2.getToolDefinition('comms_message')!;
   const peersDef = runner2.getToolDefinition('comms_peers')!;
   const execAgy = async (input: unknown) =>
@@ -412,7 +427,7 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
   const execPeers = async (input: unknown) =>
     peersDef.execute(randomUUID(), input, undefined, undefined, runner2.createToolContext(randomUUID()));
 
-  const spawnRes: any = await execAgy({ action: 'spawn', name: 'auto-agy' });
+  const spawnRes: any = await execAgy({ action: 'spawn', runtime: 'agy', name: 'auto-agy' });
   assert.equal(spawnRes.details.ok, true);
   assert.equal(spawnRes.details.data.action, 'spawned');
   assert.equal(spawnRes.details.data.autoApproved, true);
@@ -465,15 +480,16 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
   assert.equal(blockedOnlineMsg.details.ok, false);
   assert.equal(blockedOnlineMsg.details.error.code, 'CONTACT_APPROVAL_REQUIRED');
 
-  const dupWarn = formatAgyManageResult({
+  const dupWarn = formatWindowManageResult({
     action: 'spawned',
+    runtime: 'agy',
     autoApproved: true,
     duplicateOnlineName: true,
-    peer: { id: spawnAgyId, name: 'auto-agy', cwd: sessionWorkDir, status: 'online' },
+    peer: { id: spawnAgyId, name: 'auto-agy', runtime: 'agy', cwd: sessionWorkDir, status: 'online' },
   });
   assert.match(dupWarn, /another online peer also uses "auto-agy"; address this peer by UUID/);
 
-  // Session-only pre-approval upgrades to remembered on fresh `comms_agy` spawn.
+  // Session-only pre-approval upgrades to remembered on fresh `comms_windows` spawn.
   await upgradeAgyClient.decidePair(selfId, 'session', 'Temp session pre-approval');
   const waitDeadline = Date.now() + 3000;
   let sawSessionApproval = false;
@@ -487,7 +503,7 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
   }
   assert.equal(sawSessionApproval, true, 'runtime2 must observe session-only approval before spawn');
 
-  const upgradeSpawnRes: any = await execAgy({ action: 'spawn', name: 'upgrade-agy' });
+  const upgradeSpawnRes: any = await execAgy({ action: 'spawn', runtime: 'agy', name: 'upgrade-agy' });
   assert.equal(upgradeSpawnRes.details.ok, true);
   assert.equal(upgradeSpawnRes.details.data.action, 'spawned');
   assert.equal(upgradeSpawnRes.details.data.autoApproved, true);
@@ -500,14 +516,15 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
         ((p.a === selfId && p.b === upgradeAgyId) || (p.b === selfId && p.a === upgradeAgyId)) &&
         p.context === 'Auto-approved spawned Antigravity peer',
     ),
-    'session-only approval must upgrade to remembered on fresh comms_agy spawn',
+    'session-only approval must upgrade to remembered on fresh comms_windows spawn',
   );
 
-  // `formatAgyManageResult` renders accurate headless (!hasUI) and recovery-hold guidance.
-  const headlessText = formatAgyManageResult(
+  // `formatWindowManageResult` renders accurate headless (!hasUI) and recovery-hold guidance.
+  const headlessText = formatWindowManageResult(
     {
       action: 'woken',
-      peer: { id: existingAgyId, name: 'existing-agy', cwd: sessionWorkDir, status: 'online' },
+      runtime: 'agy',
+      peer: { id: existingAgyId, name: 'existing-agy', runtime: 'agy', cwd: sessionWorkDir, status: 'online' },
     },
     undefined,
     { hasUI: false, selfId },
@@ -521,12 +538,13 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
     'headless hint must never point AGY at its own UUID',
   );
 
-  const failedUpgradeSessionText = formatAgyManageResult(
+  const failedUpgradeSessionText = formatWindowManageResult(
     {
       action: 'spawned',
+      runtime: 'agy',
       autoApproved: false,
       autoApproveError: 'TIMEOUT',
-      peer: { id: spawnAgyId, name: 'auto-agy', cwd: sessionWorkDir, status: 'online' },
+      peer: { id: spawnAgyId, name: 'auto-agy', runtime: 'agy', cwd: sessionWorkDir, status: 'online' },
     },
     () => true,
     { hasUI: false, selfId },
@@ -535,12 +553,13 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
   assert.match(failedUpgradeSessionText, /restart persistence could not be verified/);
   assert.doesNotMatch(failedUpgradeSessionText, /this session only/i);
 
-  const heldSpawnText = formatAgyManageResult(
+  const heldSpawnText = formatWindowManageResult(
     {
       action: 'spawned',
+      runtime: 'agy',
       autoApproved: false,
       autoApproveError: 'RECOVERY_BLOCKED: corrupt log',
-      peer: { id: spawnAgyId, name: 'auto-agy', cwd: sessionWorkDir, status: 'online' },
+      peer: { id: spawnAgyId, name: 'auto-agy', runtime: 'agy', cwd: sessionWorkDir, status: 'online' },
     },
     undefined,
     { hasUI: false, holdReason: 'corrupt log', selfId },
@@ -718,7 +737,7 @@ console.log(JSON.stringify({
 
     const sessionAId = raceRuntime.session.sessionId;
     const raceRunner = raceRuntime.session.extensionRunner!;
-    const raceAgyDef = raceRunner.getToolDefinition('comms_agy')!;
+    const raceAgyDef = raceRunner.getToolDefinition('comms_windows')!;
 
     // Wait for session A's initial socket, start comms_agy while sockA is healthy, then drop sockA and release fake CLI.
     const deadlineSock = Date.now() + 3000;
@@ -782,5 +801,144 @@ console.log(JSON.stringify({
     if (prevCli === undefined) delete process.env.PI_COMMS_AGY_CLI_OVERRIDE;
     else process.env.PI_COMMS_AGY_CLI_OVERRIDE = prevCli;
     rmSync(raceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('comms_windows supports Pi -> Pi default spawn with auto-approval and comms_peers runtime badges', async (t) => {
+  const childPiId = randomUUID();
+  const brokerUrl = pathToFileURL(join(repoRoot, 'dist/transport/broker/broker.js'));
+  const fakeCliPath = join(root, `fake-peer-pi-cli-${randomUUID()}.mjs`);
+  const logPath = join(root, `fake-peer-pi-calls-${randomUUID()}.jsonl`);
+  writeFileSync(
+    fakeCliPath,
+    `import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args }) + '\\n');
+if (args[0] === 'windows' && args[1] === 'spawn') {
+  console.log(JSON.stringify({
+    ok: true,
+    action: 'spawned',
+    runtime: 'pi',
+    peer: { id: ${JSON.stringify(childPiId)}, name: 'pi-worker', runtime: 'pi', cwd: process.cwd(), status: 'online', managed: true }
+  }));
+} else if (args[0] === 'windows' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, action: 'listed', runtime: 'pi', brokerOnline: true, peers: [] }));
+} else {
+  console.log(JSON.stringify({ ok: false, error: { code: 'INVALID_INPUT', message: 'unexpected: ' + args.join(' ') } }));
+  process.exit(1);
+}
+`,
+    'utf8',
+  );
+  const prevCli = process.env.PI_COMMS_AGY_CLI_OVERRIDE;
+  process.env.PI_COMMS_AGY_CLI_OVERRIDE = fakeCliPath;
+
+  const childPiClient = new IntercomClient();
+  await connect(
+    childPiId,
+    {
+      name: 'pi-worker',
+      runtime: 'pi',
+      cwd: sessionWorkDir,
+      model: 'pi',
+      pid: process.pid,
+      startedAt: Date.now(),
+      lastActivity: Date.now(),
+      runtimeId: randomUUID(),
+      pairConsentV1: true,
+      durableMailboxV1: true,
+    },
+    childPiClient,
+    brokerUrl,
+  );
+  t.after(async () => {
+    if (prevCli === undefined) delete process.env.PI_COMMS_AGY_CLI_OVERRIDE;
+    else process.env.PI_COMMS_AGY_CLI_OVERRIDE = prevCli;
+    await childPiClient.disconnect().catch(() => {});
+  });
+
+  const fauxPeer = fauxProvider({ provider: 'comms-peer-pi-fixture' });
+  fauxPeer.setResponses([async () => fauxAssistantMessage('ok')]);
+  const modelsPeer = await ModelRuntime.create({ authPath: join(root, 'auth-peer.json'), modelsPath: null, refreshOnCreate: false });
+  modelsPeer.registerNativeProvider(fauxPeer.provider);
+
+  const managerPeer = SessionManager.create(sessionWorkDir, join(root, 'sessions-peer'));
+  const factoryPeer = async ({ cwd, agentDir, sessionManager, sessionStartEvent }: any) => {
+    const services = await createAgentSessionServices({
+      cwd,
+      agentDir,
+      modelRuntime: modelsPeer,
+      settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
+      resourceLoaderOptions: {
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+        additionalExtensionPaths: [extensionPath],
+      },
+    });
+    const created = await createAgentSessionFromServices({
+      services,
+      sessionManager,
+      sessionStartEvent,
+      model: fauxPeer.getModel(),
+      noTools: 'builtin',
+    });
+    return { ...created, services, diagnostics: [] };
+  };
+
+  const runtime = await createAgentSessionRuntime(factoryPeer, {
+    cwd: sessionWorkDir,
+    agentDir: root,
+    sessionManager: managerPeer,
+  });
+  await runtime.session.bindExtensions({ mode: 'print' });
+  try {
+    const runner = runtime.session.extensionRunner!;
+    const tool = runner.getToolDefinition('comms_windows');
+    assert.ok(tool, 'comms_windows tool must be registered on Pi');
+
+    // Omitting runtime on Pi defaults to "pi" via --default-runtime=pi.
+    const res: any = await tool.execute(randomUUID(), { action: 'spawn', name: 'pi-worker' }, undefined, undefined, runner.createToolContext(randomUUID()));
+    assert.equal(res.details.ok, true, JSON.stringify(res.details));
+    assert.equal(res.details.data.runtime, 'pi');
+    assert.equal(res.details.data.action, 'spawned');
+    assert.equal(res.details.data.autoApproved, true);
+    assert.equal(res.details.data.peer.id, childPiId);
+    assert.match(res.content[0].text, /Opened visible Pi window: pi-worker/);
+
+    const listRes: any = await tool.execute(randomUUID(), { runtime: 'pi', action: 'list' }, undefined, undefined, runner.createToolContext(randomUUID()));
+    assert.equal(listRes.details.ok, true);
+    assert.equal(listRes.details.data.runtime, 'pi');
+
+    const peersTool = runner.getToolDefinition('comms_peers')!;
+    const peersRes: any = await peersTool.execute(randomUUID(), {}, undefined, undefined, runner.createToolContext(randomUUID()));
+    assert.equal(peersRes.details.ok, true);
+    const workerItem = peersRes.details.data.items.find((p: any) => p.id === childPiId);
+    assert.equal(workerItem?.runtime, 'pi');
+    assert.match(peersRes.content[0].text, /\[Pi\]/);
+
+    const calls = readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(calls[0].args[0], 'windows');
+    assert.equal(calls[0].args[1], 'spawn');
+    assert.ok(calls[0].args.includes('--default-runtime=pi'));
+    assert.deepEqual(calls[1].args, ['windows', 'list', '--runtime=pi', '--json']);
+
+    // Verify /comms exposes subcommand completions and /comms window opens interactive selection.
+    const commsCmd = runner.getCommand('comms');
+    assert.ok(commsCmd, '/comms command must be registered');
+    const completions = commsCmd.getArgumentCompletions?.('w');
+    assert.ok(Array.isArray(completions) && completions.some((c: any) => c.value === 'windows'));
+    const notifications: string[] = [];
+    await commsCmd.handler('bogus', {
+      cwd: sessionWorkDir,
+      hasUI: false,
+      ui: { notify: (msg: string) => notifications.push(msg) },
+    } as any);
+    assert.match(notifications.at(-1) ?? '', /Unknown \/comms action/);
+  } finally {
+    await runtime.session.abort();
+    await runtime.dispose();
   }
 });

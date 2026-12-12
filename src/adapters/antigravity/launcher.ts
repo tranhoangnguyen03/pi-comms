@@ -1454,7 +1454,8 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
   const resolvedCwd = resolve(opts.cwd);
   const canonicalCwd = realpathOrResolve(resolvedCwd);
   const label = opts.name || opts.resumeId?.slice(0, 8) || 'peer';
-  const title = `pi-comms: ${label}`;
+  const title = `${label} (Antigravity) · pi-comms`;
+  const arrivalBanner = `[pi-comms] ${label} (Antigravity) · Workspace: ${canonicalCwd} · Waiting for first task from Main (type here anytime to steer).`;
   const home = getHomeDir(opts.env);
   const nodeBin = resolveNodeExecutable(opts.env);
   const ext = process.platform === 'win32' ? '.ps1' : process.platform === 'darwin' ? '.command' : '.sh';
@@ -1498,6 +1499,7 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
   if (process.platform === 'win32') {
     const psLines = [
       `$Host.UI.RawUI.WindowTitle = ${psSingleQuote(title)}`,
+      `Write-Host ${psSingleQuote(arrivalBanner)}`,
       `Set-Location -LiteralPath ${psSingleQuote(canonicalCwd)}`,
       ...(pathPrefix ? [`$env:PATH = ${psSingleQuote(pathPrefix)} + ';' + $env:PATH`] : []),
       `$env:PI_COMMS_BROKER_DIR = ${psSingleQuote(opts.intercomDir)}`,
@@ -1543,6 +1545,7 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
     const scriptLines = [
       '#!/usr/bin/env bash',
       `printf '\\033]0;%s\\007' ${shellSingleQuote(title)}`,
+      `printf '%s\\n' ${shellSingleQuote(arrivalBanner)}`,
       `cd ${shellSingleQuote(canonicalCwd)} || exit 1`,
       ...envExports,
       `exec ${shellSingleQuote(nodeBin)} ${cliArgs.map(shellSingleQuote).join(' ')}`,
@@ -1981,7 +1984,11 @@ async function launchAndAwaitWake(opts: {
 /**
  * Runs `pi-comms-agy spawn` — ensures plugin install, reuses an online peer in the same workspace or opens a new window.
  */
-export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+export async function runAgySpawn(
+  argv: string[],
+  deps: LauncherDeps,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ payload: Record<string, unknown>; json: boolean }> {
   const opts = parseSpawnArgs(argv);
   const agyBin = verifyAgyBinary(env);
   const pluginState = deps.ensurePluginInstalled(env);
@@ -2123,13 +2130,22 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
       peer: peerItem,
     };
   }, Math.max(65_000, opts.timeoutMs + 5_000));
-  printSpawnResult(payload, opts.json);
+  return { payload, json: opts.json };
+}
+
+export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const { payload, json } = await runAgySpawn(argv, deps, env);
+  printSpawnResult(payload, json);
 }
 
 /**
  * Runs `pi-comms-agy wake` — reopens an existing saved peer conversation in a visible terminal window.
  */
-export async function cmdWake(argv: string[], deps: LauncherDeps, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+export async function runAgyWake(
+  argv: string[],
+  deps: LauncherDeps,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ payload: Record<string, unknown>; json: boolean }> {
   const opts = parseWakeArgs(argv);
   const agyBin = verifyAgyBinary(env);
   const pluginState = deps.ensurePluginInstalled(env);
@@ -2233,13 +2249,21 @@ export async function cmdWake(argv: string[], deps: LauncherDeps, env: NodeJS.Pr
       managedInstances,
     });
   }, Math.max(65_000, opts.timeoutMs + 5_000));
-  printSpawnResult(payload, opts.json);
+  return { payload, json: opts.json };
+}
+
+export async function cmdWake(argv: string[], deps: LauncherDeps, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const { payload, json } = await runAgyWake(argv, deps, env);
+  printSpawnResult(payload, json);
 }
 
 /**
  * Runs `pi-comms-agy status` — reads live broker status (without starting broker) + saved registry + managed PIDs.
  */
-export async function cmdStatus(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<void> {
+export async function runAgyStatus(
+  argv: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ payload: { ok: true; brokerOnline: boolean; peers: AgyPeerStatusItem[] }; json: boolean }> {
   const opts = parseStatusArgs(argv);
   const stateDir = resolveAgyStateDir(env);
   const brokerEntryUrl = resolveBrokerEntryUrl(import.meta.url);
@@ -2271,14 +2295,18 @@ export async function cmdStatus(argv: string[], env: NodeJS.ProcessEnv = process
 
   for (const peer of savedPeers) {
     if (!peer.enabled || seenIds.has(peer.conversationId)) continue;
+    const managed = managedByConvId.get(peer.conversationId);
+    if (managed) matchedLaunchIds.add(managed.launchId);
     seenIds.add(peer.conversationId);
     items.push({
       id: peer.conversationId,
-      ...(peer.name ? { name: peer.name } : {}),
-      ...(peer.cwd ? { cwd: peer.cwd } : {}),
+      ...(peer.name ? { name: peer.name } : managed?.name ? { name: managed.name } : {}),
+      ...(peer.cwd ? { cwd: peer.cwd } : managed?.cwd ? { cwd: managed.cwd } : {}),
       status: 'offline',
-      managed: false,
-      updatedAt: peer.updatedAt,
+      managed: Boolean(managed),
+      ...(managed ? { launchId: managed.launchId } : {}),
+      ...(managed?.agyPid ? { agyPid: managed.agyPid } : {}),
+      updatedAt: managed?.updatedAt ?? peer.updatedAt,
     });
   }
 
@@ -2296,8 +2324,14 @@ export async function cmdStatus(argv: string[], env: NodeJS.ProcessEnv = process
     });
   }
 
-  const payload = { ok: true, brokerOnline, peers: items };
-  if (opts.json) {
+  const payload = { ok: true as const, brokerOnline, peers: items };
+  return { payload, json: opts.json };
+}
+
+export async function cmdStatus(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const { payload, json } = await runAgyStatus(argv, env);
+  const { brokerOnline, peers: items } = payload;
+  if (json) {
     console.log(JSON.stringify(payload, null, 2));
     return;
   }
@@ -2472,7 +2506,13 @@ async function stopSingleInstance(stateDir: string, inst: ManagedInstanceRecord)
 /**
  * Runs `pi-comms-agy stop` — cleanly stops managed Antigravity peer windows and removes tracking files.
  */
-export async function cmdStop(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<void> {
+export async function runAgyStop(
+  argv: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{
+  payload: { ok: true; action: 'stopped'; stopped: Array<{ launchId: string; id?: string; name?: string; forcedKill?: boolean }> };
+  json: boolean;
+}> {
   const opts = parseStopArgs(argv);
   const stateDir = resolveAgyStateDir(env);
   const instances = pruneStaleInstances(stateDir);
@@ -2543,8 +2583,14 @@ export async function cmdStop(argv: string[], env: NodeJS.ProcessEnv = process.e
     stopped.push(await stopSingleInstance(stateDir, inst));
   }
 
-  const payload = { ok: true, action: 'stopped' as const, stopped };
-  if (opts.json) {
+  const payload = { ok: true as const, action: 'stopped' as const, stopped };
+  return { payload, json: opts.json };
+}
+
+export async function cmdStop(argv: string[], env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const { payload, json } = await runAgyStop(argv, env);
+  const { stopped } = payload;
+  if (json) {
     console.log(JSON.stringify(payload, null, 2));
     return;
   }

@@ -1005,7 +1005,7 @@ test('mcp.js leaves caller PI_COMMS_AGY_RUN_DIR files untouched and responds ove
   await waitFor(() => responses.has(2), 4000, 'mcp tools/list');
   assert.deepEqual(
     responses.get(2).result.tools.map((tool: { name: string }) => tool.name),
-    ['comms_peers', 'comms_message', 'comms_ask', 'comms_inspect', 'comms_status', 'comms_pi'],
+    ['comms_peers', 'comms_message', 'comms_ask', 'comms_inspect', 'comms_status', 'comms_windows'],
   );
 
   mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
@@ -1013,6 +1013,8 @@ test('mcp.js leaves caller PI_COMMS_AGY_RUN_DIR files untouched and responds ove
   assert.equal(responses.get(3).result.isError, false);
   const statusParsed = JSON.parse(responses.get(3).result.content[0].text);
   assert.equal(statusParsed.connected, false);
+  assert.equal(responses.get(3).result.structuredContent.ok, true);
+  assert.equal(responses.get(3).result.structuredContent.data.connected, false);
 
   mcpProc.stdin.end();
   const exitCode = await new Promise<number | null>((resolveExit) => mcpProc.on('exit', resolveExit));
@@ -2572,7 +2574,7 @@ test('AgyCommsAdapter toolPi list/stop works offline after opt-in without spawni
 
   const stopOffline = await adapter.toolPi({ action: 'stop', all: true });
   assert.equal(stopOffline.ok, true);
-  assert.match(stopOffline.text, /No running managed Pi peers/);
+  assert.match(stopOffline.text, /No running managed Pi windows/);
   assert.equal(existsSync(join(isoRoot, 'broker.pid')), false, 'stop all offline must not spawn a broker');
 });
 
@@ -2680,4 +2682,78 @@ test('launch claim survives initial ensureConnection failure and connects cleanl
   assert.equal(existsSync(claimPath2), true);
   assert.equal(JSON.parse(readFileSync(claimPath2, 'utf8')).conversationId, convId2);
   assert.equal(new PeerRegistry(isoState2).isEnabled(convId2), true);
+});
+
+test('comms_windows supports AGY -> AGY default spawn with auto-approval, unified list, and rejects invalid runtime', async (t) => {
+  const stateDir = join(root, `agy-peer-state-${randomUUID()}`);
+  const bossConvId = randomUUID();
+  const childPeer = await connectPiPeer('child-agy');
+  const childAgyId = childPeer.id;
+  const fakeCliPath = join(root, `fake-agy-peer-cli-${randomUUID()}.mjs`);
+  writeFileSync(
+    fakeCliPath,
+    `const args = process.argv.slice(2);
+if (args[0] === 'spawn') {
+  console.log(JSON.stringify({
+    ok: true,
+    action: 'spawned',
+    peer: { id: ${JSON.stringify(childAgyId)}, name: 'child-agy', cwd: process.cwd(), status: 'online', managed: true }
+  }));
+} else if (args[0] === 'status') {
+  console.log(JSON.stringify({ ok: true, brokerOnline: true, peers: [{ id: ${JSON.stringify(childAgyId)}, name: 'child-agy', cwd: process.cwd(), status: 'online', managed: true }] }));
+} else {
+  console.log(JSON.stringify({ ok: false, error: { code: 'INVALID_INPUT', message: 'unexpected: ' + args.join(' ') } }));
+  process.exit(1);
+}
+`,
+    'utf8',
+  );
+  const prevCli = process.env.PI_COMMS_AGY_CLI_OVERRIDE;
+  process.env.PI_COMMS_AGY_CLI_OVERRIDE = fakeCliPath;
+
+  const adapter = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ id: bossConvId, title: 'boss-agy', cwd: repoRoot }),
+  });
+  t.after(async () => {
+    if (prevCli === undefined) delete process.env.PI_COMMS_AGY_CLI_OVERRIDE;
+    else process.env.PI_COMMS_AGY_CLI_OVERRIDE = prevCli;
+    await adapter.stop().catch(() => {});
+    await childPeer.client.disconnect().catch(() => {});
+  });
+
+  await adapter.handleHookEvent({ hookEventName: 'SessionStart', conversationId: bossConvId, cwd: repoRoot });
+  await adapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: bossConvId, cwd: repoRoot, explicitConnect: true });
+  await adapter.receiveLiveCredentials({ conversationId: bossConvId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-peer' });
+  await waitFor(() => adapter.getStatus().connected === true, 5000, 'boss agy connected');
+
+  const badRuntime = await adapter.toolWindows({ runtime: 'other', action: 'list' });
+  assert.equal(badRuntime.ok, false);
+  assert.equal(badRuntime.error?.code, 'INVALID_INPUT');
+
+  // Omitting runtime on AGY spawn defaults to "agy".
+  const spawned = await adapter.toolWindows({ action: 'spawn', name: 'child-agy' });
+  assert.equal(spawned.ok, true, spawned.text);
+  const data = spawned.data as Record<string, unknown>;
+  assert.equal(data.runtime, 'agy');
+  assert.equal(data.action, 'spawned');
+  assert.equal(data.autoApproved, true);
+  assert.equal((data.peer as { id: string; runtime?: string }).id, childAgyId);
+  assert.equal((data.peer as { id: string; runtime?: string }).runtime, 'agy');
+  assert.match(spawned.text, /Opened visible Antigravity window: child-agy/);
+  assert.match(spawned.text, /Auto-approved \(remembered\)/);
+
+  // Omitting runtime on list returns unified peers across both Pi and Antigravity.
+  const unifiedList = await adapter.toolWindows({ action: 'list' });
+  assert.equal(unifiedList.ok, true, unifiedList.text);
+  const unifiedPeers = (unifiedList.data as { peers: Array<{ id: string; runtime: string }> }).peers;
+  assert.ok(unifiedPeers.some((p) => p.id === childAgyId && p.runtime === 'agy'));
+  assert.match(unifiedList.text, /\[Antigravity\] child-agy/);
+
+  // Explicit runtime filter also works.
+  const listed = await adapter.toolWindows({ runtime: 'agy', action: 'list' });
+  assert.equal(listed.ok, true, listed.text);
+  assert.equal((listed.data as Record<string, unknown>).runtime, 'agy');
 });
