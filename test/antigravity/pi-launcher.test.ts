@@ -593,11 +593,84 @@ nohup bash "$1" >/dev/null 2>&1 &
       /BROKER_UNAVAILABLE/,
     );
 
-    // Spawn --fresh creates a distinct sessionId for an already-saved name.
+    // Note: in section 2, worker-1 was stopped earlier; spawn now opens a brand-new peer (`fresh` also opens a brand-new peer even if an online same-name peer exists).
     const fresh = await managePiPeer({ action: 'spawn', name: 'worker-1', fresh: true }, opts);
     assert.equal(fresh.action, 'spawned');
     assert.notEqual(fresh.peer?.id, firstId);
     assert.equal(readdirSync(join(shortRoot, 'sessions', encodeSessionDir(wsDir))).some((f) => f.includes(fresh.peer!.id)), true);
+
+    // Explicit `fresh: true` when a same-workspace peer with that name IS currently online opens a 2nd live window.
+    const freshWhileOnline = await managePiPeer({ action: 'spawn', name: 'worker-1', fresh: true }, opts);
+    assert.equal(freshWhileOnline.action, 'spawned');
+    assert.notEqual(freshWhileOnline.peer?.id, fresh.peer?.id);
+    assert.equal(freshWhileOnline.duplicateOnlineName, true);
+    await managePiPeer({ action: 'stop', all: true }, opts);
+
+    // Clean collision & stop regressions for Pi launcher:
+    // 1) Cross-workspace `spawn` opens brand-new peer in `otherWsDir` instead of returning `already_online` from `wsDir`.
+    const wsPi = await managePiPeer({ action: 'spawn', name: 'col-pi', cwd: wsDir }, opts);
+    assert.equal(wsPi.action, 'spawned');
+    const otherWsPi = await managePiPeer({ action: 'spawn', name: 'col-pi', cwd: otherWsDir }, opts);
+    assert.equal(otherWsPi.action, 'spawned');
+    assert.equal(otherWsPi.duplicateOnlineName, true);
+    assert.notEqual(otherWsPi.peer?.id, wsPi.peer?.id);
+    await managePiPeer({ action: 'stop', target: otherWsPi.peer!.id }, opts);
+
+    // 2) `stop <name>` stops the sole live managed window even when a saved offline peer in `otherWsDir` shares `<name>` (no false AMBIGUOUS_PEER).
+    const stopSoleLive = await managePiPeer({ action: 'stop', target: 'col-pi' }, opts);
+    assert.equal(stopSoleLive.action, 'stopped');
+    assert.equal(stopSoleLive.stopped?.[0].id, wsPi.peer!.id);
+
+    // 3) Stopping saved peer in `wsDir` and calling `spawn({ name: 'col-pi', cwd: wsDir })` opens a brand-new peer (never auto-wakes offline history).
+    const spawnNoAutoWake = await managePiPeer({ action: 'spawn', name: 'col-pi', cwd: wsDir }, opts);
+    assert.equal(spawnNoAutoWake.action, 'spawned');
+    assert.notEqual(spawnNoAutoWake.peer?.id, wsPi.peer!.id);
+    assert.notEqual(spawnNoAutoWake.peer?.id, otherWsPi.peer!.id);
+
+    // 4) `wake <name>` rejects with AMBIGUOUS_PEER (listing cwd + status + id) when 1 peer is online and another offline saved peer shares `<name>`.
+    await assert.rejects(
+      () => managePiPeer({ action: 'wake', target: 'col-pi' }, opts),
+      (err: any) =>
+        /AMBIGUOUS_PEER/.test(err?.message) &&
+        err.message.includes(spawnNoAutoWake.peer!.id) &&
+        err.message.includes(otherWsPi.peer!.id),
+    );
+    await managePiPeer({ action: 'stop', all: true }, opts);
+
+    // 5) Auto-naming skips live peers across BOTH runtimes while ignoring saved peers from other workspaces.
+    const fakeAgyCollision = new IntercomClient();
+    const fakeAgyColId = randomUUID();
+    await connect(
+      fakeAgyColId,
+      {
+        name: 'pi-1',
+        cwd: otherWsDir,
+        model: 'antigravity',
+        pid: process.pid,
+        startedAt: Date.now(),
+        lastActivity: Date.now(),
+        runtimeId: randomUUID(),
+        pairConsentV1: true,
+        durableMailboxV1: true,
+      },
+      fakeAgyCollision,
+      brokerUrl,
+    );
+    try {
+      const autoNamed = await managePiPeer({ action: 'spawn', cwd: otherWsDir }, opts);
+      assert.equal(autoNamed.action, 'spawned');
+      assert.equal(autoNamed.peer?.name, 'pi-2');
+    } finally {
+      await fakeAgyCollision.disconnect();
+      await managePiPeer({ action: 'stop', all: true }, opts);
+    }
+
+    // Ensure clean state before Stop --all idempotent test.
+    const checkNone = await managePiPeer({ action: 'stop', all: true }, opts);
+    assert.deepEqual(checkNone.stopped, []);
+
+    // Wait: re-spawn once so existing `stopAll` + `stopAllAgain` assertions check 1 -> 0 cleanly.
+    await managePiPeer({ action: 'spawn', name: 'worker-1', fresh: true }, opts);
 
     // Stop --all stops all managed Pi instances cleanly and is idempotent on repeat.
     const stopAll = await managePiPeer({ action: 'stop', all: true }, opts);
@@ -1214,19 +1287,26 @@ nohup bash "$1" >/dev/null 2>&1 &
   assert.equal(wakeSend.error?.code, 'CONTACT_NOT_APPROVED');
 
   await adapter2.toolPi({ action: 'stop', target: 'fresh-pi' });
-  const autoWakeRes = await adapter2.toolPi({ action: 'spawn', name: 'fresh-pi' });
-  assert.equal(autoWakeRes.ok, true);
-  assert.equal((autoWakeRes.data as any).action, 'woken');
-  assert.notEqual((autoWakeRes.data as any).autoApproved, true);
-  assert.match(autoWakeRes.text, /\/pi-comms:comms-approve/);
+  const freshAgainRes = await adapter2.toolPi({ action: 'spawn', name: 'fresh-pi' });
+  assert.equal(freshAgainRes.ok, true);
+  assert.equal((freshAgainRes.data as any).action, 'spawned');
+  assert.equal((freshAgainRes.data as any).autoApproved, true);
+  const freshAgainId = (freshAgainRes.data as any).peer.id as string;
+  assert.notEqual(freshAgainId, freshPiId);
+  assert.match(freshAgainRes.text, /Auto-approved \(remembered\)/);
 
-  const autoWakeSend = await adapter2.toolMessage({
+  // Old stopped freshPiId stays unapproved for adapter2 even after waking it explicitly by UUID.
+  const wakeOldByUuid = await adapter2.toolPi({ action: 'wake', target: freshPiId });
+  assert.equal(wakeOldByUuid.ok, true);
+  assert.equal((wakeOldByUuid.data as any).action, 'woken');
+  assert.notEqual((wakeOldByUuid.data as any).autoApproved, true);
+  const blockedOldSend = await adapter2.toolMessage({
     to: freshPiId,
-    subject: 'Blocked auto-wake',
-    text: 'Auto-woken peer must require human approval for adapter2.',
+    subject: 'Still unapproved',
+    text: 'Spawning a same-name peer must never approve an older peer.',
   });
-  assert.equal(autoWakeSend.ok, false);
-  assert.equal(autoWakeSend.error?.code, 'CONTACT_NOT_APPROVED');
+  assert.equal(blockedOldSend.ok, false);
+  assert.equal(blockedOldSend.error?.code, 'CONTACT_NOT_APPROVED');
 
   // 4. Auto-approval failure (peer lacks pairConsentV1 -> PEER_OUTDATED) still reports spawned + fallback hint.
   const failRes = await adapter1.toolPi({ action: 'spawn', name: 'old-pi' });

@@ -17,6 +17,7 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { IntercomClient } from '../../transport/broker/client.ts';
 import { getAgentDirPath, getBrokerConnectTarget, getIntercomDirPath } from '../../transport/broker/paths.ts';
+import { normalizeCwd } from '../../transport/cwd.ts';
 import { connect } from '../../transport/start.ts';
 import type { SessionInfo } from '../../transport/types.ts';
 import {
@@ -24,6 +25,7 @@ import {
   getEnvPath,
   getHomeDir,
   isWithinDir,
+  pathsEqual,
   psSingleQuote,
   resolveAgyStateDir,
   resolveBrokerEntryUrl,
@@ -75,7 +77,7 @@ export interface AgyPeerStatusItem {
 export interface LauncherDeps {
   cliPath: string;
   ensurePluginInstalled: (env?: NodeJS.ProcessEnv) => 'installed' | 'present';
-  resolveResumeTarget: (query: string | null, agyBin: string) => Promise<string>;
+  resolveResumeTarget?: (query: string | null, agyBin: string) => Promise<string>;
 }
 
 const DEFAULT_WAIT_TIMEOUT_MS = 60_000;
@@ -685,6 +687,48 @@ export function getInstanceFilePath(stateDir: string, launchId: string): string 
   return join(stateDir, 'instances', `${launchId}.json`);
 }
 
+export function getLaunchClaimPath(stateDir: string, launchId: string): string {
+  return join(stateDir, 'launch-claims', `${launchId}.json`);
+}
+
+function readLaunchClaim(stateDir: string, launchId: string): string | null {
+  const claimPath = getLaunchClaimPath(stateDir, launchId);
+  if (!existsSync(claimPath)) return null;
+  const parsed = readJsonSafe<{ launchId?: unknown; conversationId?: unknown }>(claimPath);
+  if (
+    parsed &&
+    parsed.launchId === launchId &&
+    typeof parsed.conversationId === 'string' &&
+    UUID_RE.test(parsed.conversationId)
+  ) {
+    return parsed.conversationId;
+  }
+  return null;
+}
+
+function reconcileLaunchClaims(stateDir: string, instances: ManagedInstanceRecord[]): void {
+  for (const inst of instances) {
+    if (inst.conversationId) continue;
+    const claimedId = readLaunchClaim(stateDir, inst.launchId);
+    if (!claimedId) continue;
+    inst.conversationId = claimedId;
+    inst.updatedAt = new Date().toISOString();
+    const instPath = getInstanceFilePath(stateDir, inst.launchId);
+    if (existsSync(instPath)) {
+      writeManagedInstance(instPath, inst);
+    }
+    rmSync(getLaunchClaimPath(stateDir, inst.launchId), { force: true });
+  }
+}
+
+function formatAgyCandidate(item: { id: string; name?: string; status?: string; cwd?: string }): string {
+  const label = item.name || item.id;
+  const parts = [`${label} (${item.id})`];
+  if (item.status) parts.push(item.status);
+  if (item.cwd) parts.push(item.cwd);
+  return parts.join(' · ');
+}
+
 function safeUnlinkLauncherScript(stateDir: string, scriptPath: string | undefined): void {
   if (!scriptPath) return;
   const launchersRoot = join(stateDir, 'launchers');
@@ -699,6 +743,7 @@ export function cleanupInstanceFiles(
 ): void {
   const instanceFile = getInstanceFilePath(stateDir, rec.launchId);
   rmSync(instanceFile, { force: true });
+  rmSync(getLaunchClaimPath(stateDir, rec.launchId), { force: true });
   if (!keepCancel) {
     rmSync(`${instanceFile}.cancel`, { force: true });
   }
@@ -774,6 +819,22 @@ export function pruneStaleInstances(stateDir: string, now = Date.now()): Managed
       }
     } catch {}
   }
+  const claimsDir = join(stateDir, 'launch-claims');
+  if (existsSync(claimsDir)) {
+    try {
+      for (const file of readdirSync(claimsDir)) {
+        if (!file.endsWith('.json') || file.includes('.tmp.')) continue;
+        const launchId = file.slice(0, -'.json'.length);
+        if (existsSync(getInstanceFilePath(stateDir, launchId))) continue;
+        const full = join(claimsDir, file);
+        try {
+          if (now - statSync(full).mtimeMs > NEW_INSTANCE_GRACE_MS * 2) {
+            rmSync(full, { force: true });
+          }
+        } catch {}
+      }
+    } catch {}
+  }
   return live;
 }
 
@@ -830,15 +891,15 @@ export async function queryOnlineSessions(
 }
 
 function pickAutoPeerName(
-  online: SessionInfo[],
-  saved: PeerRegistryRecord[],
+  allOnline: SessionInfo[],
+  sameCwdSaved: PeerRegistryRecord[],
   managed: ManagedInstanceRecord[] = [],
 ): string {
   const used = new Set<string>();
-  for (const s of online) {
+  for (const s of allOnline) {
     if (s.name) used.add(s.name);
   }
-  for (const p of saved) {
+  for (const p of sameCwdSaved) {
     if (p.enabled && p.name) used.add(p.name);
   }
   for (const m of managed) {
@@ -1213,6 +1274,9 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
       `$env:PI_COMMS_BROKER_DIR = ${psSingleQuote(opts.intercomDir)}`,
       `$env:PI_COMMS_AGY_BIN = ${psSingleQuote(opts.agyBin)}`,
       `$env:PI_COMMS_AGY_INSTANCE_FILE = ${psSingleQuote(instanceFile)}`,
+      ...(opts.resumeId
+        ? ['Remove-Item Env:PI_COMMS_AGY_LAUNCH_ID -ErrorAction SilentlyContinue']
+        : [`$env:PI_COMMS_AGY_LAUNCH_ID = ${psSingleQuote(launchId)}`]),
       ...(settingsFilePath
         ? [`$env:PI_COMMS_AGY_SETTINGS_FILE = ${psSingleQuote(settingsFilePath)}`]
         : autoSettingsJson
@@ -1238,6 +1302,7 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
       `export PI_COMMS_BROKER_DIR=${shellSingleQuote(opts.intercomDir)}`,
       `export PI_COMMS_AGY_BIN=${shellSingleQuote(opts.agyBin)}`,
       `export PI_COMMS_AGY_INSTANCE_FILE=${shellSingleQuote(instanceFile)}`,
+      ...(opts.resumeId ? ['unset PI_COMMS_AGY_LAUNCH_ID'] : [`export PI_COMMS_AGY_LAUNCH_ID=${shellSingleQuote(launchId)}`]),
     ];
     for (const key of ['HOME', 'PI_CODING_AGENT_DIR', 'PI_COMMS_AGY_RUN_DIR'] as const) {
       const val = opts.env[key]?.trim();
@@ -1291,28 +1356,33 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
 async function waitForPeerOnline(opts: {
   brokerEntryUrl: URL;
   env: NodeJS.ProcessEnv;
+  stateDir: string;
+  launchId?: string;
   targetId?: string;
   targetName?: string;
-  preExistingIds: Set<string>;
   instanceFile: string;
   timeoutMs: number;
-}): Promise<SessionInfo> {
+}): Promise<{ session: SessionInfo; allOnline: SessionInfo[] }> {
   const probeId = randomUUID();
   const client = new IntercomClient();
-  const label = opts.targetName || opts.targetId || 'antigravity';
+  const label = opts.targetName || opts.targetId || opts.launchId || 'antigravity';
   await connect(probeId, buildProbeRegistration(process.cwd()), client, opts.brokerEntryUrl, opts.env);
 
   try {
     const deadline = Date.now() + opts.timeoutMs;
     while (Date.now() < deadline) {
-      const sessions = (await client.listSessions()).filter((s) => s.id !== probeId);
-      const match = opts.targetId
-        ? sessions.find((s) => s.id === opts.targetId)
-        : opts.targetName
-          ? sessions.find(
-              (s) => s.model === 'antigravity' && s.name === opts.targetName && !opts.preExistingIds.has(s.id),
-            )
-          : sessions.find((s) => s.model === 'antigravity' && !opts.preExistingIds.has(s.id));
+      const sessions = (await client.listSessions()).filter(
+        (s) => s.id !== probeId && !s.name?.startsWith('pi-comms-ctl-'),
+      );
+      let match: SessionInfo | undefined;
+      if (opts.targetId) {
+        match = sessions.find((s) => s.id === opts.targetId);
+      } else if (opts.launchId) {
+        const claimedId =
+          readLaunchClaim(opts.stateDir, opts.launchId) ??
+          readJsonSafe<ManagedInstanceRecord>(opts.instanceFile)?.conversationId;
+        match = claimedId ? sessions.find((s) => s.id === claimedId) : undefined;
+      }
 
       if (match) {
         const current = readJsonSafe<ManagedInstanceRecord>(opts.instanceFile);
@@ -1324,7 +1394,10 @@ async function waitForPeerOnline(opts: {
             updatedAt: new Date().toISOString(),
           });
         }
-        return match;
+        if (opts.launchId) {
+          rmSync(getLaunchClaimPath(opts.stateDir, opts.launchId), { force: true });
+        }
+        return { session: match, allOnline: sessions };
       }
 
       if (!existsSync(opts.instanceFile)) {
@@ -1589,12 +1662,12 @@ async function launchAndAwaitWake(opts: {
         },
       };
     }
-    const session = await waitForPeerOnline({
+    const { session } = await waitForPeerOnline({
       brokerEntryUrl: opts.brokerEntryUrl,
       env: opts.env,
+      stateDir: opts.stateDir,
       targetId: opts.targetId,
       targetName: opts.name ?? pending.name,
-      preExistingIds: new Set(opts.onlineSessions.map((s) => s.id)),
       instanceFile: getInstanceFilePath(opts.stateDir, pending.launchId),
       timeoutMs: opts.timeoutMs,
     });
@@ -1608,7 +1681,6 @@ async function launchAndAwaitWake(opts: {
     };
   }
 
-  const preExistingIds = new Set(opts.onlineSessions.map((s) => s.id));
   const launched = await launchInVisibleTerminal({
     stateDir: opts.stateDir,
     intercomDir: opts.intercomDir,
@@ -1641,12 +1713,12 @@ async function launchAndAwaitWake(opts: {
     };
   }
 
-  const session = await waitForPeerOnline({
+  const { session } = await waitForPeerOnline({
     brokerEntryUrl: opts.brokerEntryUrl,
     env: opts.env,
+    stateDir: opts.stateDir,
     targetId: opts.targetId,
     targetName: opts.name,
-    preExistingIds,
     instanceFile: launched.instanceFile,
     timeoutMs: opts.timeoutMs,
   });
@@ -1665,7 +1737,7 @@ function resolvedOrOriginal(dirPath: string): string {
 }
 
 /**
- * Runs `pi-comms-agy spawn` — ensures plugin install, wakes matching saved peer or spawns a new window.
+ * Runs `pi-comms-agy spawn` — ensures plugin install, reuses an online peer in the same workspace or opens a new window.
  */
 export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const opts = parseSpawnArgs(argv);
@@ -1674,28 +1746,36 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
   const intercomDir = getIntercomDirPath(getAgentDirPath(env), env);
   const stateDir = resolveAgyStateDir(env);
   const brokerEntryUrl = resolveBrokerEntryUrl(import.meta.url);
+  const spawnCwd = validateWorkspaceCwd(opts.cwd ?? process.cwd());
+  const canonicalSpawnCwd = normalizeCwd(spawnCwd);
 
   const payload = await withLaunchLock(join(stateDir, 'agy-launch.lock'), async () => {
     const managedInstances = pruneStaleInstances(stateDir);
+    reconcileLaunchClaims(stateDir, managedInstances);
     const { sessions: onlineSessions } = await queryOnlineSessions(brokerEntryUrl, env, { startBrokerIfMissing: true });
     const registry = new PeerRegistry(stateDir);
     const savedPeers = registry.list();
     const savedById = new Map(savedPeers.map((p) => [p.conversationId, p]));
     const onlineAgySessions = onlineSessions.filter((s) => isAgySession(s, savedById));
-    const label = opts.name ?? pickAutoPeerName(onlineAgySessions, savedPeers, managedInstances);
+    const sameCwdSaved = savedPeers.filter(
+      (p) => p.enabled && p.cwd && pathsEqual(normalizeCwd(p.cwd), canonicalSpawnCwd),
+    );
+    const label = opts.name ?? pickAutoPeerName(onlineSessions, sameCwdSaved, managedInstances);
 
     if (!opts.fresh) {
-      const onlineMatches = onlineAgySessions.filter((s) => s.name === label);
+      const onlineMatches = onlineAgySessions.filter(
+        (s) => s.name === label && Boolean(s.cwd) && pathsEqual(normalizeCwd(s.cwd!), canonicalSpawnCwd),
+      );
       if (onlineMatches.length > 1) {
         throw new Error(
-          `AMBIGUOUS_PEER: multiple online Antigravity peers share "${label}": ${onlineMatches.map((m) => m.id).join(', ')}. Use "wake <uuid>" or pass --fresh.`,
+          `AMBIGUOUS_PEER: multiple online Antigravity peers in ${spawnCwd} share "${label}": ${onlineMatches
+            .map((m) => formatAgyCandidate({ id: m.id, name: m.name, status: 'online', cwd: m.cwd }))
+            .join('; ')}. Use "wake <uuid>" or pass --fresh.`,
         );
       }
       const existingOnline = onlineMatches[0];
       if (existingOnline) {
-        const managed = managedInstances.find(
-          (m) => m.conversationId === existingOnline.id || (!m.conversationId && m.name === label),
-        );
+        const managed = managedInstances.find((m) => m.conversationId === existingOnline.id);
         const saved = registry.get(existingOnline.id);
         return {
           ok: true,
@@ -1705,40 +1785,14 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
         };
       }
 
-      const matchingSaved = savedPeers.filter((p) => p.enabled && p.name === label);
-      if (matchingSaved.length > 1) {
-        throw new Error(
-          `AMBIGUOUS_PEER: multiple saved Antigravity peers named "${label}": ${matchingSaved.map((m) => m.conversationId).join(', ')}. Use "wake <uuid>" or pass --fresh.`,
-        );
-      }
-      if (matchingSaved.length === 1) {
-        const saved = matchingSaved[0];
-        const wakeCwd = validateWorkspaceCwd(opts.cwd ?? (saved.cwd && existsSync(saved.cwd) ? saved.cwd : process.cwd()));
-        return launchAndAwaitWake({
-          deps,
-          env,
-          stateDir,
-          intercomDir,
-          brokerEntryUrl,
-          agyBin,
-          pluginState,
-          targetId: saved.conversationId,
-          name: saved.name ?? label,
-          cwd: wakeCwd,
-          model: opts.model,
-          extraArgs: opts.extraArgs,
-          wait: opts.wait,
-          timeoutMs: opts.timeoutMs,
-          onlineSessions: onlineAgySessions,
-          savedPeer: saved,
-          managedInstances,
-        });
-      }
-
-      const pendingMatches = managedInstances.filter((m) => !m.conversationId && m.name === label);
+      const pendingMatches = managedInstances.filter(
+        (m) => !m.conversationId && m.name === label && pathsEqual(normalizeCwd(m.cwd), canonicalSpawnCwd),
+      );
       if (pendingMatches.length > 1) {
         throw new Error(
-          `AMBIGUOUS_PEER: multiple pending Antigravity launches share "${label}": ${pendingMatches.map((m) => m.launchId).join(', ')}. Pass --fresh.`,
+          `AMBIGUOUS_PEER: multiple pending Antigravity launches in ${spawnCwd} share "${label}": ${pendingMatches
+            .map((m) => formatAgyCandidate({ id: m.launchId, name: m.name, status: 'launching', cwd: m.cwd }))
+            .join('; ')}. Pass --fresh.`,
         );
       }
       if (pendingMatches.length === 1) {
@@ -1756,11 +1810,12 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
             cwd: pending.cwd,
           };
         }
-        const session = await waitForPeerOnline({
+        const { session } = await waitForPeerOnline({
           brokerEntryUrl,
           env,
+          stateDir,
+          launchId: pending.launchId,
           targetName: label,
-          preExistingIds: new Set(onlineSessions.map((s) => s.id)),
           instanceFile: getInstanceFilePath(stateDir, pending.launchId),
           timeoutMs: opts.timeoutMs,
         });
@@ -1768,7 +1823,7 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
         const saved = registry.get(session.id);
         return {
           ok: true,
-          action: 'spawned' as const,
+          action: 'already_online' as const,
           pluginState,
           permissionMode: latest.permissionMode ?? permissionMode,
           peer: toPeerItem(session, latest, saved),
@@ -1776,8 +1831,6 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
       }
     }
 
-    const spawnCwd = validateWorkspaceCwd(opts.cwd ?? process.cwd());
-    const preExistingIds = new Set(onlineSessions.map((s) => s.id));
     const launched = await launchInVisibleTerminal({
       stateDir,
       intercomDir,
@@ -1804,22 +1857,28 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
       };
     }
 
-    const session = await waitForPeerOnline({
+    const { session, allOnline } = await waitForPeerOnline({
       brokerEntryUrl,
       env,
+      stateDir,
+      launchId: launched.launchId,
       targetName: label,
-      preExistingIds,
       instanceFile: launched.instanceFile,
       timeoutMs: opts.timeoutMs,
     });
     const latest = readJsonSafe<ManagedInstanceRecord>(launched.instanceFile) ?? launched.record;
     const saved = registry.get(session.id);
+    const peerItem = toPeerItem(session, latest, saved);
+    const duplicateOnlineName = Boolean(
+      peerItem.name && allOnline.some((s) => s.id !== session.id && s.name === peerItem.name),
+    );
     return {
       ok: true,
       action: 'spawned' as const,
       pluginState,
       permissionMode,
-      peer: toPeerItem(session, latest, saved),
+      ...(duplicateOnlineName ? { duplicateOnlineName: true } : {}),
+      peer: peerItem,
     };
   }, Math.max(65_000, opts.timeoutMs + 5_000));
   printSpawnResult(payload, opts.json);
@@ -1838,27 +1897,78 @@ export async function cmdWake(argv: string[], deps: LauncherDeps, env: NodeJS.Pr
 
   const payload = await withLaunchLock(join(stateDir, 'agy-launch.lock'), async () => {
     const managedInstances = pruneStaleInstances(stateDir);
+    reconcileLaunchClaims(stateDir, managedInstances);
     const registry = new PeerRegistry(stateDir);
-    const savedById = new Map(registry.list().map((p) => [p.conversationId, p]));
+    const savedPeers = registry.list();
+    const savedById = new Map(savedPeers.map((p) => [p.conversationId, p]));
     const { sessions: onlineSessions } = await queryOnlineSessions(brokerEntryUrl, env, { startBrokerIfMissing: true });
     const onlineAgySessions = onlineSessions.filter((s) => isAgySession(s, savedById));
 
-    let targetId: string;
-    const onlineMatches = onlineAgySessions.filter((s) => s.name === opts.target || s.id === opts.target);
-    if (onlineMatches.length > 1) {
-      throw new Error(
-        `AMBIGUOUS_PEER: multiple online Antigravity peers match "${opts.target}": ${onlineMatches.map((m) => m.id).join(', ')}. Pass an exact conversation UUID.`,
-      );
+    const candidatesById = new Map<
+      string,
+      {
+        id: string;
+        name?: string;
+        cwd?: string;
+        status: 'online' | 'offline';
+        saved?: PeerRegistryRecord;
+      }
+    >();
+    for (const savedPeer of savedPeers) {
+      if (!savedPeer.enabled) continue;
+      candidatesById.set(savedPeer.conversationId, {
+        id: savedPeer.conversationId,
+        ...(savedPeer.name ? { name: savedPeer.name } : {}),
+        ...(savedPeer.cwd ? { cwd: savedPeer.cwd } : {}),
+        status: 'offline',
+        saved: savedPeer,
+      });
     }
-    if (onlineMatches.length === 1) {
-      targetId = onlineMatches[0].id;
-    } else {
-      targetId = await deps.resolveResumeTarget(opts.target, agyBin);
+    for (const s of onlineAgySessions) {
+      const prev = candidatesById.get(s.id);
+      candidatesById.set(s.id, {
+        id: s.id,
+        name: s.name || prev?.name,
+        cwd: s.cwd || prev?.cwd,
+        status: 'online',
+        ...(prev?.saved ? { saved: prev.saved } : {}),
+      });
     }
 
-    const saved = UUID_RE.test(targetId) ? registry.get(targetId) : undefined;
-    const wakeName = saved?.name ?? (!UUID_RE.test(opts.target) ? opts.target : undefined);
-    const wakeCwd = validateWorkspaceCwd(opts.cwd ?? (saved?.cwd && existsSync(saved.cwd) ? saved.cwd : process.cwd()));
+    const query = opts.target.trim();
+    const isUuid = UUID_RE.test(query);
+    const matches = [...candidatesById.values()].filter((c) => (isUuid ? c.id === query : c.name === query));
+    if (matches.length > 1) {
+      throw new Error(
+        `AMBIGUOUS_PEER: multiple Antigravity peers match "${query}": ${matches
+          .map((m) => formatAgyCandidate(m))
+          .join('; ')}. Pass an exact conversation UUID.`,
+      );
+    }
+    if (matches.length === 0) {
+      throw new Error(`PEER_NOT_FOUND: no saved or online pi-comms Antigravity peer matching "${query}".`);
+    }
+
+    const chosen = matches[0];
+    const targetId = chosen.id;
+    const saved = chosen.saved ?? registry.get(targetId);
+    const wakeName = saved?.name ?? chosen.name;
+    let wakeCwd: string;
+    if (chosen.status === 'online') {
+      wakeCwd = chosen.cwd || saved?.cwd || process.cwd();
+    } else if (saved?.cwd) {
+      if (opts.cwd?.trim()) {
+        const requestedCwd = validateWorkspaceCwd(opts.cwd);
+        if (!pathsEqual(normalizeCwd(requestedCwd), normalizeCwd(saved.cwd))) {
+          throw new Error(
+            `INVALID_INPUT: action "wake" must reopen saved Antigravity peer "${wakeName || targetId}" in its saved workspace (${saved.cwd}); omit "cwd" or use "spawn" to start a new peer in ${requestedCwd}.`,
+          );
+        }
+      }
+      wakeCwd = validateWorkspaceCwd(saved.cwd);
+    } else {
+      wakeCwd = validateWorkspaceCwd(opts.cwd ?? process.cwd());
+    }
 
     return launchAndAwaitWake({
       deps,
@@ -1891,6 +2001,7 @@ export async function cmdStatus(argv: string[], env: NodeJS.ProcessEnv = process
   const stateDir = resolveAgyStateDir(env);
   const brokerEntryUrl = resolveBrokerEntryUrl(import.meta.url);
   const managedInstances = pruneStaleInstances(stateDir);
+  reconcileLaunchClaims(stateDir, managedInstances);
   const { brokerOnline, sessions: onlineSessions } = await queryOnlineSessions(brokerEntryUrl, env, {
     startBrokerIfMissing: false,
   });
@@ -1898,10 +2009,8 @@ export async function cmdStatus(argv: string[], env: NodeJS.ProcessEnv = process
   const savedPeers = registry.list();
   const savedById = new Map(savedPeers.map((p) => [p.conversationId, p]));
   const managedByConvId = new Map<string, ManagedInstanceRecord>();
-  const managedByName = new Map<string, ManagedInstanceRecord>();
   for (const inst of managedInstances) {
     if (inst.conversationId) managedByConvId.set(inst.conversationId, inst);
-    else if (inst.name && !managedByName.has(inst.name)) managedByName.set(inst.name, inst);
   }
 
   const items: AgyPeerStatusItem[] = [];
@@ -1911,7 +2020,7 @@ export async function cmdStatus(argv: string[], env: NodeJS.ProcessEnv = process
   for (const s of onlineSessions) {
     if (!isAgySession(s, savedById)) continue;
     const saved = savedById.get(s.id);
-    const managed = managedByConvId.get(s.id) ?? (s.name ? managedByName.get(s.name) : undefined);
+    const managed = managedByConvId.get(s.id);
     if (managed) matchedLaunchIds.add(managed.launchId);
     seenIds.add(s.id);
     items.push(toPeerItem(s, managed, saved));
@@ -2124,49 +2233,60 @@ export async function cmdStop(argv: string[], env: NodeJS.ProcessEnv = process.e
   const opts = parseStopArgs(argv);
   const stateDir = resolveAgyStateDir(env);
   const instances = pruneStaleInstances(stateDir);
+  reconcileLaunchClaims(stateDir, instances);
 
   let targets: ManagedInstanceRecord[];
   if (opts.all) {
     targets = instances;
   } else {
-    const query = opts.target!;
+    const query = opts.target!.trim();
+    const isUuid = UUID_RE.test(query);
     const registry = new PeerRegistry(stateDir);
     const savedById = new Map(registry.list().map((p) => [p.conversationId, p]));
-    let resolvedId: string | undefined;
-    try {
-      resolvedId = registry.resolve(query);
-    } catch {
-      resolvedId = undefined;
-    }
-
     const { sessions: onlineSessions } = await queryOnlineSessions(resolveBrokerEntryUrl(import.meta.url), env, {
       startBrokerIfMissing: false,
     });
     const onlineAgySessions = onlineSessions.filter((s) => isAgySession(s, savedById));
-    const lookupId = resolvedId ?? query;
-    const peerName =
-      savedById.get(lookupId)?.name ?? onlineAgySessions.find((s) => s.id === lookupId)?.name;
+    const onlineById = new Map(onlineAgySessions.map((s) => [s.id, s]));
+    const instanceName = (inst: ManagedInstanceRecord): string | undefined =>
+      (inst.conversationId
+        ? onlineById.get(inst.conversationId)?.name ?? savedById.get(inst.conversationId)?.name
+        : undefined) ?? inst.name;
 
-    targets = instances.filter(
-      (inst) =>
-        inst.conversationId === query ||
-        inst.name === query ||
-        inst.launchId === query ||
-        (resolvedId !== undefined && inst.conversationId === resolvedId) ||
-        (!inst.conversationId && peerName !== undefined && inst.name === peerName),
-    );
+    if (isUuid) {
+      targets = instances.filter((inst) => inst.conversationId === query || inst.launchId === query);
+    } else {
+      targets = instances.filter((inst) => instanceName(inst) === query);
+    }
 
     if (targets.length > 1) {
       throw new Error(
-        `AMBIGUOUS_PEER: multiple managed Antigravity peers match "${query}": ${targets.map((t) => t.conversationId || t.launchId).join(', ')}.`,
+        `AMBIGUOUS_PEER: multiple managed Antigravity peers match "${query}": ${targets
+          .map((t) =>
+            formatAgyCandidate({
+              id: t.conversationId || t.launchId,
+              name: instanceName(t),
+              status: 'online',
+              cwd: t.cwd,
+            }),
+          )
+          .join('; ')}.`,
       );
     }
 
     if (targets.length === 0) {
-      const unmanagedOnline = onlineAgySessions.find(
-        (s) => s.id === query || s.name === query || (resolvedId !== undefined && s.id === resolvedId),
+      const unmanagedMatches = onlineAgySessions.filter((s) =>
+        isUuid ? s.id === query : s.name === query || savedById.get(s.id)?.name === query,
       );
-      if (unmanagedOnline) {
+      if (unmanagedMatches.length > 1) {
+        throw new Error(
+          `AMBIGUOUS_PEER: multiple unmanaged online Antigravity peers match "${query}": ${unmanagedMatches
+            .map((s) => formatAgyCandidate({ id: s.id, name: s.name || savedById.get(s.id)?.name, status: 'online', cwd: s.cwd }))
+            .join('; ')}.`,
+        );
+      }
+      if (unmanagedMatches.length === 1) {
+        const unmanagedOnline = unmanagedMatches[0];
         throw new Error(
           `PEER_NOT_MANAGED: Antigravity peer "${query}" is online (${unmanagedOnline.id}) but was not spawned by pi-comms (cannot stop an unmanaged window remotely).`,
         );

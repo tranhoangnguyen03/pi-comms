@@ -789,7 +789,7 @@ Usage:
   pi-comms-agy uninstall [--force]       Remove installed plugin and shortcut symlink
   pi-comms-agy list [--all]              List registered pi-comms Antigravity peers
   pi-comms-agy spawn [--name <label>] [--cwd <dir>] [--model <model>] [--fresh] [--ask-permissions] [--timeout <sec>] [--no-wait] [--json]
-      Launch a visible Antigravity terminal window (or wake saved peer) and wait until connected
+      Open a clean new visible Antigravity terminal window in the workspace (or return if already online there)
   pi-comms-agy wake <name|uuid> [--cwd <dir>] [--model <model>] [--ask-permissions] [--timeout <sec>] [--no-wait] [--json]
       Reopen a saved offline Antigravity peer in a visible terminal window
   pi-comms-agy stop <name|uuid> | --all [--json]
@@ -823,11 +823,13 @@ function cleanupTrackedInstanceFiles(
   scriptPath: string | undefined,
   settingsFilePath?: string,
   tempSettingsFilePath?: string,
+  launchId?: string,
 ): void {
   if (instanceFile) {
     rmSync(instanceFile, { force: true });
   }
-  const launchersRoot = join(resolveAgyStateDir(), 'launchers');
+  const stateDir = resolveAgyStateDir();
+  const launchersRoot = join(stateDir, 'launchers');
   for (const extraPath of [scriptPath, settingsFilePath]) {
     if (extraPath && isWithinDir(launchersRoot, extraPath)) {
       rmSync(resolve(extraPath), { force: true });
@@ -835,6 +837,13 @@ function cleanupTrackedInstanceFiles(
   }
   if (tempSettingsFilePath) {
     rmSync(tempSettingsFilePath, { force: true });
+  }
+  if (launchId && UUID_RE.test(launchId)) {
+    const claimsRoot = join(stateDir, 'launch-claims');
+    const claimPath = join(claimsRoot, `${launchId}.json`);
+    if (isWithinDir(claimsRoot, claimPath)) {
+      rmSync(resolve(claimPath), { force: true });
+    }
   }
 }
 
@@ -868,6 +877,7 @@ function readTrackedInstanceScript(instanceFile: string | undefined): {
   existingInstance?: Record<string, unknown>;
   trackedScriptPath?: string;
   trackedSettingsFilePath?: string;
+  trackedLaunchId?: string;
 } {
   if (!instanceFile || !existsSync(instanceFile)) return {};
   try {
@@ -881,6 +891,7 @@ function readTrackedInstanceScript(instanceFile: string | undefined): {
         ...(typeof parsedRecord.settingsFilePath === 'string'
           ? { trackedSettingsFilePath: parsedRecord.settingsFilePath }
           : {}),
+        ...(typeof parsedRecord.launchId === 'string' ? { trackedLaunchId: parsedRecord.launchId } : {}),
       };
     }
   } catch {}
@@ -936,7 +947,8 @@ async function main() {
   const cancelFile = instanceFile ? `${instanceFile}.cancel` : undefined;
   const isLaunchCancelled = () =>
     Boolean(instanceFile && ((cancelFile && existsSync(cancelFile)) || !existsSync(instanceFile)));
-  const { trackedScriptPath, trackedSettingsFilePath } = readTrackedInstanceScript(instanceFile);
+  const { trackedScriptPath, trackedSettingsFilePath, trackedLaunchId } = readTrackedInstanceScript(instanceFile);
+  const trackedOrEnvLaunchId = trackedLaunchId ?? (process.env.PI_COMMS_AGY_LAUNCH_ID?.trim() || undefined);
 
   let parsed: ReturnType<typeof parseLaunchArgs>;
   let agyBin: string;
@@ -978,13 +990,25 @@ async function main() {
     agyArgs.push(...parsed.passArgs);
 
     if (isLaunchCancelled()) {
-      cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
+      cleanupTrackedInstanceFiles(
+        instanceFile,
+        trackedScriptPath,
+        trackedSettingsFilePath,
+        tempSettingsFilePath,
+        trackedOrEnvLaunchId,
+      );
       return;
     }
 
     spawnSpec = resolveWinSpawnSpec(agyBin, agyArgs);
   } catch (err) {
-    cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
+    cleanupTrackedInstanceFiles(
+      instanceFile,
+      trackedScriptPath,
+      trackedSettingsFilePath,
+      tempSettingsFilePath,
+      trackedOrEnvLaunchId,
+    );
     throw err;
   }
 
@@ -997,6 +1021,9 @@ async function main() {
   delete childEnv.PI_COMMS_AGY_INSTANCE_FILE;
   delete childEnv.PI_COMMS_AGY_SETTINGS_FILE;
   delete childEnv.PI_COMMS_AGY_SETTINGS_JSON;
+  if (parsed.resumeRequested) {
+    delete childEnv.PI_COMMS_AGY_LAUNCH_ID;
+  }
 
   const launcherStartMarker = instanceFile ? inspectProcess(process.pid).startMarker ?? undefined : undefined;
   let child: ChildProcess;
@@ -1007,13 +1034,25 @@ async function main() {
       ...(spawnSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
   } catch (err) {
-    cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
+    cleanupTrackedInstanceFiles(
+      instanceFile,
+      trackedScriptPath,
+      trackedSettingsFilePath,
+      tempSettingsFilePath,
+      trackedOrEnvLaunchId,
+    );
     throw err;
   }
 
   if (isLaunchCancelled()) {
     await killCancelledChild(child);
-    cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
+    cleanupTrackedInstanceFiles(
+      instanceFile,
+      trackedScriptPath,
+      trackedSettingsFilePath,
+      tempSettingsFilePath,
+      trackedOrEnvLaunchId,
+    );
     return;
   }
 
@@ -1040,7 +1079,13 @@ async function main() {
       }
       if (isLaunchCancelled()) {
         await killCancelledChild(child);
-        cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
+        cleanupTrackedInstanceFiles(
+          instanceFile,
+          trackedScriptPath,
+          trackedSettingsFilePath,
+          tempSettingsFilePath,
+          trackedOrEnvLaunchId,
+        );
         return;
       }
       const agyStartMarker = inspectProcess(child.pid).startMarker ?? undefined;
@@ -1060,7 +1105,13 @@ async function main() {
       }
       if (isLaunchCancelled()) {
         await killCancelledChild(child);
-        cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
+        cleanupTrackedInstanceFiles(
+          instanceFile,
+          trackedScriptPath,
+          trackedSettingsFilePath,
+          tempSettingsFilePath,
+          trackedOrEnvLaunchId,
+        );
         return;
       }
     } catch {}
@@ -1089,12 +1140,24 @@ async function main() {
   await new Promise<void>((resolvePromise, rejectPromise) => {
     child.on('error', (err) => {
       detachSignals();
-      cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
+      cleanupTrackedInstanceFiles(
+        instanceFile,
+        trackedScriptPath,
+        trackedSettingsFilePath,
+        tempSettingsFilePath,
+        trackedOrEnvLaunchId,
+      );
       rejectPromise(err);
     });
     child.on('exit', (code, signal) => {
       detachSignals();
-      cleanupTrackedInstanceFiles(instanceFile, trackedScriptPath, trackedSettingsFilePath, tempSettingsFilePath);
+      cleanupTrackedInstanceFiles(
+        instanceFile,
+        trackedScriptPath,
+        trackedSettingsFilePath,
+        tempSettingsFilePath,
+        trackedOrEnvLaunchId,
+      );
       if (signal && process.platform !== 'win32') {
         process.kill(process.pid, signal);
         return;

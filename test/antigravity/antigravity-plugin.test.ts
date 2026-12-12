@@ -855,6 +855,66 @@ test('delayed Turn 1 LS auto-title does not clobber explicit PI_COMMS_AGY_NAME, 
   assert.equal(new PeerRegistry(stateDir).get(unnamedId)?.name, 'Auto Topic');
 });
 
+test('PI_COMMS_AGY_LAUNCH_ID claim is written strictly once for brand-new conversations, never resumed or post-/clear sessions', async (t) => {
+  const stateDir = join(root, `launch-claim-state-${randomUUID()}`);
+  const brandNewConv = randomUUID();
+  const clearConv = randomUUID();
+  const existingConv = randomUUID();
+  const launchNew = randomUUID();
+  const launchClear = randomUUID();
+  const launchResume = randomUUID();
+
+  const prevLaunchId = process.env.PI_COMMS_AGY_LAUNCH_ID;
+  t.after(() => {
+    if (prevLaunchId === undefined) delete process.env.PI_COMMS_AGY_LAUNCH_ID;
+    else process.env.PI_COMMS_AGY_LAUNCH_ID = prevLaunchId;
+  });
+
+  // 1. Brand-new conversation writes launch-claims/<launchId>.json, then fences /clear -> new conv does NOT write claim.
+  process.env.PI_COMMS_AGY_LAUNCH_ID = launchNew;
+  const a1 = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'new-peer', runState: 'RUN_STATE_IDLE' }),
+  });
+  t.after(async () => {
+    await a1.stop();
+  });
+
+  await a1.handleHookEvent({ hookEventName: 'SessionStart', conversationId: brandNewConv, cwd: repoRoot });
+  await a1.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: brandNewConv, cwd: repoRoot, explicitConnect: true });
+  await a1.receiveLiveCredentials({ conversationId: brandNewConv, lsAddress: '127.0.0.1:1', csrfToken: 'tok-lc-1' });
+
+  const claimNewPath = join(stateDir, 'launch-claims', `${launchNew}.json`);
+  assert.equal(existsSync(claimNewPath), true);
+  assert.equal(JSON.parse(readFileSync(claimNewPath, 'utf8')).conversationId, brandNewConv);
+
+  // /clear fences old envVars and skips claiming even if PI_COMMS_AGY_LAUNCH_ID changes or stays in process env.
+  process.env.PI_COMMS_AGY_LAUNCH_ID = launchClear;
+  await a1.handleHookEvent({ hookEventName: 'SessionStart', conversationId: clearConv, cwd: repoRoot });
+  await a1.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: clearConv, cwd: repoRoot, explicitConnect: true });
+  await a1.receiveLiveCredentials({ conversationId: clearConv, lsAddress: '127.0.0.1:1', csrfToken: 'tok-lc-2' });
+  assert.equal(existsSync(join(stateDir, 'launch-claims', `${launchClear}.json`)), false);
+
+  // 2. Resumed saved conversation (already in PeerRegistry) must NEVER write a spawn launch claim.
+  new PeerRegistry(stateDir).upsert(existingConv, { enabled: true, name: 'saved-peer', cwd: repoRoot });
+  process.env.PI_COMMS_AGY_LAUNCH_ID = launchResume;
+  const a2 = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'saved-peer', runState: 'RUN_STATE_IDLE' }),
+  });
+  t.after(async () => {
+    await a2.stop();
+  });
+
+  await a2.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: existingConv, cwd: repoRoot });
+  await a2.receiveLiveCredentials({ conversationId: existingConv, lsAddress: '127.0.0.1:1', csrfToken: 'tok-lc-3' });
+  assert.equal(existsSync(join(stateDir, 'launch-claims', `${launchResume}.json`)), false);
+});
+
 test('getConversationMetadata and waitUntilConversationIdle fall back to GetAllCascadeTrajectories on 404', async (t) => {
   const convId = randomUUID();
   let trajectoryCalls = 0;

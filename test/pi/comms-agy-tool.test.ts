@@ -15,7 +15,7 @@ import {
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
 import { Check } from 'typebox/value';
-import { AgyManageInput, validateAgyManageInput } from '../../src/adapters/pi/agy-bridge.ts';
+import { AgyManageInput, formatAgyManageResult, validateAgyManageInput } from '../../src/adapters/pi/agy-bridge.ts';
 import { IntercomClient } from '../../src/transport/broker/client.ts';
 import { connect } from '../../src/transport/start.ts';
 
@@ -425,4 +425,12 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
   });
   assert.equal(blockedOnlineMsg.details.ok, false);
   assert.equal(blockedOnlineMsg.details.error.code, 'CONTACT_APPROVAL_REQUIRED');
+
+  const dupWarn = formatAgyManageResult({
+    action: 'spawned',
+    autoApproved: true,
+    duplicateOnlineName: true,
+    peer: { id: spawnAgyId, name: 'auto-agy', cwd: sessionWorkDir, status: 'online' },
+  });
+  assert.match(dupWarn, /another online peer also uses "auto-agy"; address this peer by UUID/);
 });

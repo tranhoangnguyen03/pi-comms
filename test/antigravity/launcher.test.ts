@@ -53,11 +53,13 @@ const [
   { connect },
   { buildTrustedWorkspaceSettingsArg, checkManagedPeerPid, decodeProcCmdline, isPeerProcessCommand, isPidAlive },
   { pathsEqual, resolveWinSpawnSpec },
+  { PeerRegistry },
 ] = await Promise.all([
   import('../../src/transport/broker/client.ts'),
   import('../../src/transport/start.ts'),
   import('../../src/adapters/antigravity/launcher.ts'),
   import('../../src/adapters/antigravity/paths.ts'),
+  import('../../src/adapters/antigravity/store.ts'),
 ]);
 
 after(async () => {
@@ -549,10 +551,11 @@ test('spawn, already_online, status, stop, wake, stop --all, and error cases', a
     fakeAgyNode,
     `import { appendFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { IntercomClient } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'src/transport/broker/client.ts')).href)};
 import { connect } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'src/transport/start.ts')).href)};
-import { PeerRegistry } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'src/adapters/antigravity/store.ts')).href)};
+import { PeerRegistry, writeAtomicPrivateJson } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'src/adapters/antigravity/store.ts')).href)};
 import { resolveAgyStateDir } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'src/adapters/antigravity/paths.ts')).href)};
 
 const args = process.argv.slice(2);
@@ -560,6 +563,7 @@ appendFileSync(${JSON.stringify(pidsFile)}, process.pid + '\\n');
 appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify({
   argv: args,
   name: process.env.PI_COMMS_AGY_NAME ?? null,
+  launchId: process.env.PI_COMMS_AGY_LAUNCH_ID ?? null,
   brokerDir: process.env.PI_COMMS_BROKER_DIR ?? null,
   cwd: process.cwd(),
   pid: process.pid,
@@ -568,9 +572,15 @@ appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify({
 const resumeIdx = args.indexOf('--resume');
 const convId = resumeIdx >= 0 && args[resumeIdx + 1] ? args[resumeIdx + 1] : randomUUID();
 const peerName = process.env.PI_COMMS_AGY_NAME || undefined;
+const launchId = resumeIdx < 0 ? process.env.PI_COMMS_AGY_LAUNCH_ID || undefined : undefined;
+const delayMs = Number(process.env.PC_FAKE_AGY_CONNECT_DELAY_MS || '0');
 
 async function main() {
-  new PeerRegistry(resolveAgyStateDir()).upsert(convId, {
+  if (delayMs > 0) {
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+  const stateDir = resolveAgyStateDir();
+  new PeerRegistry(stateDir).upsert(convId, {
     enabled: true,
     ...(peerName ? { name: peerName } : {}),
     cwd: process.cwd(),
@@ -589,6 +599,14 @@ async function main() {
     pairConsentV1: true,
     durableMailboxV1: true,
   }, client, brokerUrl);
+
+  if (launchId) {
+    writeAtomicPrivateJson(join(stateDir, 'launch-claims', launchId + '.json'), {
+      launchId,
+      conversationId: convId,
+      claimedAt: new Date().toISOString(),
+    });
+  }
 
   const shutdown = async (sig) => {
     appendFileSync(${JSON.stringify(signalsFile)}, JSON.stringify({ signal: sig, pid: process.pid, convId }) + '\\n');
@@ -980,6 +998,158 @@ nohup bash "$1" >/dev/null 2>&1 &
     const stopAllAgain = await runCliJson(['stop', '--all', '--json'], testEnv);
     assert.equal(stopAllAgain.code, 0);
     assert.deepEqual(stopAllAgain.json.stopped, []);
+
+    // Collision & launch-provenance regressions:
+    const otherWsDir = join(shortRoot, 'other-ws');
+    mkdirSync(otherWsDir, { recursive: true });
+    const delayedEnv = { ...testEnv, PC_FAKE_AGY_CONNECT_DELAY_MS: '650' };
+
+    // A) Launch-ID correlation ignores same-name impostor connecting while true child is booting.
+    const impostorId = randomUUID();
+    const impostorClient = new IntercomClient();
+    const pendingRace = await runCliJson(['spawn', '--name', 'race-peer', '--cwd', wsDir, '--no-wait', '--json'], delayedEnv);
+    assert.equal(pendingRace.code, 0, pendingRace.stderr || pendingRace.stdout);
+    const raceLaunchId = pendingRace.json.launchId as string;
+    await connect(
+      impostorId,
+      {
+        name: 'race-peer',
+        cwd: wsDir,
+        model: 'antigravity',
+        pid: process.pid,
+        startedAt: Date.now(),
+        lastActivity: Date.now(),
+        runtimeId: randomUUID(),
+        pairConsentV1: true,
+        durableMailboxV1: true,
+      },
+      impostorClient,
+      brokerUrl,
+    );
+    try {
+      let claimedOnline: any;
+      await waitFor(async () => {
+        const st = await runCliJson(['status', '--json'], testEnv);
+        const real = st.json.peers.find(
+          (p: any) => p.name === 'race-peer' && p.id !== impostorId && p.status === 'online' && p.managed === true,
+        );
+        if (real) {
+          claimedOnline = real;
+          return true;
+        }
+        return false;
+      }, isWin ? 25000 : 10000, 'true race-peer child to bind via launch-claim');
+      assert.equal(claimedOnline.launchId, raceLaunchId);
+      assert.notEqual(claimedOnline.id, impostorId);
+      // External same-name peer must remain unmanaged even while a launch is pending or after it binds.
+      const stAfter = await runCliJson(['status', '--json'], testEnv);
+      const impostorRow = stAfter.json.peers.find((p: any) => p.id === impostorId);
+      assert.equal(impostorRow?.managed, false);
+    } finally {
+      await impostorClient.disconnect();
+      await runCliJson(['stop', '--all', '--json'], testEnv);
+    }
+
+    // B) Pending-launch join with --wait returns `already_online` (never `spawned`, preventing auto-approve hijack).
+    const dedupNoWait = await runCliJson(['spawn', '--name', 'wait-dedup', '--cwd', wsDir, '--no-wait', '--json'], delayedEnv);
+    assert.equal(dedupNoWait.code, 0);
+    assert.equal(dedupNoWait.json.action, 'launching');
+    const dedupJoined = await runCliJson(['spawn', '--name', 'wait-dedup', '--cwd', wsDir, '--json'], delayedEnv);
+    assert.equal(dedupJoined.code, 0, dedupJoined.stderr || dedupJoined.stdout);
+    assert.equal(dedupJoined.json.action, 'already_online');
+    assert.equal(dedupJoined.json.peer.launchId, dedupNoWait.json.launchId);
+
+    // C) Same-name spawn in a DIFFERENT workspace opens a brand-new peer + sets duplicateOnlineName;
+    //    stopping a peer and re-running `spawn` in the same workspace ALSO opens a brand-new peer (never auto-wakes).
+    const crossSpawn = await runCliJson(['spawn', '--name', 'wait-dedup', '--cwd', otherWsDir, '--json'], testEnv);
+    assert.equal(crossSpawn.code, 0, crossSpawn.stderr || crossSpawn.stdout);
+    assert.equal(crossSpawn.json.action, 'spawned');
+    assert.equal(crossSpawn.json.duplicateOnlineName, true);
+    assert.notEqual(crossSpawn.json.peer.id, dedupJoined.json.peer.id);
+
+    await runCliJson(['stop', dedupJoined.json.peer.id, '--json'], testEnv);
+    const freshAfterStop = await runCliJson(['spawn', '--name', 'wait-dedup', '--cwd', wsDir, '--json'], testEnv);
+    assert.equal(freshAfterStop.code, 0, freshAfterStop.stderr || freshAfterStop.stdout);
+    assert.equal(freshAfterStop.json.action, 'spawned');
+    assert.notEqual(freshAfterStop.json.peer.id, dedupJoined.json.peer.id);
+    assert.notEqual(freshAfterStop.json.peer.id, crossSpawn.json.peer.id);
+    await runCliJson(['stop', '--all', '--json'], testEnv);
+
+    // D) Wake security & exactness:
+    //    - rejects mismatched --cwd against saved workspace;
+    //    - fails AMBIGUOUS_PEER (with cwd/status/id) when 1 peer is online and another offline saved peer shares name;
+    //    - refuses non-pi-comms arbitrary conversation fallback (returns PEER_NOT_FOUND).
+    const badWakeCwd = await runCliJson(['wake', crossSpawn.json.peer.id, '--cwd', wsDir, '--json'], testEnv);
+    assert.notEqual(badWakeCwd.code, 0);
+    assert.equal(badWakeCwd.json?.error?.code, 'INVALID_INPUT');
+
+    const wakeTargetAgain = await runCliJson(['spawn', '--name', 'wake-dup', '--cwd', wsDir, '--json'], testEnv);
+    assert.equal(wakeTargetAgain.json.action, 'spawned');
+    // Save an offline peer sharing name 'wake-dup' in otherWsDir:
+    const offlineDupId = randomUUID();
+    new PeerRegistry(join(brokerDir, 'agy-state')).upsert(offlineDupId, {
+      enabled: true,
+      name: 'wake-dup',
+      cwd: otherWsDir,
+    });
+    const wakeAmbiguous = await runCliJson(['wake', 'wake-dup', '--json'], testEnv);
+    assert.notEqual(wakeAmbiguous.code, 0);
+    assert.equal(wakeAmbiguous.json?.error?.code, 'AMBIGUOUS_PEER');
+    assert.match(wakeAmbiguous.json.error.message, new RegExp(wakeTargetAgain.json.peer.id));
+    assert.match(wakeAmbiguous.json.error.message, new RegExp(offlineDupId));
+
+    const wakeUnregistered = await runCliJson(['wake', 'totally-unregistered-chat-title', '--json'], testEnv);
+    assert.notEqual(wakeUnregistered.code, 0);
+    assert.equal(wakeUnregistered.json?.error?.code, 'PEER_NOT_FOUND');
+
+    // E) `stop <UUID-A>` must NEVER match an unrelated pending launch B that merely shares A's saved name.
+    const savedAId = randomUUID();
+    new PeerRegistry(join(brokerDir, 'agy-state')).upsert(savedAId, {
+      enabled: true,
+      name: 'dup-stop-name',
+      cwd: wsDir,
+    });
+    const pendingB = await runCliJson(['spawn', '--name', 'dup-stop-name', '--cwd', wsDir, '--no-wait', '--json'], deferredEnv);
+    assert.equal(pendingB.code, 0);
+    const stopWrongUuid = await runCliJson(['stop', savedAId, '--json'], testEnv);
+    assert.notEqual(stopWrongUuid.code, 0);
+    assert.equal(stopWrongUuid.json?.error?.code, 'PEER_NOT_FOUND');
+    assert.equal(
+      existsSync(join(brokerDir, 'agy-state', 'instances', `${pendingB.json.launchId}.json`)),
+      true,
+      'pending launch B must NOT be killed by stop <savedAId>',
+    );
+
+    // F) `status` never misattributes an external online peer to an unbound pending launch of the same name.
+    const extSameNameId = randomUUID();
+    const extSameName = new IntercomClient();
+    await connect(
+      extSameNameId,
+      {
+        name: 'dup-stop-name',
+        cwd: wsDir,
+        model: 'antigravity',
+        pid: process.pid,
+        startedAt: Date.now(),
+        lastActivity: Date.now(),
+        runtimeId: randomUUID(),
+        pairConsentV1: true,
+        durableMailboxV1: true,
+      },
+      extSameName,
+      brokerUrl,
+    );
+    try {
+      const stUnbound = await runCliJson(['status', '--json'], testEnv);
+      const extRow = stUnbound.json.peers.find((p: any) => p.id === extSameNameId);
+      const pendRow = stUnbound.json.peers.find((p: any) => p.launchId === pendingB.json.launchId);
+      assert.equal(extRow?.managed, false);
+      assert.equal(pendRow?.managed, true);
+      assert.equal(pendRow?.status, 'offline');
+    } finally {
+      await extSameName.disconnect();
+      await runCliJson(['stop', '--all', '--json'], testEnv);
+    }
   } finally {
     await piClient.disconnect();
   }

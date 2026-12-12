@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { basename, dirname } from 'node:path';
+import { existsSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { Asks, type AskItem } from '../../core/ask.ts';
 import { messageContextLines, peerActivity } from '../../core/communication-view.ts';
 import { modelView } from '../../core/model-view.ts';
@@ -46,7 +47,7 @@ import {
 } from './ls.ts';
 import { resolveAgyBin, resolveAgyStateDir, resolveBrokerEntryUrl } from './paths.ts';
 import { formatPiManageResult, managePiPeer, validatePiManageInput } from './pi-launcher.ts';
-import { AgySessionStore, PeerRegistry, assertConversationId } from './store.ts';
+import { AgySessionStore, PeerRegistry, assertConversationId, writeAtomicPrivateJson } from './store.ts';
 
 export type HookNotification = {
   hookEventName: string;
@@ -199,6 +200,7 @@ export class AgyCommsAdapter {
   private fencedConvIds = new Set<string>();
   private authorizedConvIds = new Set<string>();
   private claimedConvIds = new Set<string>();
+  private claimedLaunchIds = new Set<string>();
   private fencedHandles = new Map<string, string>();
   private liveCreds: LiveCreds | null = null;
   private currentName: string | null = null;
@@ -380,7 +382,9 @@ export class AgyCommsAdapter {
     }
     const lsTitle = meta?.title?.trim() || null;
     const saved = this.registry.get(convId);
+    const isBrandNewConv = !saved;
     const envName = this.fencedConvIds.size === 0 ? process.env.PI_COMMS_AGY_NAME?.trim() || null : null;
+    const envLaunchId = this.fencedConvIds.size === 0 ? process.env.PI_COMMS_AGY_LAUNCH_ID?.trim() || null : null;
     const lsTitleChanged = Boolean(lsTitle && saved?.lsTitle && lsTitle !== saved.lsTitle);
     const title =
       envName && !saved?.name
@@ -407,6 +411,17 @@ export class AgyCommsAdapter {
     if (this.client?.isConnected() && title) {
       this.client.updatePresence({ name: title, status: this.busy ? 'working' : 'idle' });
       this.lastPresenceAt = Date.now();
+    }
+    if (envLaunchId && isValidUuid(envLaunchId) && isBrandNewConv && !this.claimedLaunchIds.has(envLaunchId)) {
+      const claimPath = join(this.stateDir, 'launch-claims', `${envLaunchId}.json`);
+      if (!existsSync(claimPath)) {
+        writeAtomicPrivateJson(claimPath, {
+          launchId: envLaunchId,
+          conversationId: convId,
+          claimedAt: new Date().toISOString(),
+        });
+      }
+      this.claimedLaunchIds.add(envLaunchId);
     }
     this.startMaintenanceTimer();
 

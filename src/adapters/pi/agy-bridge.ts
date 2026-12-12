@@ -15,7 +15,7 @@ export const AgyManageInput = Type.Object(
       [Type.Literal('spawn'), Type.Literal('wake'), Type.Literal('list'), Type.Literal('stop')],
       {
         description:
-          'Lifecycle action: spawn opens a visible Antigravity window (or wakes matching saved peer), wake reopens an offline saved peer, list shows online/offline Antigravity peers, stop closes managed window(s).',
+          'Lifecycle action: spawn opens a clean new visible Antigravity window in the target workspace (or returns already_online if one with that name is already running in that workspace), wake reopens an offline saved peer in its saved workspace, list shows online/offline Antigravity peers, stop closes live managed window(s).',
       },
     ),
     name: Type.Optional(
@@ -38,7 +38,7 @@ export const AgyManageInput = Type.Object(
     cwd: Type.Optional(
       Type.String({
         ...NonEmptyText,
-        description: 'Workspace folder for spawn or wake (defaults to this Pi session workspace).',
+        description: 'Workspace folder for spawn (defaults to this Pi session workspace); omit on wake (wake always reopens in the saved workspace).',
       }),
     ),
     model: Type.Optional(
@@ -49,7 +49,7 @@ export const AgyManageInput = Type.Object(
     ),
     fresh: Type.Optional(
       Type.Boolean({
-        description: 'For spawn: open a brand-new Antigravity conversation even if a saved offline peer uses that name.',
+        description: 'For spawn: open a brand-new Antigravity window even if one with that name is already online in this workspace.',
       }),
     ),
     askPermissions: Type.Optional(
@@ -300,6 +300,7 @@ export function formatAgyManageResult(data: unknown, isApprovedPeer?: (id: strin
     permissionMode?: string;
     autoApproved?: boolean;
     autoApproveError?: string;
+    duplicateOnlineName?: boolean;
     peer?: { id?: string; name?: string; cwd?: string; status?: string };
     peers?: Array<{ id: string; name?: string; cwd?: string; status: string; managed: boolean }>;
     stopped?: Array<{ launchId?: string; id?: string; name?: string; forcedKill?: boolean }>;
@@ -331,7 +332,11 @@ export function formatAgyManageResult(data: unknown, isApprovedPeer?: (id: strin
           : obj.action === 'spawned' && obj.autoApproveError
             ? ` Auto-approval did not complete (${obj.autoApproveError}). You can contact it with comms_message or comms_ask (first contact will ask the user to approve).`
             : ' You can contact it with comms_message or comms_ask (first contact will ask the user to approve).';
-    return `${verb}: ${label}${peer.cwd ? ` [${peer.cwd}]` : ''}.${pluginNote}${permNote}${approvalNote}`;
+    const duplicateNote =
+      obj.action === 'spawned' && obj.duplicateOnlineName && peer.name && peer.id
+        ? ` Note: another online peer also uses "${peer.name}"; address this peer by UUID (${peer.id}).`
+        : '';
+    return `${verb}: ${label}${peer.cwd ? ` [${peer.cwd}]` : ''}.${pluginNote}${permNote}${approvalNote}${duplicateNote}`;
   }
 
   if (obj.action === 'stopped') {
