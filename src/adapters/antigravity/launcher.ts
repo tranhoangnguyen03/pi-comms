@@ -816,7 +816,7 @@ function safeUnlinkLauncherScript(stateDir: string, scriptPath: string | undefin
   rmSync(resolve(scriptPath), { force: true });
 }
 
-export function cleanupInstanceFiles(
+function unlinkInstanceFilesUnlocked(
   stateDir: string,
   rec: ManagedInstanceRecord,
   keepCancel = false,
@@ -825,14 +825,8 @@ export function cleanupInstanceFiles(
     const instancesRoot = join(stateDir, 'instances');
     const claimsRoot = join(stateDir, 'launch-claims');
     const instanceFile = getInstanceFilePath(stateDir, rec.launchId);
-    if (isDirectChildOfRealDir(instancesRoot, instanceFile)) {
-      const lockFile = `${instanceFile}.lock`;
-      if (isDirectChildOfRealDir(instancesRoot, lockFile) && existsSync(lockFile)) {
-        tryReclaimStaleLock(resolve(lockFile));
-      }
-      if (!existsSync(lockFile)) {
-        rmSync(resolve(instanceFile), { force: true });
-      }
+    if (isValidInstanceFilePath(stateDir, instanceFile)) {
+      rmSync(resolve(instanceFile), { force: true });
       if (!keepCancel) {
         const cancelFile = `${instanceFile}.cancel`;
         if (isDirectChildOfRealDir(instancesRoot, cancelFile)) {
@@ -849,22 +843,58 @@ export function cleanupInstanceFiles(
   safeUnlinkLauncherScript(stateDir, rec.settingsFilePath);
 }
 
+export function cleanupInstanceFiles(
+  stateDir: string,
+  rec: ManagedInstanceRecord,
+  keepCancel = false,
+): void {
+  if (isSafeLaunchId(rec.launchId)) {
+    const instanceFile = getInstanceFilePath(stateDir, rec.launchId);
+    if (isValidInstanceFilePath(stateDir, instanceFile)) {
+      try {
+        tryWithLaunchLockSync(`${resolve(instanceFile)}.lock`, () => {
+          unlinkInstanceFilesUnlocked(stateDir, rec, keepCancel);
+        });
+      } catch {
+        // Never unlink without lock ownership.
+      }
+      return;
+    }
+    const claimsRoot = join(stateDir, 'launch-claims');
+    const claimPath = getLaunchClaimPath(stateDir, rec.launchId);
+    if (isDirectChildOfRealDir(claimsRoot, claimPath)) {
+      rmSync(resolve(claimPath), { force: true });
+    }
+  }
+  safeUnlinkLauncherScript(stateDir, rec.launcherScriptPath);
+  safeUnlinkLauncherScript(stateDir, rec.settingsFilePath);
+}
+
 async function cleanupInstanceFilesLocked(
   stateDir: string,
   rec: ManagedInstanceRecord,
   keepCancel = false,
 ): Promise<void> {
   if (isSafeLaunchId(rec.launchId)) {
-    const instancesRoot = join(stateDir, 'instances');
-    const claimsRoot = join(stateDir, 'launch-claims');
     const instanceFile = getInstanceFilePath(stateDir, rec.launchId);
-    await removeInstanceFileLocked(stateDir, instanceFile);
-    if (!keepCancel) {
-      const cancelFile = `${instanceFile}.cancel`;
-      if (isDirectChildOfRealDir(instancesRoot, cancelFile)) {
-        rmSync(resolve(cancelFile), { force: true });
+    if (isValidInstanceFilePath(stateDir, instanceFile)) {
+      const resolvedInstanceFile = resolve(instanceFile);
+      try {
+        await withLaunchLock(
+          `${resolvedInstanceFile}.lock`,
+          async () => {
+            if (isValidInstanceFilePath(stateDir, resolvedInstanceFile)) {
+              unlinkInstanceFilesUnlocked(stateDir, rec, keepCancel);
+            }
+          },
+          5_000,
+        );
+      } catch {
+        // Never unlink without lock ownership; stale records are reclaimed by pruneStaleInstances once exited.
       }
+      return;
     }
+    const claimsRoot = join(stateDir, 'launch-claims');
     const claimPath = getLaunchClaimPath(stateDir, rec.launchId);
     if (isDirectChildOfRealDir(claimsRoot, claimPath)) {
       rmSync(resolve(claimPath), { force: true });
@@ -936,7 +966,31 @@ export function pruneStaleInstances(stateDir: string, now = Date.now()): Managed
     if (isManagedInstanceLive(rec, now)) {
       live.push(rec);
     } else {
-      cleanupInstanceFiles(stateDir, rec);
+      const instanceFile = getInstanceFilePath(stateDir, rec.launchId);
+      if (!isValidInstanceFilePath(stateDir, instanceFile)) continue;
+      try {
+        const locked = tryWithLaunchLockSync<ManagedInstanceRecord | null>(`${resolve(instanceFile)}.lock`, () => {
+          if (!isValidInstanceFilePath(stateDir, instanceFile) || !isRegularFileNoSymlink(instanceFile)) {
+            return null;
+          }
+          const latest = readJsonSafe<ManagedInstanceRecord>(instanceFile);
+          if (!latest) return null;
+          if (isManagedInstanceLive(latest, now)) {
+            return latest;
+          }
+          unlinkInstanceFilesUnlocked(stateDir, latest);
+          safeUnlinkLauncherScript(stateDir, rec.launcherScriptPath);
+          safeUnlinkLauncherScript(stateDir, rec.settingsFilePath);
+          return null;
+        });
+        if (!locked.acquired) {
+          live.push(rec);
+        } else if (locked.value) {
+          live.push(locked.value);
+        }
+      } catch {
+        live.push(rec);
+      }
     }
   }
   const instancesDir = join(stateDir, 'instances');
@@ -1330,6 +1384,31 @@ export function tryReclaimStaleLock(lockPath: string): void {
         rmSync(reclaimDir, { recursive: true, force: true });
       } catch {}
     }
+  }
+}
+
+export function tryWithLaunchLockSync<T>(
+  lockPath: string,
+  fn: () => T,
+): { acquired: true; value: T } | { acquired: false } {
+  tryReclaimStaleLock(lockPath);
+  const token = randomUUID();
+  try {
+    writeFileSync(lockPath, `${process.pid}\n${Date.now()}\n${token}\n`, { flag: 'wx', mode: 0o600 });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EEXIST' || (process.platform === 'win32' && (code === 'EACCES' || code === 'EPERM'))) {
+      return { acquired: false };
+    }
+    throw err;
+  }
+  try {
+    return { acquired: true, value: fn() };
+  } finally {
+    try {
+      const lines = readFileSync(lockPath, 'utf8').trim().split('\n');
+      if (lines[2] === token) rmSync(lockPath, { force: true });
+    } catch {}
   }
 }
 

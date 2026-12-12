@@ -1520,7 +1520,9 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(fastExitNode)} "$@"
 
     const dotLockLaunchId = randomUUID();
     const dotLockInstPath = join(agyStateDir, 'instances', `${dotLockLaunchId}.json.lock`);
+    const dotLockCancelPath = `${dotLockInstPath}.cancel`;
     writeFileSync(dotLockInstPath, `${process.pid}\n${Date.now()}\nactive-token\n`, { mode: 0o600 });
+    writeFileSync(dotLockCancelPath, String(Date.now()), { mode: 0o600 });
     const symEntryLaunchId = randomUUID();
     const symEntryOutside = join(shortRoot, 'sym-entry-outside.json');
     const symEntryLink = join(agyStateDir, 'instances', `${symEntryLaunchId}.json`);
@@ -1553,9 +1555,12 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(fastExitNode)} "$@"
         () => ({ code: 0 }),
         (err: any) => ({ code: typeof err?.code === 'number' ? err.code : 1 }),
       );
-      assert.equal(dotLockRes.code, 7);
+      assert.equal(dotLockRes.code, 7, 'cli.ts must ignore .json.lock despite .cancel sidecar and still spawn fastExitBin');
       assert.equal(existsSync(dotLockInstPath), true, 'cli.ts must ignore PI_COMMS_AGY_INSTANCE_FILE ending in .json.lock');
+      assert.equal(existsSync(dotLockCancelPath), true);
       assert.equal(existsSync(`${dotLockInstPath}.lock`), false);
+      await removeInstanceFileLocked(agyStateDir, dotLockInstPath);
+      assert.equal(existsSync(dotLockInstPath), true, 'removeInstanceFileLocked must reject .json.lock directly');
 
       if (agyEntrySymlinked) {
         assert.equal(
@@ -1566,10 +1571,46 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(fastExitNode)} "$@"
         assert.equal(existsSync(symEntryOutside), true);
       }
     } finally {
+      rmSync(dotLockCancelPath, { force: true });
       rmSync(dotLockInstPath, { force: true });
       rmSync(`${dotLockInstPath}.lock`, { force: true });
       rmSync(symEntryLink, { force: true });
       rmSync(symEntryOutside, { force: true });
+    }
+
+    const lockedPruneId = randomUUID();
+    const lockedPruneInst = join(agyStateDir, 'instances', `${lockedPruneId}.json`);
+    const lockedPruneLock = `${lockedPruneInst}.lock`;
+    const lockedPruneScript = join(agyStateDir, 'launchers', `${lockedPruneId}.sh`);
+    mkdirSync(join(agyStateDir, 'launchers'), { recursive: true });
+    writeFileSync(lockedPruneScript, '#!/usr/bin/env bash\n', { mode: 0o700 });
+    writeFileSync(
+      lockedPruneInst,
+      JSON.stringify({
+        launchId: lockedPruneId,
+        name: 'locked-prune-agy',
+        cwd: wsDir,
+        launcherScriptPath: lockedPruneScript,
+        startedAt: '2020-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    );
+    writeFileSync(lockedPruneLock, `${process.pid}\n${Date.now()}\nheld-prune\n`, { mode: 0o600 });
+    try {
+      const keptWhileLocked = pruneStaleInstances(agyStateDir, Date.now());
+      assert.equal(keptWhileLocked.some((r) => r.launchId === lockedPruneId), true, 'locked stale AGY record must stay live while lock is held');
+      assert.equal(existsSync(lockedPruneInst), true);
+      assert.equal(existsSync(lockedPruneScript), true);
+      assert.equal(existsSync(lockedPruneLock), true);
+      rmSync(lockedPruneLock, { force: true });
+      const afterUnlock = pruneStaleInstances(agyStateDir, Date.now());
+      assert.equal(afterUnlock.some((r) => r.launchId === lockedPruneId), false, 'stale AGY record must prune once lock is released');
+      assert.equal(existsSync(lockedPruneInst), false);
+      assert.equal(existsSync(lockedPruneScript), false);
+    } finally {
+      rmSync(lockedPruneLock, { force: true });
+      rmSync(lockedPruneInst, { force: true });
+      rmSync(lockedPruneScript, { force: true });
     }
 
     const outsideInst = join(shortRoot, 'outside-instance.json');

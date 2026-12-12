@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -1087,7 +1088,7 @@ nohup bash "$1" >/dev/null 2>&1 &
       rmSync(symPiExtDir, { recursive: true, force: true });
     }
 
-    // Symlinked `<uuid>.json` entry inside real `pi-instances/` is ignored by `list` without reading or unlinking target.
+    // Symlinked `<uuid>.json` entry inside real `pi-instances/` is ignored cleanly even within startup grace without following or unlinking it.
     const symPiEntryLaunchId = randomUUID();
     const symPiEntryTarget = join(shortRoot, 'sym-pi-entry-outside.json');
     const symPiEntryLink = join(stateDir, 'pi-instances', `${symPiEntryLaunchId}.json`);
@@ -1099,7 +1100,6 @@ nohup bash "$1" >/dev/null 2>&1 &
         sessionId: randomUUID(),
         name: 'sym-entry-pi',
         cwd: wsDir,
-        piPid: process.pid,
         startedAt: new Date().toISOString(),
       }),
       'utf8',
@@ -1113,6 +1113,11 @@ nohup bash "$1" >/dev/null 2>&1 &
     }
     try {
       if (piEntrySymlinked) {
+        assert.equal(
+          pruneStalePiInstances(stateDir).some((r) => r.launchId === symPiEntryLaunchId),
+          false,
+          'pruneStalePiInstances must ignore symlinked .json entries even inside startup grace',
+        );
         const listedWithSymEntry = await managePiPeer(
           { action: 'list' },
           { ...opts, listOnlineSessions: async () => [] },
@@ -1122,11 +1127,63 @@ nohup bash "$1" >/dev/null 2>&1 &
           false,
           'list must ignore symlinked .json entries inside real pi-instances/',
         );
+        assert.equal(
+          pruneStalePiInstances(stateDir, Date.now() + 120_000).some((r) => r.launchId === symPiEntryLaunchId),
+          false,
+        );
+        assert.equal(lstatSync(symPiEntryLink).isSymbolicLink(), true, 'symlink entry must stay untouched');
         assert.equal(existsSync(symPiEntryTarget), true);
       }
     } finally {
       rmSync(symPiEntryLink, { force: true });
       rmSync(symPiEntryTarget, { force: true });
+    }
+
+    // Lock-aware Pi pruning skips records and sidecars while per-instance lock is held, then prunes after release.
+    const lockedPiId = randomUUID();
+    const lockedPiInst = join(stateDir, 'pi-instances', `${lockedPiId}.json`);
+    const lockedPiLock = `${lockedPiInst}.lock`;
+    const lockedPiScript = join(stateDir, 'pi-launchers', `${lockedPiId}.sh`);
+    const lockedPiPid = join(stateDir, 'pi-launchers', `${lockedPiId}.pid`);
+    mkdirSync(join(stateDir, 'pi-instances'), { recursive: true });
+    mkdirSync(join(stateDir, 'pi-launchers'), { recursive: true });
+    const deadPruneChild = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+    const deadPrunePid = deadPruneChild.pid!;
+    await new Promise<void>((resolvePromise) => deadPruneChild.once('exit', () => resolvePromise()));
+    writeFileSync(lockedPiScript, '#!/usr/bin/env bash\n', { mode: 0o700 });
+    writeFileSync(lockedPiPid, String(deadPrunePid), 'utf8');
+    writeFileSync(
+      lockedPiInst,
+      JSON.stringify({
+        launchId: lockedPiId,
+        sessionId: randomUUID(),
+        name: 'locked-prune-pi',
+        cwd: wsDir,
+        launcherScriptPath: lockedPiScript,
+        pidFilePath: lockedPiPid,
+        startedAt: '2020-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    );
+    writeFileSync(lockedPiLock, `${process.pid}\n${Date.now()}\nheld-pi-prune\n`, { mode: 0o600 });
+    try {
+      const keptPi = pruneStalePiInstances(stateDir, Date.now());
+      assert.equal(keptPi.some((r) => r.launchId === lockedPiId), true, 'locked stale Pi record must stay live while lock is held');
+      assert.equal(existsSync(lockedPiInst), true);
+      assert.equal(existsSync(lockedPiScript), true);
+      assert.equal(existsSync(lockedPiPid), true);
+      assert.equal(existsSync(lockedPiLock), true);
+      rmSync(lockedPiLock, { force: true });
+      const afterPi = pruneStalePiInstances(stateDir, Date.now());
+      assert.equal(afterPi.some((r) => r.launchId === lockedPiId), false, 'stale Pi record must prune cleanly once lock is released');
+      assert.equal(existsSync(lockedPiInst), false);
+      assert.equal(existsSync(lockedPiScript), false);
+      assert.equal(existsSync(lockedPiPid), false);
+    } finally {
+      rmSync(lockedPiLock, { force: true });
+      rmSync(lockedPiInst, { force: true });
+      rmSync(lockedPiScript, { force: true });
+      rmSync(lockedPiPid, { force: true });
     }
 
     // waitForPiPeerOnline throws PI_EXITED_EARLY if instanceFile vanishes right as the session appears online.

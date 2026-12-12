@@ -34,6 +34,7 @@ import {
   resolveExecutableOnPath,
   resolveNodeExecutable,
   tryReclaimStaleLock,
+  tryWithLaunchLockSync,
   withLaunchLock,
   type PidCheckState,
 } from './launcher.ts';
@@ -432,18 +433,29 @@ async function updatePiInstanceFileLocked(
   );
 }
 
+function unlinkPiInstanceFilesUnlocked(stateDir: string, rec: ManagedPiInstanceRecord): void {
+  if (isSafeLaunchId(rec.launchId)) {
+    const instanceFile = getPiInstanceFilePath(stateDir, rec.launchId);
+    if (isValidPiInstanceFilePath(stateDir, instanceFile)) {
+      rmSync(resolve(instanceFile), { force: true });
+    }
+  }
+  safeUnlinkUnderDir(join(stateDir, 'pi-launchers'), rec.launcherScriptPath);
+  safeUnlinkUnderDir(join(stateDir, 'pi-launchers'), rec.pidFilePath);
+}
+
 function cleanupPiInstanceFiles(stateDir: string, rec: ManagedPiInstanceRecord): void {
   if (isSafeLaunchId(rec.launchId)) {
-    const instancesRoot = join(stateDir, 'pi-instances');
     const instanceFile = getPiInstanceFilePath(stateDir, rec.launchId);
-    if (isDirectChildOfRealDir(instancesRoot, instanceFile)) {
-      const lockFile = `${instanceFile}.lock`;
-      if (isDirectChildOfRealDir(instancesRoot, lockFile) && existsSync(lockFile)) {
-        tryReclaimStaleLock(resolve(lockFile));
+    if (isValidPiInstanceFilePath(stateDir, instanceFile)) {
+      try {
+        tryWithLaunchLockSync(`${resolve(instanceFile)}.lock`, () => {
+          unlinkPiInstanceFilesUnlocked(stateDir, rec);
+        });
+      } catch {
+        // Never unlink without lock ownership.
       }
-      if (!existsSync(lockFile)) {
-        safeUnlinkUnderDir(instancesRoot, instanceFile);
-      }
+      return;
     }
   }
   safeUnlinkUnderDir(join(stateDir, 'pi-launchers'), rec.launcherScriptPath);
@@ -460,7 +472,7 @@ async function cleanupPiInstanceFilesLocked(stateDir: string, rec: ManagedPiInst
           `${resolvedInstanceFile}.lock`,
           async () => {
             if (isValidPiInstanceFilePath(stateDir, resolvedInstanceFile)) {
-              rmSync(resolvedInstanceFile, { force: true });
+              unlinkPiInstanceFilesUnlocked(stateDir, rec);
             }
           },
           5_000,
@@ -468,6 +480,7 @@ async function cleanupPiInstanceFilesLocked(stateDir: string, rec: ManagedPiInst
       } catch {
         // Never unlink without lock ownership; stale records are reclaimed by pruneStalePiInstances once exited.
       }
+      return;
     }
   }
   safeUnlinkUnderDir(join(stateDir, 'pi-launchers'), rec.launcherScriptPath);
@@ -605,7 +618,31 @@ export function pruneStalePiInstances(stateDir: string, now = Date.now()): Manag
     if (isManagedPiInstanceLive(rec, now)) {
       live.push(rec);
     } else {
-      cleanupPiInstanceFiles(stateDir, rec);
+      const instanceFile = getPiInstanceFilePath(stateDir, rec.launchId);
+      if (!isValidPiInstanceFilePath(stateDir, instanceFile)) continue;
+      try {
+        const locked = tryWithLaunchLockSync<ManagedPiInstanceRecord | null>(`${resolve(instanceFile)}.lock`, () => {
+          if (!isValidPiInstanceFilePath(stateDir, instanceFile) || !isRegularFileNoSymlink(instanceFile)) {
+            return null;
+          }
+          const latest = readJsonSafe<ManagedPiInstanceRecord>(instanceFile);
+          if (!latest) return null;
+          if (isManagedPiInstanceLive(latest, now)) {
+            return latest;
+          }
+          unlinkPiInstanceFilesUnlocked(stateDir, latest);
+          safeUnlinkUnderDir(join(stateDir, 'pi-launchers'), rec.launcherScriptPath);
+          safeUnlinkUnderDir(join(stateDir, 'pi-launchers'), rec.pidFilePath);
+          return null;
+        });
+        if (!locked.acquired) {
+          live.push(rec);
+        } else if (locked.value) {
+          live.push(locked.value);
+        }
+      } catch {
+        live.push(rec);
+      }
     }
   }
   const instancesDir = join(stateDir, 'pi-instances');
