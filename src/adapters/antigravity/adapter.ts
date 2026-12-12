@@ -45,7 +45,13 @@ import {
   type ConversationMetadata,
   type LiveCreds,
 } from './ls.ts';
-import { isWithinDir, resolveAgyBin, resolveAgyStateDir, resolveBrokerEntryUrl } from './paths.ts';
+import {
+  ensurePrivateDir,
+  isDirectChildOfRealDir,
+  resolveAgyBin,
+  resolveAgyStateDir,
+  resolveBrokerEntryUrl,
+} from './paths.ts';
 import { formatPiManageResult, managePiPeer, validatePiManageInput } from './pi-launcher.ts';
 import { AgySessionStore, PeerRegistry, assertConversationId, writeAtomicPrivateJson } from './store.ts';
 
@@ -400,7 +406,8 @@ export class AgyCommsAdapter {
     if (envLaunchId && isValidUuid(envLaunchId) && isBrandNewConv && !this.claimedLaunchIds.has(envLaunchId)) {
       const claimsRoot = join(this.stateDir, 'launch-claims');
       const claimPath = join(claimsRoot, `${envLaunchId}.json`);
-      if (isWithinDir(claimsRoot, claimPath) && !existsSync(claimPath)) {
+      ensurePrivateDir(claimsRoot);
+      if (isDirectChildOfRealDir(claimsRoot, claimPath) && !existsSync(claimPath)) {
         writeAtomicPrivateJson(claimPath, {
           launchId: envLaunchId,
           conversationId: convId,

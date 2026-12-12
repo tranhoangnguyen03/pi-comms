@@ -740,6 +740,31 @@ export async function updateInstanceFileLocked(
   );
 }
 
+export async function removeInstanceFileLocked(
+  stateDir: string,
+  instanceFile: string,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const instancesRoot = join(stateDir, 'instances');
+  if (!isDirectChildOfRealDir(instancesRoot, instanceFile)) return;
+  const resolvedInstanceFile = resolve(instanceFile);
+  try {
+    await withLaunchLock(
+      `${resolvedInstanceFile}.lock`,
+      async () => {
+        if (isDirectChildOfRealDir(instancesRoot, resolvedInstanceFile)) {
+          rmSync(resolvedInstanceFile, { force: true });
+        }
+      },
+      timeoutMs,
+    );
+  } catch {
+    if (isDirectChildOfRealDir(instancesRoot, resolvedInstanceFile)) {
+      rmSync(resolvedInstanceFile, { force: true });
+    }
+  }
+}
+
 export async function reconcileLaunchClaims(stateDir: string, instances: ManagedInstanceRecord[]): Promise<void> {
   const instancesRoot = join(stateDir, 'instances');
   const claimsRoot = join(stateDir, 'launch-claims');
@@ -795,21 +820,21 @@ export function cleanupInstanceFiles(
     const claimsRoot = join(stateDir, 'launch-claims');
     const instanceFile = getInstanceFilePath(stateDir, rec.launchId);
     if (isDirectChildOfRealDir(instancesRoot, instanceFile)) {
-      rmSync(resolve(instanceFile), { force: true, maxRetries: 5, retryDelay: 20 });
+      rmSync(resolve(instanceFile), { force: true });
       const lockFile = `${instanceFile}.lock`;
-      if (isDirectChildOfRealDir(instancesRoot, lockFile)) {
-        rmSync(resolve(lockFile), { force: true, maxRetries: 5, retryDelay: 20 });
+      if (isDirectChildOfRealDir(instancesRoot, lockFile) && existsSync(lockFile)) {
+        tryReclaimStaleLock(resolve(lockFile));
       }
       if (!keepCancel) {
         const cancelFile = `${instanceFile}.cancel`;
         if (isDirectChildOfRealDir(instancesRoot, cancelFile)) {
-          rmSync(resolve(cancelFile), { force: true, maxRetries: 5, retryDelay: 20 });
+          rmSync(resolve(cancelFile), { force: true });
         }
       }
     }
     const claimPath = getLaunchClaimPath(stateDir, rec.launchId);
     if (isDirectChildOfRealDir(claimsRoot, claimPath)) {
-      rmSync(resolve(claimPath), { force: true, maxRetries: 5, retryDelay: 20 });
+      rmSync(resolve(claimPath), { force: true });
     }
   }
   safeUnlinkLauncherScript(stateDir, rec.launcherScriptPath);
@@ -885,14 +910,22 @@ export function pruneStaleInstances(stateDir: string, now = Date.now()): Managed
   if (existsSync(instancesDir)) {
     try {
       for (const file of readdirSync(instancesDir)) {
-        if (!file.endsWith('.json.cancel')) continue;
-        const full = join(instancesDir, file);
-        if (!isDirectChildOfRealDir(instancesDir, full)) continue;
-        try {
-          if (now - statSync(full).mtimeMs > NEW_INSTANCE_GRACE_MS * 2) {
-            rmSync(full, { force: true, maxRetries: 5, retryDelay: 20 });
+        if (file.endsWith('.json.cancel')) {
+          const full = join(instancesDir, file);
+          if (!isDirectChildOfRealDir(instancesDir, full)) continue;
+          try {
+            if (now - statSync(full).mtimeMs > NEW_INSTANCE_GRACE_MS * 2) {
+              rmSync(full, { force: true });
+            }
+          } catch {}
+        } else if (file.endsWith('.json.lock')) {
+          const full = join(instancesDir, file);
+          if (!isDirectChildOfRealDir(instancesDir, full)) continue;
+          const baseJson = join(instancesDir, file.slice(0, -'.lock'.length));
+          if (!existsSync(baseJson)) {
+            tryReclaimStaleLock(full);
           }
-        } catch {}
+        }
       }
     } catch {}
   }
@@ -908,7 +941,7 @@ export function pruneStaleInstances(stateDir: string, now = Date.now()): Managed
         if (!isDirectChildOfRealDir(claimsDir, full)) continue;
         try {
           if (now - statSync(full).mtimeMs > NEW_INSTANCE_GRACE_MS * 2) {
-            rmSync(full, { force: true, maxRetries: 5, retryDelay: 20 });
+            rmSync(full, { force: true });
           }
         } catch {}
       }

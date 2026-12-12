@@ -1038,6 +1038,88 @@ nohup bash "$1" >/dev/null 2>&1 &
         /UNSAFE_CMD_WRAPPER/,
       );
     }
+
+    // Symlinked `pi-instances/` directory is ignored cleanly without reading or unlinking external files.
+    const symPiStateDir = join(shortRoot, 'sym-pi-state');
+    const symPiExtDir = join(shortRoot, 'sym-pi-ext');
+    const symPiLink = join(symPiStateDir, 'pi-instances');
+    const symPiLaunchId = randomUUID();
+    const symPiTargetFile = join(symPiExtDir, `${symPiLaunchId}.json`);
+    mkdirSync(symPiStateDir, { recursive: true });
+    mkdirSync(symPiExtDir, { recursive: true });
+    writeFileSync(
+      symPiTargetFile,
+      JSON.stringify({
+        launchId: symPiLaunchId,
+        sessionId: randomUUID(),
+        name: 'escaped-pi',
+        cwd: wsDir,
+        piPid: process.pid,
+        startedAt: new Date().toISOString(),
+      }),
+      'utf8',
+    );
+    symlinkSync(symPiExtDir, symPiLink, isWin ? 'junction' : 'dir');
+    try {
+      const listedFromSym = await managePiPeer(
+        { action: 'list' },
+        {
+          ...opts,
+          stateDir: symPiStateDir,
+          listOnlineSessions: async () => [],
+        },
+      );
+      assert.equal(listedFromSym.peers?.length ?? 0, 0);
+      assert.equal(existsSync(symPiTargetFile), true);
+    } finally {
+      if (isWin) {
+        try {
+          rmSync(symPiLink, { force: true });
+        } catch {
+          try {
+            rmdirSync(symPiLink);
+          } catch {}
+        }
+      } else {
+        rmSync(symPiLink, { force: true });
+      }
+      rmSync(symPiStateDir, { recursive: true, force: true });
+      rmSync(symPiExtDir, { recursive: true, force: true });
+    }
+
+    // waitForPiPeerOnline throws PI_EXITED_EARLY if instanceFile vanishes right as the session appears online.
+    const vanishTerminal = join(binDir, isWin ? 'vanish-terminal.ps1' : 'vanish-terminal');
+    if (isWin) {
+      writeFileSync(vanishTerminal, 'param([string]$script)\r\nexit 0\r\n', 'utf8');
+    } else {
+      writeFileSync(vanishTerminal, '#!/usr/bin/env bash\nexit 0\n', { mode: 0o700 });
+      chmodSync(vanishTerminal, 0o700);
+    }
+    await assert.rejects(
+      () =>
+        managePiPeer(
+          { action: 'spawn', name: 'vanish-pi', cwd: wsDir },
+          {
+            ...opts,
+            env: { ...testEnv, PI_COMMS_TERMINAL: vanishTerminal },
+            listOnlineSessions: async () => {
+              const instDir = join(stateDir, 'pi-instances');
+              if (!existsSync(instDir)) return [];
+              for (const f of readdirSync(instDir)) {
+                if (!f.endsWith('.json') || f.includes('.tmp.')) continue;
+                const full = join(instDir, f);
+                const rec = JSON.parse(readFileSync(full, 'utf8'));
+                if (rec.name === 'vanish-pi') {
+                  rmSync(full, { force: true });
+                  return [{ id: rec.sessionId, name: 'vanish-pi', cwd: wsDir, pid: 0 }];
+                }
+              }
+              return [];
+            },
+          },
+        ),
+      /PI_EXITED_EARLY/,
+    );
   } finally {
     await agyClient.disconnect();
   }

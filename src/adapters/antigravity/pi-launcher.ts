@@ -4,6 +4,7 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  lstatSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -409,6 +410,12 @@ function cleanupPiInstanceFiles(stateDir: string, rec: ManagedPiInstanceRecord):
 function readManagedPiInstances(stateDir: string): ManagedPiInstanceRecord[] {
   const dir = join(stateDir, 'pi-instances');
   if (!existsSync(dir)) return [];
+  try {
+    const dirStat = lstatSync(dir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return [];
+  } catch {
+    return [];
+  }
   let files: string[] = [];
   try {
     files = readdirSync(dir);
@@ -419,7 +426,9 @@ function readManagedPiInstances(stateDir: string): ManagedPiInstanceRecord[] {
   for (const file of files) {
     if (!file.endsWith('.json') || file.includes('.tmp.')) continue;
     const expectedLaunchId = file.slice(0, -'.json'.length);
-    const parsed = readJsonSafe<Partial<ManagedPiInstanceRecord>>(join(dir, file));
+    const fullPath = join(dir, file);
+    if (!isDirectChildOfRealDir(dir, fullPath)) continue;
+    const parsed = readJsonSafe<Partial<ManagedPiInstanceRecord>>(fullPath);
     if (
       parsed &&
       typeof parsed.launchId === 'string' &&
@@ -1124,22 +1133,23 @@ async function waitForPiPeerOnline(opts: ManagePiPeerOptions & {
       );
       if (match) {
         const current = readJsonSafe<ManagedPiInstanceRecord>(opts.instanceFile);
-        if (current) {
-          const finalFilePid = capturedShellPid ?? readPidFromFile(current.pidFilePath);
-          const finalShellMarker =
-            capturedShellStartMarker ??
-            (finalFilePid ? inspectProcess(finalFilePid).startMarker ?? undefined : undefined);
-          const piStartMarker = match.pid ? inspectProcess(match.pid).startMarker ?? undefined : undefined;
-          writeAtomicPrivateJson(opts.instanceFile, {
-            ...current,
-            ...(finalFilePid ? { shellPid: finalFilePid } : {}),
-            ...(finalShellMarker ? { shellStartMarker: finalShellMarker } : {}),
-            ...(match.pid ? { piPid: match.pid } : {}),
-            ...(piStartMarker ? { piStartMarker } : {}),
-            name: match.name && match.name !== match.id ? match.name : current.name,
-            updatedAt: new Date().toISOString(),
-          });
+        if (!current) {
+          throw new Error(`PI_EXITED_EARLY: Pi peer "${label}" closed before connecting to pi-comms.`);
         }
+        const finalFilePid = capturedShellPid ?? readPidFromFile(current.pidFilePath);
+        const finalShellMarker =
+          capturedShellStartMarker ??
+          (finalFilePid ? inspectProcess(finalFilePid).startMarker ?? undefined : undefined);
+        const piStartMarker = match.pid ? inspectProcess(match.pid).startMarker ?? undefined : undefined;
+        writeAtomicPrivateJson(opts.instanceFile, {
+          ...current,
+          ...(finalFilePid ? { shellPid: finalFilePid } : {}),
+          ...(finalShellMarker ? { shellStartMarker: finalShellMarker } : {}),
+          ...(match.pid ? { piPid: match.pid } : {}),
+          ...(piStartMarker ? { piStartMarker } : {}),
+          name: match.name && match.name !== match.id ? match.name : current.name,
+          updatedAt: new Date().toISOString(),
+        });
         return { session: match, allOnline: liveAll };
       }
 

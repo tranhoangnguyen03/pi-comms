@@ -21,7 +21,15 @@ import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { INTERCOM_PACKAGE_VERSION } from '../../transport/broker/runtime-claim.ts';
 import { cleanSubprocessEnv, deleteEnvKeys } from './ls.ts';
-import { cmdSpawn, cmdStatus, cmdStop, cmdWake, inspectProcess, updateInstanceFileLocked } from './launcher.ts';
+import {
+  cmdSpawn,
+  cmdStatus,
+  cmdStop,
+  cmdWake,
+  inspectProcess,
+  removeInstanceFileLocked,
+  updateInstanceFileLocked,
+} from './launcher.ts';
 import {
   getEnvPath,
   getHomeDir,
@@ -818,18 +826,17 @@ Notes:
     absolute PI_COMMS_BROKER_DIR across Pi and agy shells to isolate or override.`);
 }
 
-function cleanupTrackedInstanceFiles(
+async function cleanupTrackedInstanceFiles(
   instanceFile: string | undefined,
   scriptPath: string | undefined,
   settingsFilePath?: string,
   tempSettingsFilePath?: string,
   launchId?: string,
-): void {
-  if (instanceFile) {
-    rmSync(instanceFile, { force: true, maxRetries: 5, retryDelay: 20 });
-    rmSync(`${instanceFile}.lock`, { force: true, maxRetries: 5, retryDelay: 20 });
-  }
+): Promise<void> {
   const stateDir = resolveAgyStateDir();
+  if (instanceFile) {
+    await removeInstanceFileLocked(stateDir, instanceFile);
+  }
   const launchersRoot = join(stateDir, 'launchers');
   for (const extraPath of [scriptPath, settingsFilePath]) {
     if (extraPath && isDirectChildOfRealDir(launchersRoot, extraPath)) {
@@ -843,7 +850,7 @@ function cleanupTrackedInstanceFiles(
     const claimsRoot = join(stateDir, 'launch-claims');
     const claimPath = join(claimsRoot, `${launchId}.json`);
     if (isDirectChildOfRealDir(claimsRoot, claimPath)) {
-      rmSync(resolve(claimPath), { force: true, maxRetries: 5, retryDelay: 20 });
+      rmSync(resolve(claimPath), { force: true });
     }
   }
 }
@@ -942,7 +949,12 @@ async function main() {
     return;
   }
 
-  const instanceFile = process.env.PI_COMMS_AGY_INSTANCE_FILE?.trim() || undefined;
+  const rawInstanceFile = process.env.PI_COMMS_AGY_INSTANCE_FILE?.trim() || undefined;
+  const instancesRoot = join(resolveAgyStateDir(), 'instances');
+  const instanceFile =
+    rawInstanceFile && isDirectChildOfRealDir(instancesRoot, rawInstanceFile)
+      ? resolve(rawInstanceFile)
+      : undefined;
   const cancelFile = instanceFile ? `${instanceFile}.cancel` : undefined;
   const isLaunchCancelled = () =>
     Boolean(instanceFile && ((cancelFile && existsSync(cancelFile)) || !existsSync(instanceFile)));
@@ -991,7 +1003,7 @@ async function main() {
     agyArgs.push(...parsed.passArgs);
 
     if (isLaunchCancelled()) {
-      cleanupTrackedInstanceFiles(
+      await cleanupTrackedInstanceFiles(
         instanceFile,
         trackedScriptPath,
         trackedSettingsFilePath,
@@ -1003,7 +1015,7 @@ async function main() {
 
     spawnSpec = resolveWinSpawnSpec(agyBin, agyArgs);
   } catch (err) {
-    cleanupTrackedInstanceFiles(
+    await cleanupTrackedInstanceFiles(
       instanceFile,
       trackedScriptPath,
       trackedSettingsFilePath,
@@ -1041,7 +1053,7 @@ async function main() {
       ...(spawnSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
   } catch (err) {
-    cleanupTrackedInstanceFiles(
+    await cleanupTrackedInstanceFiles(
       instanceFile,
       trackedScriptPath,
       trackedSettingsFilePath,
@@ -1088,7 +1100,7 @@ async function main() {
   if (isLaunchCancelled()) {
     detachSignals();
     await killCancelledChild(child);
-    cleanupTrackedInstanceFiles(
+    await cleanupTrackedInstanceFiles(
       instanceFile,
       trackedScriptPath,
       trackedSettingsFilePath,
@@ -1115,7 +1127,7 @@ async function main() {
       if (isLaunchCancelled()) {
         detachSignals();
         await killCancelledChild(child);
-        cleanupTrackedInstanceFiles(
+        await cleanupTrackedInstanceFiles(
           instanceFile,
           trackedScriptPath,
           trackedSettingsFilePath,
@@ -1142,7 +1154,7 @@ async function main() {
       if (isLaunchCancelled()) {
         detachSignals();
         await killCancelledChild(child);
-        cleanupTrackedInstanceFiles(
+        await cleanupTrackedInstanceFiles(
           instanceFile,
           trackedScriptPath,
           trackedSettingsFilePath,
@@ -1156,7 +1168,7 @@ async function main() {
 
   const outcome = await childDone;
   detachSignals();
-  cleanupTrackedInstanceFiles(
+  await cleanupTrackedInstanceFiles(
     instanceFile,
     trackedScriptPath,
     trackedSettingsFilePath,

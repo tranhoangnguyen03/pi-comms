@@ -19,7 +19,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import test, { after } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -63,6 +63,8 @@ const [
     pruneStaleInstances,
     readManagedInstances,
     reconcileLaunchClaims,
+    removeInstanceFileLocked,
+    updateInstanceFileLocked,
   },
   { cleanSubprocessEnv, deleteEnvKeys },
   { pathsEqual, resolveWinSpawnSpec },
@@ -493,7 +495,9 @@ test('cli.ts forwards SIGTERM to child agy and cleans instance files without lea
   const sigChildNode = join(binDir, 'sig-child-agy.mjs');
   const sigReady = join(shortRoot, 'sig-ready.txt');
   const sigMarker = join(shortRoot, 'sig-caught.txt');
-  const instanceFile = join(shortRoot, 'tracked-instance.json');
+  const instancesDir = join(brokerDir, 'agy-state', 'instances');
+  mkdirSync(instancesDir, { recursive: true });
+  const instanceFile = join(instancesDir, 'sig-test.json');
   writeFileSync(
     sigChildNode,
     `import { writeFileSync } from 'node:fs';
@@ -1349,6 +1353,29 @@ nohup bash "$1" >/dev/null 2>&1 &
     }
 
     // L) Fast child exit during instance lock contention propagates exit code and cleans up instead of hanging.
+    const fastExitNode = join(binDir, 'fast-exit-agy.mjs');
+    const fastExitBin = isWin ? fastExitNode : join(binDir, 'fast-exit-agy');
+    const fastExitPidFile = join(shortRoot, 'fast-exit-pid.txt');
+    writeFileSync(
+      fastExitNode,
+      `import { writeFileSync } from 'node:fs';
+if (process.env.PC_FAST_EXIT_PID_FILE) {
+  writeFileSync(process.env.PC_FAST_EXIT_PID_FILE, String(process.pid), 'utf8');
+}
+process.exit(7);
+`,
+      'utf8',
+    );
+    if (!isWin) {
+      writeFileSync(
+        fastExitBin,
+        `#!/usr/bin/env bash
+exec ${JSON.stringify(process.execPath)} ${JSON.stringify(fastExitNode)} "$@"
+`,
+        { mode: 0o700 },
+      );
+      chmodSync(fastExitBin, 0o700);
+    }
     const contendLaunchId = randomUUID();
     const contendInstPath = join(agyStateDir, 'instances', `${contendLaunchId}.json`);
     const contendLockPath = `${contendInstPath}.lock`;
@@ -1359,19 +1386,37 @@ nohup bash "$1" >/dev/null 2>&1 &
       'utf8',
     );
     writeFileSync(contendLockPath, `${process.pid}\n${Date.now()}\nheld-token\n`, { mode: 0o600 });
-    const releaseTimer = setTimeout(() => {
-      rmSync(contendLockPath, { force: true });
-    }, 150);
     try {
-      const contendRes = await runCliJson(['--name', 'fast-exit-contend'], {
-        ...testEnv,
-        PC_FAKE_AGY_EXIT_CODE: '7',
-        PI_COMMS_AGY_INSTANCE_FILE: contendInstPath,
-      });
+      const contendPromise = execFileAsync(
+        process.execPath,
+        ['--import', tsxLoader, srcCliPath, '--name', 'fast-exit-contend'],
+        {
+          env: {
+            ...testEnv,
+            PI_COMMS_AGY_BIN: fastExitBin,
+            PI_COMMS_AGY_INSTANCE_FILE: contendInstPath,
+            PC_FAST_EXIT_PID_FILE: fastExitPidFile,
+          },
+          encoding: 'utf8',
+          timeout: 15_000,
+        },
+      ).then(
+        () => ({ code: 0 }),
+        (err: any) => ({ code: typeof err?.code === 'number' ? err.code : 1 }),
+      );
+      await waitFor(() => existsSync(fastExitPidFile), 10_000, 'fast-exit child wrote pid');
+      const fastPid = Number(readFileSync(fastExitPidFile, 'utf8').trim());
+      assert.ok(Number.isSafeInteger(fastPid) && fastPid > 0);
+      await waitFor(() => !isPidAlive(fastPid), 10_000, 'fast-exit child exited');
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(existsSync(contendLockPath), true, 'lock must remain held until after child exits');
+      rmSync(contendLockPath, { force: true });
+      const contendRes = await contendPromise;
       assert.equal(contendRes.code, 7, 'fast exit under lock contention must preserve child exit code');
       assert.equal(existsSync(contendInstPath), false, 'fast exit under lock contention must still clean instance file');
+      assert.equal(existsSync(contendLockPath), false, 'fast exit under lock contention must leave no lock file');
     } finally {
-      clearTimeout(releaseTimer);
+      rmSync(fastExitPidFile, { force: true });
       rmSync(contendLockPath, { force: true });
       rmSync(contendInstPath, { force: true });
     }
@@ -1430,6 +1475,110 @@ nohup bash "$1" >/dev/null 2>&1 &
       rmSync(symStateDir, { recursive: true, force: true });
       rmSync(extInstDir, { recursive: true, force: true });
       rmSync(extClaimDir, { recursive: true, force: true });
+    }
+
+    // N) Locked instance removal prevents clobbering, external/symlink PI_COMMS_AGY_INSTANCE_FILE is ignored, and pruneStaleInstances reclaims orphan dead locks.
+    const lockRaceLaunchId = randomUUID();
+    const lockRaceInstPath = join(agyStateDir, 'instances', `${lockRaceLaunchId}.json`);
+    writeFileSync(
+      lockRaceInstPath,
+      JSON.stringify({ launchId: lockRaceLaunchId, name: 'lock-race', cwd: wsDir, startedAt: new Date().toISOString() }),
+      'utf8',
+    );
+    await removeInstanceFileLocked(agyStateDir, lockRaceInstPath);
+    assert.equal(existsSync(lockRaceInstPath), false);
+    assert.equal(existsSync(`${lockRaceInstPath}.lock`), false);
+    const recreated = await updateInstanceFileLocked(lockRaceInstPath, (current) => ({
+      ...current,
+      name: 'recreated',
+    }));
+    assert.equal(recreated, null, 'updateInstanceFileLocked must not recreate a removed instance file');
+    assert.equal(existsSync(lockRaceInstPath), false);
+
+    const outsideInst = join(shortRoot, 'outside-instance.json');
+    writeFileSync(outsideInst, JSON.stringify({ keep: true }), 'utf8');
+    const symCliBrokerDir = join(shortRoot, 'sym-cli-broker');
+    const symCliStateDir = join(symCliBrokerDir, 'agy-state');
+    const symCliExtDir = join(shortRoot, 'sym-cli-ext');
+    const symCliInstancesLink = join(symCliStateDir, 'instances');
+    const symCliTarget = join(symCliExtDir, `${randomUUID()}.json`);
+    mkdirSync(symCliStateDir, { recursive: true });
+    mkdirSync(symCliExtDir, { recursive: true });
+    writeFileSync(symCliTarget, JSON.stringify({ keep: 'via-symlink' }), 'utf8');
+    symlinkSync(symCliExtDir, symCliInstancesLink, isWin ? 'junction' : 'dir');
+    try {
+      const outsideRes = await execFileAsync(
+        process.execPath,
+        ['--import', tsxLoader, srcCliPath, '--name', 'outside-inst-check'],
+        {
+          env: {
+            ...testEnv,
+            PI_COMMS_AGY_BIN: fastExitBin,
+            PI_COMMS_AGY_INSTANCE_FILE: outsideInst,
+          },
+          encoding: 'utf8',
+          timeout: 15_000,
+        },
+      ).then(
+        () => ({ code: 0 }),
+        (err: any) => ({ code: typeof err?.code === 'number' ? err.code : 1 }),
+      );
+      assert.equal(outsideRes.code, 7);
+      assert.equal(existsSync(outsideInst), true, 'cli.ts must never unlink PI_COMMS_AGY_INSTANCE_FILE outside instances/');
+      assert.equal(existsSync(`${outsideInst}.lock`), false, 'cli.ts must never create .lock outside instances/');
+
+      const symLinkCliRes = await execFileAsync(
+        process.execPath,
+        ['--import', tsxLoader, srcCliPath, '--name', 'sym-inst-check'],
+        {
+          env: {
+            ...testEnv,
+            PI_COMMS_BROKER_DIR: symCliBrokerDir,
+            PI_COMMS_AGY_BIN: fastExitBin,
+            PI_COMMS_AGY_INSTANCE_FILE: join(symCliInstancesLink, basename(symCliTarget)),
+          },
+          encoding: 'utf8',
+          timeout: 15_000,
+        },
+      ).then(
+        () => ({ code: 0 }),
+        (err: any) => ({ code: typeof err?.code === 'number' ? err.code : 1 }),
+      );
+      assert.equal(symLinkCliRes.code, 7);
+      assert.equal(existsSync(symCliTarget), true, 'cli.ts must never unlink through a symlinked instances/ directory');
+      assert.equal(existsSync(`${symCliTarget}.lock`), false, 'cli.ts must never lock through a symlinked instances/ directory');
+    } finally {
+      rmSync(outsideInst, { force: true });
+      rmSync(`${outsideInst}.lock`, { force: true });
+      if (isWin) {
+        try {
+          rmSync(symCliInstancesLink, { force: true });
+        } catch {
+          try {
+            rmdirSync(symCliInstancesLink);
+          } catch {}
+        }
+      } else {
+        rmSync(symCliInstancesLink, { force: true });
+      }
+      rmSync(symCliBrokerDir, { recursive: true, force: true });
+      rmSync(symCliExtDir, { recursive: true, force: true });
+    }
+
+    const deadChild = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+    const deadPid = deadChild.pid!;
+    await new Promise<void>((resolvePromise) => deadChild.once('exit', () => resolvePromise()));
+    const orphanDeadLock = join(agyStateDir, 'instances', `${randomUUID()}.json.lock`);
+    const liveOrphanLock = join(agyStateDir, 'instances', `${randomUUID()}.json.lock`);
+    writeFileSync(orphanDeadLock, `${deadPid}\n0\norphan-token\n`, { mode: 0o600 });
+    writeFileSync(liveOrphanLock, `${process.pid}\n${Date.now()}\nlive-token\n`, { mode: 0o600 });
+    try {
+      pruneStaleInstances(agyStateDir, Date.now());
+      assert.equal(existsSync(orphanDeadLock), false, 'pruneStaleInstances must reclaim orphan dead .json.lock');
+      assert.equal(existsSync(liveOrphanLock), true, 'pruneStaleInstances must leave live .json.lock untouched');
+    } finally {
+      rmSync(orphanDeadLock, { force: true });
+      rmSync(liveOrphanLock, { force: true });
     }
   } finally {
     await piClient.disconnect();
