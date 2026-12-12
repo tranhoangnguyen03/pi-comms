@@ -68,5 +68,7 @@ await build({
   define,
   banner,
 });
-await chmod('dist/antigravity/cli.js', 0o755);
+if (process.platform !== 'win32') {
+  await chmod('dist/antigravity/cli.js', 0o755);
+}
 await copyFile('dist/VERSION', 'plugins/antigravity/dist/VERSION');

@@ -54,6 +54,26 @@ function isValidPeerRecord(value: unknown, expectedId: string): value is PeerReg
   );
 }
 
+function renameWithWinRetry(fromPath: string, toPath: string): void {
+  if (process.platform !== 'win32') {
+    renameSync(fromPath, toPath);
+    return;
+  }
+  const retryCodes = new Set(['EPERM', 'EBUSY', 'EACCES']);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      renameSync(fromPath, toPath);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (!code || !retryCodes.has(code) || attempt === 4) {
+        throw err;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+}
+
 export class PeerRegistry {
   private readonly peersDir: string;
   private readonly legacyFilePath: string;
@@ -120,8 +140,10 @@ export class PeerRegistry {
       } finally {
         closeSync(fd);
       }
-      renameSync(tmp, filePath);
-      chmodSync(filePath, PRIVATE_FILE_MODE);
+      renameWithWinRetry(tmp, filePath);
+      if (process.platform !== 'win32') {
+        chmodSync(filePath, PRIVATE_FILE_MODE);
+      }
     } finally {
       rmSync(tmp, { force: true });
     }
@@ -297,8 +319,10 @@ export function writeAtomicPrivateJson(filePath: string, value: unknown): void {
   const tmp = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
   try {
     writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { mode: PRIVATE_FILE_MODE });
-    renameSync(tmp, filePath);
-    chmodSync(filePath, PRIVATE_FILE_MODE);
+    renameWithWinRetry(tmp, filePath);
+    if (process.platform !== 'win32') {
+      chmodSync(filePath, PRIVATE_FILE_MODE);
+    }
   } finally {
     rmSync(tmp, { force: true });
   }

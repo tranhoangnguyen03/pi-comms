@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { resolveWinSpawnSpec } from './paths.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -16,14 +17,37 @@ export interface ConversationMetadata {
   runState?: string;
 }
 
+export function getEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (typeof env[name] === 'string') return env[name];
+  const target = name.toUpperCase();
+  const match = Object.keys(env).find((key) => key.toUpperCase() === target);
+  return match ? env[match] : undefined;
+}
+
+export function deleteEnvKeys(env: NodeJS.ProcessEnv, keys: readonly string[]): void {
+  const targets = new Set(keys.map((k) => k.toUpperCase()));
+  for (const key of Object.keys(env)) {
+    if (targets.has(key.toUpperCase())) {
+      delete env[key];
+    }
+  }
+}
+
 export function cleanSubprocessEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   extra: Record<string, string> = {},
 ): NodeJS.ProcessEnv {
+  const extraUpper = new Set(Object.keys(extra).map((k) => k.toUpperCase()));
   const out: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
-    if (key.startsWith('ANTIGRAVITY_') || key.startsWith('AGY_') || key.startsWith('ORCA_')) {
+    const upper = key.toUpperCase();
+    if (
+      extraUpper.has(upper) ||
+      upper.startsWith('ANTIGRAVITY_') ||
+      upper.startsWith('AGY_') ||
+      upper.startsWith('ORCA_')
+    ) {
       continue;
     }
     out[key] = value;
@@ -128,14 +152,27 @@ export async function injectAgentMessage(
   agyBin: string,
 ): Promise<{ stdout: string; stderr: string }> {
   const exe = creds.agentapiExe?.trim() || agyBin;
+  if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(exe)) {
+    throw new Error(
+      `UNSAFE_CMD_WRAPPER: Windows .cmd/.bat wrapper "${exe}" cannot safely deliver peer messages; set PI_COMMS_AGY_BIN or ANTIGRAVITY_AGENTAPI_EXE to the native agy.exe executable.`,
+    );
+  }
   const env = cleanSubprocessEnv(process.env, {
     ANTIGRAVITY_LS_ADDRESS: creds.lsAddress,
     ANTIGRAVITY_CSRF_TOKEN: creds.csrfToken,
     ANTIGRAVITY_CONVERSATION_ID: creds.conversationId,
   });
-  return execFileAsync(
-    exe,
-    ['agentapi', 'send-message', `--title=${title}`, creds.conversationId, content],
-    { env, timeout: 10_000 },
-  );
+  const spawnSpec = resolveWinSpawnSpec(exe, [
+    'agentapi',
+    'send-message',
+    `--title=${title}`,
+    creds.conversationId,
+    content,
+  ]);
+  return execFileAsync(spawnSpec.command, spawnSpec.args, {
+    env,
+    timeout: 10_000,
+    windowsHide: true,
+    ...(spawnSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+  });
 }

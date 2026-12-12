@@ -15,6 +15,6 @@ if (execFileSync('git', ['-C', destination, 'status', '--porcelain', '--', '.', 
   throw new Error('Upstream fixture has edits; use a clean clone.');
 }
 if (!existsSync(resolve(destination, 'node_modules'))) {
-  symlinkSync(resolve('node_modules'), resolve(destination, 'node_modules'), 'dir');
+  symlinkSync(resolve('node_modules'), resolve(destination, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
 }
 console.log(`Prepared original intercom ${revision}; no installed package changed.`);

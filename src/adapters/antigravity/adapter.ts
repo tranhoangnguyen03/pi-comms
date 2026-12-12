@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { Asks, type AskItem } from '../../core/ask.ts';
 import { messageContextLines, peerActivity } from '../../core/communication-view.ts';
 import { modelView } from '../../core/model-view.ts';
@@ -16,6 +18,7 @@ import {
   type MessageInput as MessageInputType,
 } from '../../core/schema.ts';
 import { IntercomClient } from '../../transport/broker/client.ts';
+import { getAgentDirPath, getIntercomDirPath } from '../../transport/broker/paths.ts';
 import { INTERCOM_PACKAGE_VERSION, readBrokerArtifactVersion } from '../../transport/broker/runtime-claim.ts';
 import { sendExactSession } from '../../transport/send.ts';
 import { connect } from '../../transport/start.ts';
@@ -42,8 +45,15 @@ import {
   type ConversationMetadata,
   type LiveCreds,
 } from './ls.ts';
-import { resolveAgyBin, resolveAgyStateDir, resolveBrokerEntryUrl } from './paths.ts';
-import { AgySessionStore, PeerRegistry, assertConversationId } from './store.ts';
+import {
+  ensurePrivateDir,
+  isDirectChildOfRealDir,
+  resolveAgyBin,
+  resolveAgyStateDir,
+  resolveBrokerEntryUrl,
+} from './paths.ts';
+import { formatPiManageResult, managePiPeer, validatePiManageInput } from './pi-launcher.ts';
+import { AgySessionStore, PeerRegistry, assertConversationId, writeAtomicPrivateJson } from './store.ts';
 
 export type HookNotification = {
   hookEventName: string;
@@ -53,7 +63,7 @@ export type HookNotification = {
   explicitConnect?: boolean;
 };
 
-const MAX_HOST_ARG_BYTES = 96 * 1024;
+const MAX_HOST_ARG_BYTES = process.platform === 'win32' ? 24 * 1024 : 96 * 1024;
 const MAX_HOST_TITLE_BYTES = 256;
 const MAX_IDLE_POLL_RETRIES = 8;
 
@@ -196,6 +206,7 @@ export class AgyCommsAdapter {
   private fencedConvIds = new Set<string>();
   private authorizedConvIds = new Set<string>();
   private claimedConvIds = new Set<string>();
+  private claimedLaunchIds = new Set<string>();
   private fencedHandles = new Map<string, string>();
   private liveCreds: LiveCreds | null = null;
   private currentName: string | null = null;
@@ -377,7 +388,9 @@ export class AgyCommsAdapter {
     }
     const lsTitle = meta?.title?.trim() || null;
     const saved = this.registry.get(convId);
+    const isBrandNewConv = !saved;
     const envName = this.fencedConvIds.size === 0 ? process.env.PI_COMMS_AGY_NAME?.trim() || null : null;
+    const envLaunchId = this.fencedConvIds.size === 0 ? process.env.PI_COMMS_AGY_LAUNCH_ID?.trim() || null : null;
     const lsTitleChanged = Boolean(lsTitle && saved?.lsTitle && lsTitle !== saved.lsTitle);
     const title =
       envName && !saved?.name
@@ -389,6 +402,20 @@ export class AgyCommsAdapter {
       this.currentName = title;
     }
     this.lastSeenLsTitle = lsTitle ?? saved?.lsTitle ?? null;
+
+    if (envLaunchId && isValidUuid(envLaunchId) && isBrandNewConv && !this.claimedLaunchIds.has(envLaunchId)) {
+      const claimsRoot = join(this.stateDir, 'launch-claims');
+      const claimPath = join(claimsRoot, `${envLaunchId}.json`);
+      ensurePrivateDir(claimsRoot);
+      if (isDirectChildOfRealDir(claimsRoot, claimPath) && !existsSync(claimPath)) {
+        writeAtomicPrivateJson(claimPath, {
+          launchId: envLaunchId,
+          conversationId: convId,
+          claimedAt: new Date().toISOString(),
+        });
+      }
+      this.claimedLaunchIds.add(envLaunchId);
+    }
 
     this.registry.upsert(convId, {
       enabled: true,
@@ -830,8 +857,19 @@ export class AgyCommsAdapter {
       if (this.stopped || this.boundConvId !== convId || this.liveCreds !== creds) return;
       const nextTitle = meta?.title?.trim();
       if (!nextTitle) return;
-      if (this.lastSeenLsTitle !== null && nextTitle === this.lastSeenLsTitle) return;
-      this.lastSeenLsTitle = nextTitle;
+      if (this.lastSeenLsTitle === null) {
+        this.lastSeenLsTitle = nextTitle;
+        if (this.currentName) {
+          if (this.registry.get(convId)?.lsTitle !== nextTitle) {
+            this.registry.upsert(convId, { lsTitle: nextTitle });
+          }
+          return;
+        }
+      } else if (nextTitle === this.lastSeenLsTitle) {
+        return;
+      } else {
+        this.lastSeenLsTitle = nextTitle;
+      }
       if (nextTitle === this.currentName) {
         if (this.registry.get(convId)?.lsTitle !== nextTitle) {
           this.registry.upsert(convId, { lsTitle: nextTitle });
@@ -1918,6 +1956,135 @@ export class AgyCommsAdapter {
       observedAt: new Date().toISOString(),
       text: JSON.stringify(status, null, 2),
     };
+  }
+
+  async toolPi(rawInput: Record<string, unknown> = {}): Promise<ToolResultEnvelope> {
+    try {
+      const convId = this.boundConvId;
+      const startGen = this.generation;
+      if (!this.runtime || !convId) {
+        throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
+      }
+      if (this.fencedConvIds.has(convId)) {
+        throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
+      }
+      if (!this.registry.isEnabled(convId)) {
+        throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
+      }
+      const input = validatePiManageInput(rawInput);
+      const needsBroker = input.action === 'spawn' || input.action === 'wake';
+      if (needsBroker) {
+        await this.ensureConnection();
+      }
+      const owner = this.runtime;
+      if (
+        this.stopped ||
+        this.generation !== startGen ||
+        this.boundConvId !== convId ||
+        !owner ||
+        (needsBroker && !this.client?.isConnected())
+      ) {
+        throw new Error('CONTEXT_LOST');
+      }
+      const intercomDir =
+        basename(this.stateDir) === 'agy-state'
+          ? dirname(this.stateDir)
+          : getIntercomDirPath(getAgentDirPath(process.env), process.env);
+      const activeClient =
+        this.client?.isConnected() && this.client.sessionId === convId && this.claimedConvIds.has(convId)
+          ? this.client
+          : undefined;
+      let res = await managePiPeer(input, {
+        stateDir: this.stateDir,
+        intercomDir,
+        brokerUrl: this.brokerUrl,
+        defaultCwd: this.defaultCwd,
+        env: process.env,
+        agyRegistry: this.registry,
+        ...(activeClient
+          ? { listOnlineSessions: () => activeClient.listSessions() }
+          : {}),
+      });
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+        throw new Error('CONTEXT_LOST');
+      }
+      if (res.action === 'spawned' && res.peer?.id && isValidUuid(res.peer.id) && res.peer.id !== convId) {
+        const peerId = res.peer.id;
+        const peerName = res.peer.name ?? this.displayName(peerId);
+        if (peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
+        if (!owner.approval(peerId)?.remembered) {
+          try {
+            await this.ensureConnection();
+            if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+              throw new Error('CONTEXT_LOST');
+            }
+            const client = this.client;
+            if (!client?.isConnected() || client.sessionId !== convId || !this.claimedConvIds.has(convId)) {
+              throw new Error('BROKER_UNAVAILABLE: Antigravity session is not connected to broker');
+            }
+            const pairStatus = await this.dispatchPairDecision(
+              client,
+              peerId,
+              'remembered',
+              'Auto-approved spawned Pi peer',
+            );
+            if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+              throw new Error('CONTEXT_LOST');
+            }
+            try {
+              owner.syncPairStatus(pairStatus, peerName);
+            } catch (syncError) {
+              this.quarantineHeldConnection(owner);
+              this.emitState();
+              throw syncError;
+            }
+            this.asks?.admit();
+            if (!this.busy && owner.eligible().length) {
+              this.scheduleFlush(150, 'immediate');
+            }
+            this.emitState();
+            res = { ...res, autoApproved: true };
+          } catch (approveErr) {
+            if (approveErr instanceof Error && approveErr.message === 'CONTEXT_LOST') {
+              throw approveErr;
+            }
+            res = {
+              ...res,
+              autoApproved: false,
+              autoApproveError: approveErr instanceof Error ? approveErr.message : String(approveErr),
+            };
+          }
+        }
+      }
+      const text = formatPiManageResult(res, (id) => owner.isApproved(id));
+      return {
+        ok: true,
+        data: res,
+        observedAt: new Date().toISOString(),
+        text,
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const code = errorCode(error, 'INVALID_INPUT');
+      const nextAction =
+        code === 'PI_NOT_INSTALLED'
+          ? 'Install Pi ("pi") and run "pi install npm:pi-comms", or set PI_COMMS_PI_BIN.'
+          : code === 'PEER_START_TIMEOUT'
+            ? 'Inspect or close any open timed-out Pi terminal window, confirm "pi install npm:pi-comms" is installed, and retry.'
+            : code === 'TRANSCRIPT_NOT_FOUND'
+              ? 'Run comms_pi({ action: "spawn", name: "<peer-name>", fresh: true }) to create a new Pi session.'
+              : code === 'STOP_FAILED'
+                ? 'Close the Pi terminal window manually or inspect running processes, then retry comms_pi({ action: "list" }).'
+                : code === 'BROKER_UNAVAILABLE'
+                  ? 'Wait for pi-comms to reconnect or run /pi-comms:comms-connect, then retry.'
+                  : nextActionFor(code, this.boundConvId);
+      return {
+        ok: false,
+        error: { code, message, nextAction },
+        observedAt: new Date().toISOString(),
+        text: `${message}\nNext action: ${nextAction}`,
+      };
+    }
   }
 
   async stop(): Promise<void> {

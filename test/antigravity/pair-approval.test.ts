@@ -24,7 +24,7 @@ const builtHookPath = join(repoRoot, 'plugins/antigravity/dist/hook.js');
 const builtMcpPath = join(repoRoot, 'plugins/antigravity/dist/mcp.js');
 
 const root = mkdtempSync(join(tmpdir(), 'pc-agy-pair-t-'));
-const shortRunRoot = mkdtempSync('/tmp/pc-agyp-');
+const shortRunRoot = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'pc-agyp-'));
 
 const FAKE_AGY_PATH = join(root, 'fake-agy.mjs');
 const INJECT_LOG_PATH = join(root, 'injections.jsonl');
@@ -47,12 +47,14 @@ if (args[0] === 'agentapi' && args[1] === 'send-message' && logPath) {
 `,
   { mode: 0o755 },
 );
-chmodSync(FAKE_AGY_PATH, 0o755);
+if (process.platform !== 'win32') {
+  chmodSync(FAKE_AGY_PATH, 0o755);
+}
 
 after(async () => {
   await new Promise((r) => setTimeout(r, 120));
-  rmSync(root, { recursive: true, force: true });
-  rmSync(shortRunRoot, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  rmSync(shortRunRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 8000, label = 'condition') {
@@ -171,7 +173,7 @@ function createMcpNode(agentDir: string, brokerDir: string, runParent: string): 
       child.stdout.on('data', (d) => (stdout += d.toString('utf8')));
       child.stderr.on('data', (d) => (stderr += d.toString('utf8')));
       child.on('error', rejectHook);
-      child.on('exit', (code) => {
+      child.on('close', (code) => {
         let parsed = {};
         try {
           parsed = JSON.parse(stdout.trim() || '{}');
@@ -231,16 +233,30 @@ function createMcpNode(agentDir: string, brokerDir: string, runParent: string): 
       });
       await waitFor(async () => Boolean((await status()).bootstrapCommand), 4000, `bootstrapCommand for ${convId}`);
       const stBefore = await status();
-      const bootOut = execFileSync('/bin/sh', ['-c', stBefore.bootstrapCommand], {
-        env: {
-          ...env,
-          ...(opts.name ? { PI_COMMS_AGY_NAME: opts.name } : {}),
-          ANTIGRAVITY_CONVERSATION_ID: convId,
-          ANTIGRAVITY_LS_ADDRESS: lsAddress,
-          ANTIGRAVITY_CSRF_TOKEN: opts.csrfToken ?? 'test-csrf',
-        },
-        encoding: 'utf8',
-      });
+      const bootEnv = {
+        ...env,
+        ...(opts.name ? { PI_COMMS_AGY_NAME: opts.name } : {}),
+        ANTIGRAVITY_CONVERSATION_ID: convId,
+        ANTIGRAVITY_LS_ADDRESS: lsAddress,
+        ANTIGRAVITY_CSRF_TOKEN: opts.csrfToken ?? 'test-csrf',
+      };
+      const bootOut = process.platform === 'win32'
+        ? (stBefore.bootstrapCommand.startsWith('& ')
+            ? execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', stBefore.bootstrapCommand], {
+                env: bootEnv,
+                encoding: 'utf8',
+                windowsHide: true,
+              })
+            : execFileSync(process.env.ComSpec?.trim() || 'cmd.exe', ['/d', '/s', '/c', `"${stBefore.bootstrapCommand}"`], {
+                env: bootEnv,
+                encoding: 'utf8',
+                windowsHide: true,
+                windowsVerbatimArguments: true,
+              }))
+        : execFileSync('/bin/sh', ['-c', stBefore.bootstrapCommand], {
+            env: bootEnv,
+            encoding: 'utf8',
+          });
       assert.equal(JSON.parse(bootOut).ok, true);
       await waitFor(async () => (await status()).connected === true, 6000, `connected for ${convId}`);
       await runHook({ hookEventName: 'Stop', conversationId: convId, cwd: repoRoot });
@@ -414,9 +430,9 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
     await nodeC?.stop();
   });
 
-  // 1. Strict 5-tool surface & pre-opt-in guard.
+  // 1. Strict 6-tool surface & pre-opt-in guard.
   const toolsA = await nodeA.listTools();
-  assert.deepEqual(toolsA, ['comms_peers', 'comms_message', 'comms_ask', 'comms_inspect', 'comms_status']);
+  assert.deepEqual(toolsA, ['comms_peers', 'comms_message', 'comms_ask', 'comms_inspect', 'comms_status', 'comms_pi']);
 
   await nodeA.runHook({ hookEventName: 'SessionStart', conversationId: convA, cwd: repoRoot });
   const preOptInApprove = await nodeA.runHook({

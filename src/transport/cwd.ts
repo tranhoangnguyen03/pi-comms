@@ -27,5 +27,7 @@ export function normalizeCwd(cwd: string): string {
 }
 
 export function sameCwd(a: string, b: string): boolean {
-  return normalizeCwd(a) === normalizeCwd(b);
+  const left = normalizeCwd(a);
+  const right = normalizeCwd(b);
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
 }

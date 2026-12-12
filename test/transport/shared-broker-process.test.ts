@@ -141,9 +141,14 @@ if (process.env.PI_COMMS_CROSS_HOME_CHILD === "1") {
     try { pid = brokerPid(dir); } catch { return; }
     try { process.kill(pid, "SIGTERM"); } catch {}
     await eventually(() => {
-      try { return !readFileSync(join(dir, "broker.pid"), "utf8").trim(); }
-      catch { return true; }
-    }, "broker PID cleanup").catch(() => undefined);
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    }, "broker exit").catch(() => undefined);
+    try { rmSync(join(dir, "broker.pid"), { force: true }); } catch {}
   };
   const sendTo = async (sender: Worker, target: Worker, text: string) => {
     const live = (await sender.call("list")).find((p: any) => p.id === target.id);
@@ -211,7 +216,7 @@ if (process.env.PI_COMMS_CROSS_HOME_CHILD === "1") {
       assert.equal(c.incoming.length, 0, "no accidental delivery to second specialist");
     } finally {
       await Promise.all(clients.map(c => c.stop()));
-      await stopBroker(shared); rmSync(root, { recursive: true, force: true });
+      await stopBroker(shared); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -257,10 +262,11 @@ if (process.env.PI_COMMS_CROSS_HOME_CHILD === "1") {
         assert.equal(server.listening, true, "foreign live server must keep its socket");
       } finally {
         child.kill("SIGTERM");
+        await new Promise<void>(resolve => child.once("exit", () => resolve()));
       }
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()));
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -303,7 +309,7 @@ if (process.env.PI_COMMS_CROSS_HOME_CHILD === "1") {
     } finally {
       child?.kill("SIGKILL");
       await new Promise<void>(resolve => foreign.close(() => resolve()));
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -333,7 +339,8 @@ if (process.env.PI_COMMS_CROSS_HOME_CHILD === "1") {
       assert.equal(readFileSync(join(shared, "broker.pid"), "utf8").trim(), String(process.pid));
     } finally {
       child.kill("SIGKILL");
-      rmSync(dir, { recursive: true, force: true });
+      await new Promise<void>(resolve => child.once("exit", () => resolve()));
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 
@@ -354,7 +361,7 @@ if (process.env.PI_COMMS_CROSS_HOME_CHILD === "1") {
     } finally {
       await Promise.all(clients.map(c => c.stop()));
       await Promise.all([aDir, bDir].map(d => stopBroker(join(d, "comms"))));
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 }

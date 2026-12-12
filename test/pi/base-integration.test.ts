@@ -12,6 +12,7 @@ import net from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { Type } from 'typebox';
 import { createMessageReader, writeMessage } from '../../src/transport/broker/framing.ts';
+import { getBrokerSocketPath } from '../../src/transport/broker/paths.ts';
 const extensionPath = process.env.PI_COMMS_TEST_EXTENSION ?? fileURLToPath(new URL('../../dist/extension.js', import.meta.url));
 
 const root = mkdtempSync(join(tmpdir(), 'pc-base-native-'));
@@ -1514,10 +1515,10 @@ test('Issue #37 native extension: unreplaceable outdated broker preserves unveri
   const commsDir = join(root, 'comms');
   mkdirSync(commsDir, { recursive: true });
   const pidPath = join(commsDir, 'broker.pid');
-  const socketPath = join(commsDir, 'broker.sock');
+  const socketPath = getBrokerSocketPath();
   try { process.kill(Number(readFileSync(pidPath, 'utf8')), 'SIGTERM'); } catch {}
   await new Promise(resolve => setTimeout(resolve, 60));
-  rmSync(socketPath, { force: true });
+  if (process.platform !== 'win32') rmSync(socketPath, { force: true });
 
   // Spawn an unrelated process named other-broker.js so command-line verification is actually exercised.
   const bystanderScript = join(root, 'other-broker.js');
@@ -1554,7 +1555,7 @@ test('Issue #37 native extension: unreplaceable outdated broker preserves unveri
     assert.match(failedStatus, new RegExp(`BROKER_OUTDATED: running broker \\(unverified broker\\.pid ${bystander.pid}`));
 
     await new Promise<void>(resolve => outdatedServer.close(() => resolve()));
-    rmSync(socketPath, { force: true });
+    if (process.platform !== 'win32') rmSync(socketPath, { force: true });
     rmSync(pidPath, { force: true });
 
     const recovered = data(await a.tool('comms_peers', {}));
@@ -1573,13 +1574,13 @@ test('Issue #37 native extension: unreplaceable outdated broker preserves unveri
 test('Issue #35 native extension: occupied incompatible socket keeps actionable user guidance and never replaces the listener', async () => {
   const dir = join(root, 'comms');
   const pidFile = join(dir, 'broker.pid');
-  const socketFile = join(dir, 'broker.sock');
+  const socketFile = getBrokerSocketPath();
   mkdirSync(dir, { recursive: true });
   // Stop only this isolated test broker. A foreign listener with no PID
   // metadata is the important case; it must remain untouched.
   try { process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGTERM'); } catch {}
   await new Promise(resolve => setTimeout(resolve, 75));
-  rmSync(socketFile, { force: true });
+  if (process.platform !== 'win32') rmSync(socketFile, { force: true });
   rmSync(pidFile, { force: true });
 
   const foreign = net.createServer(socket => {
@@ -1610,7 +1611,7 @@ test('Issue #35 native extension: occupied incompatible socket keeps actionable 
   } finally {
     await fixture?.close();
     await new Promise<void>(resolve => foreign.close(() => resolve()));
-    rmSync(socketFile, { force: true });
+    if (process.platform !== 'win32') rmSync(socketFile, { force: true });
     rmSync(pidFile, { force: true });
   }
 });

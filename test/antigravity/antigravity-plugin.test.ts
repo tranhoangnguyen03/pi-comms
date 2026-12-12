@@ -26,7 +26,7 @@ import type { Message as WireMessage, PairStatus, SessionInfo } from '../../src/
 const execFileAsync = promisify(execFile);
 
 const root = mkdtempSync(join(tmpdir(), 'pc-agy-t-'));
-const shortRunRoot = mkdtempSync('/tmp/pc-agy-');
+const shortRunRoot = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'pc-agy-'));
 const brokerDir = join(shortRunRoot, 'comms');
 mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
 const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -39,7 +39,19 @@ delete process.env.PI_COMMS_AGY_NAME;
 const [
   { AgyCommsAdapter },
   { getConversationMetadata, waitUntilConversationIdle },
-  { ensurePrivateDir, formatBootstrapCommand, getTempRunFiles, resolveSystemBin, resolveTempRunDir },
+  {
+    ensurePrivateDir,
+    formatBootstrapCommand,
+    formatWinCmdCommandLine,
+    getTempRunFiles,
+    isWithinDir,
+    pathsEqual,
+    psSingleQuote,
+    resolveAgyBin,
+    resolveSystemBin,
+    resolveTempRunDir,
+    resolveWinSpawnSpec,
+  },
   { AgySessionStore, PeerRegistry, writeAtomicPrivateJson },
   { Runtime },
   { sendExactSession },
@@ -74,8 +86,8 @@ after(async () => {
   else process.env.PI_COMMS_BROKER_DIR = prevBrokerDir;
   if (prevAgyName === undefined) delete process.env.PI_COMMS_AGY_NAME;
   else process.env.PI_COMMS_AGY_NAME = prevAgyName;
-  rmSync(root, { recursive: true, force: true });
-  rmSync(shortRunRoot, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  rmSync(shortRunRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 6000, label = 'condition') {
@@ -99,7 +111,7 @@ async function runHook(stdinObj: unknown, envExtra: Record<string, string> = {})
     child.stdout.on('data', (d) => (stdout += d.toString('utf8')));
     child.stderr.on('data', (d) => (stderr += d.toString('utf8')));
     child.on('error', rejectPromise);
-    child.on('exit', (code) => resolvePromise({ stdout, stderr, code }));
+    child.on('close', (code) => resolvePromise({ stdout, stderr, code }));
     child.stdin.end(JSON.stringify(stdinObj));
   });
 }
@@ -176,7 +188,7 @@ test('opt-in gating: unregistered sessions stay offline even on toolPeers and ho
     stateDir,
     brokerUrl: builtBrokerUrl,
     cwd: repoRoot,
-    bootstrapCommandProvider: () => 'node /tmp/bootstrap.mjs /tmp/cred.fifo',
+    bootstrapCommandProvider: () => 'node /tmp/bootstrap.mjs /tmp/cred.sock',
   });
   t.after(async () => {
     await adapter.stop();
@@ -258,7 +270,7 @@ test('opt-in gating: unregistered sessions stay offline even on toolPeers and ho
   const connectJson = JSON.parse(connectRun.stdout);
   assert.equal(connectJson.injectSteps.length, 1);
   assert.match(connectJson.injectSteps[0].systemMessage.systemMessage, /bootstrap\.mjs/);
-  assert.match(connectJson.injectSteps[0].systemMessage.systemMessage, /cred\.fifo/);
+  assert.match(connectJson.injectSteps[0].systemMessage.systemMessage, /(?:cred\.sock|\\\\\.\\pipe\\pi-comms-agy-cred-)/);
   assert.ok(existsSync(files.bootstrapPath));
 
   const regConvId = randomUUID();
@@ -624,6 +636,7 @@ test('PeerRegistry per-UUID safety and cli.js install (--copy / --link-bin) agai
   const cliEnv = {
     ...process.env,
     HOME: fakeHome,
+    USERPROFILE: fakeHome,
     PI_COMMS_BROKER_DIR: join(root, `cli-broker-${randomUUID()}`),
     PI_COMMS_AGY_BIN: '/nonexistent/agy',
   };
@@ -634,11 +647,18 @@ test('PeerRegistry per-UUID safety and cli.js install (--copy / --link-bin) agai
   const installRes = await execFileAsync(process.execPath, [builtCliPath, 'install', '--link-bin'], { env: cliEnv });
   assert.match(installRes.stdout, /created/);
   const pluginLink = join(fakeHome, '.gemini/config/plugins/pi-comms');
-  const binLink = join(fakeHome, '.local/bin/pi-comms-agy');
+  const binLink = join(fakeHome, '.local/bin', process.platform === 'win32' ? 'pi-comms-agy.cmd' : 'pi-comms-agy');
   assert.ok(lstatSync(pluginLink).isSymbolicLink());
-  assert.ok(lstatSync(binLink).isSymbolicLink());
-  assert.equal(resolve(readlinkSync(pluginLink)), join(repoRoot, 'plugins/antigravity'));
-  assert.equal(resolve(readlinkSync(binLink)), builtCliPath);
+  assert.ok(pathsEqual(resolve(readlinkSync(pluginLink)), join(repoRoot, 'plugins/antigravity')));
+  if (process.platform === 'win32') {
+    assert.ok(lstatSync(binLink).isFile());
+    const shimText = readFileSync(binLink, 'utf8');
+    assert.match(shimText, /:: managed-by: pi-comms-agy/);
+    assert.ok(shimText.toLowerCase().includes(resolve(builtCliPath).toLowerCase()));
+  } else {
+    assert.ok(lstatSync(binLink).isSymbolicLink());
+    assert.equal(resolve(readlinkSync(binLink)), builtCliPath);
+  }
 
   const installAgain = await execFileAsync(process.execPath, [builtCliPath, 'install', '--link-bin'], { env: cliEnv });
   assert.match(installAgain.stdout, /unchanged/);
@@ -652,9 +672,16 @@ test('PeerRegistry per-UUID safety and cli.js install (--copy / --link-bin) agai
   assert.match(listRes.stdout, /worker-cli/);
   assert.match(listRes.stdout, new RegExp(id1));
 
-  // Verify chmod + shebang allows direct execution via symlink too.
+  // Verify chmod + shebang allows direct execution via symlink/shim too.
   assert.equal(readFileSync(builtCliPath, 'utf8').startsWith('#!/usr/bin/env node\n'), true);
-  const directHelp = await execFileAsync(binLink, ['--help'], { env: cliEnv });
+  const directHelp =
+    process.platform === 'win32'
+      ? await execFileAsync(
+          process.env.ComSpec?.trim() || 'cmd.exe',
+          ['/d', '/s', '/c', formatWinCmdCommandLine(binLink, ['--help'])],
+          { env: cliEnv, windowsVerbatimArguments: true, windowsHide: true },
+        )
+      : await execFileAsync(binLink, ['--help'], { env: cliEnv });
   assert.match(directHelp.stdout, /pi-comms-agy/);
 
   const uninstallRes = await execFileAsync(process.execPath, [builtCliPath, 'uninstall'], { env: cliEnv });
@@ -744,6 +771,148 @@ test('explicit PI_COMMS_AGY_NAME beats Turn 1 LS auto-title, survives restart, a
   const regAfterRename = new PeerRegistry(stateDir).get(convId);
   assert.equal(regAfterRename?.name, 'peer-renamed');
   assert.equal(regAfterRename?.lsTitle, 'peer-renamed');
+});
+
+test('delayed Turn 1 LS auto-title does not clobber explicit PI_COMMS_AGY_NAME, and later /rename still updates name', async (t) => {
+  const stateDir = join(root, `delayed-name-state-${randomUUID()}`);
+  const convId = randomUUID();
+  let lsTitle: string | undefined;
+  const prevName = process.env.PI_COMMS_AGY_NAME;
+  process.env.PI_COMMS_AGY_NAME = 'agy-main';
+  t.after(() => {
+    if (prevName === undefined) delete process.env.PI_COMMS_AGY_NAME;
+    else process.env.PI_COMMS_AGY_NAME = prevName;
+  });
+
+  const a1 = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ ...(lsTitle ? { title: lsTitle } : {}), runState: 'RUN_STATE_IDLE' }),
+  });
+  t.after(async () => {
+    await a1.stop();
+  });
+
+  await a1.handleHookEvent({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot });
+  await a1.handleHookEvent({
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    cwd: repoRoot,
+    explicitConnect: true,
+  });
+  await a1.receiveLiveCredentials({ conversationId: convId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-delay-1' });
+  assert.equal(a1.getStatus().name, 'agy-main');
+  assert.equal(new PeerRegistry(stateDir).get(convId)?.lsTitle, undefined);
+
+  // Delayed Turn 1 LS auto-title arrives asynchronously after connect: baseline it without clobbering agy-main.
+  lsTitle = 'Pi Comms Connect Integration';
+  await a1.syncTitleFromLs();
+  assert.equal(a1.getStatus().name, 'agy-main');
+  const regAfterAutoTitle = new PeerRegistry(stateDir).get(convId);
+  assert.equal(regAfterAutoTitle?.name, 'agy-main');
+  assert.equal(regAfterAutoTitle?.lsTitle, 'Pi Comms Connect Integration');
+
+  // Repeating the same LS title remains a no-op.
+  await a1.syncTitleFromLs();
+  assert.equal(a1.getStatus().name, 'agy-main');
+
+  // Later explicit /rename changes LS title from baseline -> updates peer name cleanly.
+  lsTitle = 'boss-renamed';
+  await a1.syncTitleFromLs();
+  assert.equal(a1.getStatus().name, 'boss-renamed');
+  const regAfterRename = new PeerRegistry(stateDir).get(convId);
+  assert.equal(regAfterRename?.name, 'boss-renamed');
+  assert.equal(regAfterRename?.lsTitle, 'boss-renamed');
+
+  // Unnamed bare agy session (no PI_COMMS_AGY_NAME) still adopts its first delayed LS auto-title.
+  delete process.env.PI_COMMS_AGY_NAME;
+  const unnamedId = randomUUID();
+  let unnamedLsTitle: string | undefined;
+  const a2 = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ ...(unnamedLsTitle ? { title: unnamedLsTitle } : {}), runState: 'RUN_STATE_IDLE' }),
+  });
+  t.after(async () => {
+    await a2.stop();
+  });
+
+  await a2.handleHookEvent({ hookEventName: 'SessionStart', conversationId: unnamedId, cwd: repoRoot });
+  await a2.handleHookEvent({
+    hookEventName: 'PreInvocation',
+    conversationId: unnamedId,
+    cwd: repoRoot,
+    explicitConnect: true,
+  });
+  await a2.receiveLiveCredentials({ conversationId: unnamedId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-delay-2' });
+  assert.equal(a2.getStatus().name, null);
+
+  unnamedLsTitle = 'Auto Topic';
+  await a2.syncTitleFromLs();
+  assert.equal(a2.getStatus().name, 'Auto Topic');
+  assert.equal(new PeerRegistry(stateDir).get(unnamedId)?.name, 'Auto Topic');
+});
+
+test('PI_COMMS_AGY_LAUNCH_ID claim is written strictly once for brand-new conversations, never resumed or post-/clear sessions', async (t) => {
+  const stateDir = join(root, `launch-claim-state-${randomUUID()}`);
+  const brandNewConv = randomUUID();
+  const clearConv = randomUUID();
+  const existingConv = randomUUID();
+  const launchNew = randomUUID();
+  const launchClear = randomUUID();
+  const launchResume = randomUUID();
+
+  const prevLaunchId = process.env.PI_COMMS_AGY_LAUNCH_ID;
+  t.after(() => {
+    if (prevLaunchId === undefined) delete process.env.PI_COMMS_AGY_LAUNCH_ID;
+    else process.env.PI_COMMS_AGY_LAUNCH_ID = prevLaunchId;
+  });
+
+  // 1. Brand-new conversation writes launch-claims/<launchId>.json, then fences /clear -> new conv does NOT write claim.
+  process.env.PI_COMMS_AGY_LAUNCH_ID = launchNew;
+  const a1 = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'new-peer', runState: 'RUN_STATE_IDLE' }),
+  });
+  t.after(async () => {
+    await a1.stop();
+  });
+
+  await a1.handleHookEvent({ hookEventName: 'SessionStart', conversationId: brandNewConv, cwd: repoRoot });
+  await a1.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: brandNewConv, cwd: repoRoot, explicitConnect: true });
+  await a1.receiveLiveCredentials({ conversationId: brandNewConv, lsAddress: '127.0.0.1:1', csrfToken: 'tok-lc-1' });
+
+  const claimNewPath = join(stateDir, 'launch-claims', `${launchNew}.json`);
+  assert.equal(existsSync(claimNewPath), true);
+  assert.equal(JSON.parse(readFileSync(claimNewPath, 'utf8')).conversationId, brandNewConv);
+
+  // /clear fences old envVars and skips claiming even if PI_COMMS_AGY_LAUNCH_ID changes or stays in process env.
+  process.env.PI_COMMS_AGY_LAUNCH_ID = launchClear;
+  await a1.handleHookEvent({ hookEventName: 'SessionStart', conversationId: clearConv, cwd: repoRoot });
+  await a1.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: clearConv, cwd: repoRoot, explicitConnect: true });
+  await a1.receiveLiveCredentials({ conversationId: clearConv, lsAddress: '127.0.0.1:1', csrfToken: 'tok-lc-2' });
+  assert.equal(existsSync(join(stateDir, 'launch-claims', `${launchClear}.json`)), false);
+
+  // 2. Resumed saved conversation (already in PeerRegistry) must NEVER write a spawn launch claim.
+  new PeerRegistry(stateDir).upsert(existingConv, { enabled: true, name: 'saved-peer', cwd: repoRoot });
+  process.env.PI_COMMS_AGY_LAUNCH_ID = launchResume;
+  const a2 = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'saved-peer', runState: 'RUN_STATE_IDLE' }),
+  });
+  t.after(async () => {
+    await a2.stop();
+  });
+
+  await a2.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: existingConv, cwd: repoRoot });
+  await a2.receiveLiveCredentials({ conversationId: existingConv, lsAddress: '127.0.0.1:1', csrfToken: 'tok-lc-3' });
+  assert.equal(existsSync(join(stateDir, 'launch-claims', `${launchResume}.json`)), false);
 });
 
 test('getConversationMetadata and waitUntilConversationIdle fall back to GetAllCascadeTrajectories on 404', async (t) => {
@@ -836,7 +1005,7 @@ test('mcp.js leaves caller PI_COMMS_AGY_RUN_DIR files untouched and responds ove
   await waitFor(() => responses.has(2), 4000, 'mcp tools/list');
   assert.deepEqual(
     responses.get(2).result.tools.map((tool: { name: string }) => tool.name),
-    ['comms_peers', 'comms_message', 'comms_ask', 'comms_inspect', 'comms_status'],
+    ['comms_peers', 'comms_message', 'comms_ask', 'comms_inspect', 'comms_status', 'comms_pi'],
   );
 
   mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
@@ -953,33 +1122,89 @@ test('runtime robustness: invalid payload does not brick session, oversized batc
 });
 
 test('paths, store, and CLI installer security boundaries', async (t) => {
-  // resolveTempRunDir namespaces by pid and rejects >99-byte override socket paths.
-  const validOverride = '/tmp/pc-r9';
+  // resolveTempRunDir namespaces by pid and rejects >99-byte override socket paths on POSIX.
+  const validOverride = join(process.platform === 'win32' ? tmpdir() : '/tmp', 'pc-r9');
   assert.equal(resolveTempRunDir(4242, { PI_COMMS_AGY_RUN_DIR: validOverride }), join(validOverride, 'pc-agy-4242'));
-  assert.throws(
-    () => resolveTempRunDir(4242, { PI_COMMS_AGY_RUN_DIR: join(root, 'x'.repeat(90)) }),
-    /RUN_DIR_PATH_TOO_LONG/,
-  );
-
-  // formatBootstrapCommand preserves literal $VAR and spaces via shell single-quoting.
-  const quotedCmd = formatBootstrapCommand('/opt/$HOME/bin/node', '/tmp/a b/bootstrap.mjs', '/tmp/c\'d/cred.fifo');
-  assert.equal(quotedCmd, `'/opt/$HOME/bin/node' '/tmp/a b/bootstrap.mjs' '/tmp/c'\\''d/cred.fifo'`);
-
-  // resolveSystemBin skips directory entries with X bit on PATH.
-  const fakePathDir = join(root, 'bin-shadow');
-  mkdirSync(join(fakePathDir, 'mkfifo'), { recursive: true, mode: 0o755 });
-  const prevPath = process.env.PATH;
-  process.env.PATH = fakePathDir;
-  try {
-    const resolvedMkfifo = resolveSystemBin('mkfifo', ['/usr/bin/mkfifo', '/bin/mkfifo']);
-    assert.notEqual(resolvedMkfifo, join(fakePathDir, 'mkfifo'));
-  } finally {
-    process.env.PATH = prevPath;
+  if (process.platform !== 'win32') {
+    assert.throws(
+      () => resolveTempRunDir(4242, { PI_COMMS_AGY_RUN_DIR: join(root, 'x'.repeat(90)) }),
+      /RUN_DIR_PATH_TOO_LONG/,
+    );
   }
 
-  // ensurePrivateDir rejects dangling symlinks cleanly as UNSAFE_RUN_DIR.
+  // formatBootstrapCommand preserves literal $VAR and spaces on POSIX, and supports dual-shell & PowerShell fallback on win32.
+  const quotedCmd = formatBootstrapCommand('/opt/$HOME/bin/node', '/tmp/a b/bootstrap.mjs', '/tmp/c\'d/cred.sock', 'darwin');
+  assert.equal(quotedCmd, `'/opt/$HOME/bin/node' '/tmp/a b/bootstrap.mjs' '/tmp/c'\\''d/cred.sock'`);
+
+  const winDualCmd = formatBootstrapCommand(
+    'node',
+    'C:\\Users\\a b\\bootstrap.mjs',
+    '\\\\.\\pipe\\pi-comms-agy-cred-abc',
+    'win32',
+    {},
+  );
+  assert.equal(winDualCmd, 'node "C:\\Users\\a b\\bootstrap.mjs" "\\\\.\\pipe\\pi-comms-agy-cred-abc"');
+
+  const winPsCmd = formatBootstrapCommand(
+    'C:\\Program Files\\node.exe',
+    'C:\\tmp\\$bad\\bootstrap.mjs',
+    '\\\\.\\pipe\\pi-comms-agy-cred-abc',
+    'win32',
+    {},
+  );
+  assert.equal(
+    winPsCmd,
+    "& 'C:\\Program Files\\node.exe' 'C:\\tmp\\$bad\\bootstrap.mjs' '\\\\.\\pipe\\pi-comms-agy-cred-abc'",
+  );
+
+  const winRunFiles = getTempRunFiles('C:\\Temp\\pc-agy-1', 'win32');
+  assert.match(winRunFiles.credSockPath, /^\\\\\.\\pipe\\pi-comms-agy-cred-[0-9a-f]{24}$/);
+  assert.match(winRunFiles.ipcSockPath, /^\\\\\.\\pipe\\pi-comms-agy-ipc-[0-9a-f]{24}$/);
+  assert.equal(psSingleQuote("a'b"), "'a''b'");
+  assert.equal(
+    formatWinCmdCommandLine('C:\\Program Files\\bin\\pi-comms-agy.cmd', ['--title=Hello World', 'plain']),
+    '""C:\\Program Files\\bin\\pi-comms-agy.cmd" "--title=Hello World" plain"',
+  );
+  assert.equal(
+    formatWinCmdCommandLine('C:\\Program Files (x86)\\bin\\agy.cmd', ['--cwd=C:\\dir\\']),
+    '""C:\\Program Files (x86)\\bin\\agy.cmd" "--cwd=C:\\dir\\\\""',
+  );
+  for (const unsafe of ['hello " & echo INJECTED & rem "', '%PATH%', '!SECRET!', 'line1\nline2', 'a\0b', 'x'.repeat(8001)]) {
+    assert.throws(() => formatWinCmdCommandLine('C:\\temp\\agy.cmd', [unsafe]), /UNSAFE_CMD_WRAPPER/);
+  }
+  const winFakeBin = join(root, 'win-bin');
+  mkdirSync(winFakeBin, { recursive: true });
+  writeFileSync(join(winFakeBin, 'agy.cmd'), '@echo off\r\n');
+  assert.equal(resolveAgyBin({ PATH: winFakeBin, USERPROFILE: join(root, 'empty-home') }, 'win32'), join(winFakeBin, 'agy.cmd'));
+  assert.deepEqual(resolveWinSpawnSpec('C:\\temp\\fake-agy.mjs', ['--flag', 'a\nb'], 'win32'), {
+    command: process.execPath,
+    args: ['C:\\temp\\fake-agy.mjs', '--flag', 'a\nb'],
+  });
+  const cmdSpec = resolveWinSpawnSpec('C:\\temp\\agy.cmd', ['--flag', 'hello world'], 'win32');
+  assert.equal(cmdSpec.windowsVerbatimArguments, true);
+  assert.equal(cmdSpec.args[0], '/d');
+  assert.equal(cmdSpec.args[1], '/s');
+  assert.equal(cmdSpec.args[2], '/c');
+  assert.equal(cmdSpec.args[3], '""C:\\temp\\agy.cmd" --flag "hello world""');
+  assert.deepEqual(resolveWinSpawnSpec('C:\\temp\\agy.exe', ['--flag'], 'win32'), {
+    command: 'C:\\temp\\agy.exe',
+    args: ['--flag'],
+  });
+  if (process.platform === 'win32') {
+    assert.equal(isWithinDir('C:\\Users\\Alice', 'c:\\users\\alice\\sub\\file.txt', 'win32'), true);
+    assert.equal(pathsEqual('C:\\Users\\Alice\\', 'c:\\users\\alice', 'win32'), true);
+  }
+
+  // resolveSystemBin skips directory entries on PATH.
+  const fakePathDir = join(root, 'bin-shadow');
+  mkdirSync(join(fakePathDir, 'node'), { recursive: true, mode: 0o755 });
+  mkdirSync(join(fakePathDir, 'node.exe'), { recursive: true, mode: 0o755 });
+  const resolvedNode = resolveSystemBin('node', [process.execPath], { PATH: fakePathDir });
+  assert.equal(resolvedNode, process.execPath);
+
+  // ensurePrivateDir rejects dangling symlinks/junctions cleanly as UNSAFE_RUN_DIR.
   const danglingLink = join(root, 'dangling-run-dir');
-  symlinkSync(join(root, 'does-not-exist-target'), danglingLink);
+  symlinkSync(join(root, 'does-not-exist-target'), danglingLink, process.platform === 'win32' ? 'junction' : undefined);
   assert.throws(() => ensurePrivateDir(danglingLink), /UNSAFE_RUN_DIR/);
 
   // AgySessionStore corrupt log latches blockedReason and refuses subsequent append().
@@ -1000,14 +1225,18 @@ test('paths, store, and CLI installer security boundaries', async (t) => {
   const fakeHome = join(root, `sec-home-${randomUUID()}`);
   const binDir = join(fakeHome, '.local/bin');
   const pluginDest = join(fakeHome, '.gemini/config/plugins/pi-comms');
-  const realBin = join(binDir, 'pi-comms-agy');
+  const realBin = join(binDir, process.platform === 'win32' ? 'pi-comms-agy.cmd' : 'pi-comms-agy');
+  const realBinContent = process.platform === 'win32' ? '@echo off\r\necho npm-global\r\n' : '#!/bin/sh\necho npm-global\n';
   mkdirSync(binDir, { recursive: true });
-  writeFileSync(realBin, '#!/bin/sh\necho npm-global\n', 'utf8');
-  chmodSync(realBin, 0o755);
+  writeFileSync(realBin, realBinContent, 'utf8');
+  if (process.platform !== 'win32') {
+    chmodSync(realBin, 0o755);
+  }
 
   const secEnv = {
     ...process.env,
     HOME: fakeHome,
+    USERPROFILE: fakeHome,
     PI_COMMS_BROKER_DIR: join(root, `sec-b-${randomUUID()}`),
     PI_COMMS_AGY_BIN: '/nonexistent/agy',
   };
@@ -1017,18 +1246,20 @@ test('paths, store, and CLI installer security boundaries', async (t) => {
   assert.ok(lstatSync(pluginDest).isSymbolicLink());
   await execFileAsync(process.execPath, [builtCliPath, 'uninstall'], { env: secEnv });
   assert.equal(existsSync(pluginDest), false);
-  assert.equal(readFileSync(realBin, 'utf8'), '#!/bin/sh\necho npm-global\n');
+  assert.equal(readFileSync(realBin, 'utf8'), realBinContent);
 
-  // Foreign dir containing a symlinked .pi-comms-install.json must be rejected even with --force.
-  const legitMarker = join(root, 'legit-marker.json');
-  writeFileSync(legitMarker, JSON.stringify({ managedBy: 'pi-comms-agy', version: '0.3.0', mode: 'copy' }), 'utf8');
-  mkdirSync(pluginDest, { recursive: true });
-  symlinkSync(legitMarker, join(pluginDest, '.pi-comms-install.json'));
-  writeFileSync(join(pluginDest, 'user-secret.txt'), 'keep-me', 'utf8');
-  await assert.rejects(() =>
-    execFileAsync(process.execPath, [builtCliPath, 'uninstall', '--force'], { env: secEnv }),
-  );
-  assert.equal(readFileSync(join(pluginDest, 'user-secret.txt'), 'utf8'), 'keep-me');
+  if (process.platform !== 'win32') {
+    // Foreign dir containing a symlinked .pi-comms-install.json must be rejected even with --force.
+    const legitMarker = join(root, 'legit-marker.json');
+    writeFileSync(legitMarker, JSON.stringify({ managedBy: 'pi-comms-agy', version: '0.3.0', mode: 'copy' }), 'utf8');
+    mkdirSync(pluginDest, { recursive: true });
+    symlinkSync(legitMarker, join(pluginDest, '.pi-comms-install.json'));
+    writeFileSync(join(pluginDest, 'user-secret.txt'), 'keep-me', 'utf8');
+    await assert.rejects(() =>
+      execFileAsync(process.execPath, [builtCliPath, 'uninstall', '--force'], { env: secEnv }),
+    );
+    assert.equal(readFileSync(join(pluginDest, 'user-secret.txt'), 'utf8'), 'keep-me');
+  }
 
   // parseLaunchArgs guards & -- end-of-options forwarding.
   await assert.rejects(() => execFileAsync(process.execPath, [builtCliPath, '--name', '--model', 'x'], { env: secEnv }));
@@ -1039,46 +1270,49 @@ test('paths, store, and CLI installer security boundaries', async (t) => {
       Boolean(err.stderr?.includes('--initial-prompt=...')) && !Boolean(err.stderr?.includes('-i=...')),
   );
 
-  // install --link-bin over an existing matching symlink (no marker or stale marker) must NOT claim ownership;
-  // install --link-bin with symlinked ~/.gemini/config must preserve permissions and succeed.
-  const symHome = join(root, `sym-home-${randomUUID()}`);
-  const symConfigReal = join(root, `real-gemini-cfg-${randomUUID()}`);
-  mkdirSync(join(symHome, '.gemini'), { recursive: true });
-  mkdirSync(join(symHome, '.local/bin'), { recursive: true });
-  mkdirSync(symConfigReal, { recursive: true, mode: 0o755 });
-  chmodSync(symConfigReal, 0o755);
-  symlinkSync(symConfigReal, join(symHome, '.gemini/config'));
-  const preExistingBin = join(symHome, '.local/bin/pi-comms-agy');
-  symlinkSync(builtCliPath, preExistingBin);
-  const symEnv = {
-    ...secEnv,
-    HOME: symHome,
-  };
-  await execFileAsync(process.execPath, [builtCliPath, 'install', '--link-bin'], { env: symEnv });
-  assert.equal(existsSync(join(symHome, '.gemini/config/.pi-comms-bin.json')), false, 'must not claim unmanaged matching symlink');
-  assert.equal(lstatSync(symConfigReal).mode & 0o777, 0o755, 'must not chmod shared config directory');
-  await execFileAsync(process.execPath, [builtCliPath, 'uninstall'], { env: symEnv });
-  assert.equal(existsSync(join(symHome, '.gemini/config/plugins/pi-comms')), false);
-  assert.ok(lstatSync(preExistingBin).isSymbolicLink(), 'uninstall must preserve pre-existing unmanaged matching symlink');
+  if (process.platform !== 'win32') {
+    // install --link-bin over an existing matching symlink (no marker or stale marker) must NOT claim ownership;
+    // install --link-bin with symlinked ~/.gemini/config must preserve permissions and succeed.
+    const symHome = join(root, `sym-home-${randomUUID()}`);
+    const symConfigReal = join(root, `real-gemini-cfg-${randomUUID()}`);
+    mkdirSync(join(symHome, '.gemini'), { recursive: true });
+    mkdirSync(join(symHome, '.local/bin'), { recursive: true });
+    mkdirSync(symConfigReal, { recursive: true, mode: 0o755 });
+    chmodSync(symConfigReal, 0o755);
+    symlinkSync(symConfigReal, join(symHome, '.gemini/config'));
+    const preExistingBin = join(symHome, '.local/bin/pi-comms-agy');
+    symlinkSync(builtCliPath, preExistingBin);
+    const symEnv = {
+      ...secEnv,
+      HOME: symHome,
+      USERPROFILE: symHome,
+    };
+    await execFileAsync(process.execPath, [builtCliPath, 'install', '--link-bin'], { env: symEnv });
+    assert.equal(existsSync(join(symHome, '.gemini/config/.pi-comms-bin.json')), false, 'must not claim unmanaged matching symlink');
+    assert.equal(lstatSync(symConfigReal).mode & 0o777, 0o755, 'must not chmod shared config directory');
+    await execFileAsync(process.execPath, [builtCliPath, 'uninstall'], { env: symEnv });
+    assert.equal(existsSync(join(symHome, '.gemini/config/plugins/pi-comms')), false);
+    assert.ok(lstatSync(preExistingBin).isSymbolicLink(), 'uninstall must preserve pre-existing unmanaged matching symlink');
 
-  // Stale .pi-comms-bin.json pointing to a different target must NOT be reclaimed when matching symlink exists.
-  const staleMetaPath = join(symConfigReal, '.pi-comms-bin.json');
-  const staleTarget = join(root, 'other-pi-comms-cli.js');
-  writeFileSync(staleMetaPath, JSON.stringify({ managedBy: 'pi-comms-agy', binLink: resolve(preExistingBin), target: staleTarget }), 'utf8');
-  await execFileAsync(process.execPath, [builtCliPath, 'install', '--link-bin'], { env: symEnv });
-  assert.equal(JSON.parse(readFileSync(staleMetaPath, 'utf8')).target, staleTarget, 'stale marker must not be overwritten');
-  await assert.rejects(() => execFileAsync(process.execPath, [builtCliPath, 'uninstall'], { env: symEnv }));
-  assert.ok(lstatSync(preExistingBin).isSymbolicLink(), 'uninstall without --force must refuse to remove symlink covered only by stale marker');
+    // Stale .pi-comms-bin.json pointing to a different target must NOT be reclaimed when matching symlink exists.
+    const staleMetaPath = join(symConfigReal, '.pi-comms-bin.json');
+    const staleTarget = join(root, 'other-pi-comms-cli.js');
+    writeFileSync(staleMetaPath, JSON.stringify({ managedBy: 'pi-comms-agy', binLink: resolve(preExistingBin), target: staleTarget }), 'utf8');
+    await execFileAsync(process.execPath, [builtCliPath, 'install', '--link-bin'], { env: symEnv });
+    assert.equal(JSON.parse(readFileSync(staleMetaPath, 'utf8')).target, staleTarget, 'stale marker must not be overwritten');
+    await assert.rejects(() => execFileAsync(process.execPath, [builtCliPath, 'uninstall'], { env: symEnv }));
+    assert.ok(lstatSync(preExistingBin).isSymbolicLink(), 'uninstall without --force must refuse to remove symlink covered only by stale marker');
 
-  // Fresh install --link-bin through symlinked .gemini/config creates binary, marker (writeAtomicPrivateFile), and preserves 0755.
-  rmSync(preExistingBin, { force: true });
-  rmSync(staleMetaPath, { force: true });
-  await execFileAsync(process.execPath, [builtCliPath, 'install', '--link-bin'], { env: symEnv });
-  assert.equal(JSON.parse(readFileSync(staleMetaPath, 'utf8')).target, resolve(builtCliPath));
-  assert.equal(lstatSync(symConfigReal).mode & 0o777, 0o755);
-  await execFileAsync(process.execPath, [builtCliPath, 'uninstall'], { env: symEnv });
-  assert.equal(existsSync(preExistingBin), false);
-  assert.equal(existsSync(staleMetaPath), false);
+    // Fresh install --link-bin through symlinked .gemini/config creates binary, marker (writeAtomicPrivateFile), and preserves 0755.
+    rmSync(preExistingBin, { force: true });
+    rmSync(staleMetaPath, { force: true });
+    await execFileAsync(process.execPath, [builtCliPath, 'install', '--link-bin'], { env: symEnv });
+    assert.equal(JSON.parse(readFileSync(staleMetaPath, 'utf8')).target, resolve(builtCliPath));
+    assert.equal(lstatSync(symConfigReal).mode & 0o777, 0o755);
+    await execFileAsync(process.execPath, [builtCliPath, 'uninstall'], { env: symEnv });
+    assert.equal(existsSync(preExistingBin), false);
+    assert.equal(existsSync(staleMetaPath), false);
+  }
 
   const argRecorder = join(root, 'echo-agy.mjs');
   writeFileSync(
@@ -1086,7 +1320,9 @@ test('paths, store, and CLI installer security boundaries', async (t) => {
     '#!/usr/bin/env node\nimport { writeFileSync } from "node:fs"; writeFileSync(process.env.OUT_ARGS, JSON.stringify(process.argv.slice(2)));\n',
     'utf8',
   );
-  chmodSync(argRecorder, 0o755);
+  if (process.platform !== 'win32') {
+    chmodSync(argRecorder, 0o755);
+  }
   const outArgsPath = join(root, 'recorded-args.json');
   await execFileAsync(process.execPath, [builtCliPath, '--name', 'w1', '--', '--name', 'literal-after-dashdash'], {
     env: { ...secEnv, PI_COMMS_AGY_BIN: argRecorder, OUT_ARGS: outArgsPath },
@@ -2136,7 +2372,7 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   const failFiles = getTempRunFiles(resolveTempRunDir(process.pid, failEnv));
   await runHook({ hookEventName: 'SessionStart', conversationId: wfConv, cwd: repoRoot }, failEnv);
   assert.equal((await mcpFail.getStatus()).conversationId, wfConv);
-  const origFailStat = lstatSync(failFiles.hookEventsPath);
+  const origFailStat = lstatSync(failFiles.hookEventsPath, { bigint: true });
   const origFailLogBytes = Buffer.byteLength(readFileSync(failFiles.hookEventsPath, 'utf8'), 'utf8');
   const oldLogBackup = join(shortRunRoot, `aol-orig-${randomUUID()}`);
   renameSync(failFiles.hookEventsPath, oldLogBackup);
@@ -2166,7 +2402,7 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
     }) + '\n';
   assert.ok(Buffer.byteLength(replacementLine, 'utf8') >= origFailLogBytes);
   writeFileSync(failFiles.hookEventsPath, replacementLine, 'utf8');
-  assert.notEqual(lstatSync(failFiles.hookEventsPath).ino, origFailStat.ino, 'backup must keep original inode held');
+  assert.notEqual(lstatSync(failFiles.hookEventsPath, { bigint: true }).ino, origFailStat.ino, 'backup must keep original inode held');
   const replacedStatus = await mcpFail.getStatus();
   assert.equal(replacedStatus.conversationId, replacedConv, 'new log inode must reset byte offset even when size >= prior offset');
   assert.ok(replacedStatus.fencedConversations.includes(wfConv));
@@ -2309,4 +2545,139 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   await new Promise((r) => setTimeout(r, 80));
   assert.equal((await mcpDef.getStatus()).busy, false, 'duplicate defPreId over IPC must stay deduplicated');
   await mcpDef.close();
+});
+
+test('AgyCommsAdapter toolPi list/stop works offline after opt-in without spawning a broker', async (t) => {
+  const isoRoot = join(shortRunRoot, `tp-off-${randomUUID()}`);
+  const isoState = join(isoRoot, 'agy-state');
+  mkdirSync(isoState, { recursive: true, mode: 0o700 });
+  const convId = randomUUID();
+  const brokerUrl = pathToFileURL(join(repoRoot, 'plugins/antigravity/dist/transport/broker/broker.js'));
+  const adapter = new AgyCommsAdapter({
+    stateDir: isoState,
+    brokerUrl,
+    getConvMeta: async () => ({ title: 'offline-test', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => true,
+  });
+  t.after(async () => {
+    await adapter.stop();
+  });
+
+  await adapter.handleHookEvent({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot });
+  new PeerRegistry(isoState).upsert(convId, { enabled: true, name: 'agy-lead', cwd: repoRoot });
+  const listOffline = await adapter.toolPi({ action: 'list' });
+  assert.equal(listOffline.ok, true);
+  assert.match(listOffline.text, /broker offline/);
+  assert.equal(existsSync(join(isoRoot, 'broker.pid')), false, 'list offline must not spawn a broker');
+
+  const stopOffline = await adapter.toolPi({ action: 'stop', all: true });
+  assert.equal(stopOffline.ok, true);
+  assert.match(stopOffline.text, /No running managed Pi peers/);
+  assert.equal(existsSync(join(isoRoot, 'broker.pid')), false, 'stop all offline must not spawn a broker');
+});
+
+test('launch claim survives initial ensureConnection failure and connects cleanly on retry', async (t) => {
+  const isoRoot = join(shortRunRoot, `lc-fail-${randomUUID().slice(0, 8)}`);
+  const isoState = join(isoRoot, 'agy-state');
+  const isoBrokerModDir = join(isoRoot, 'pkg', 'transport', 'broker');
+  mkdirSync(isoState, { recursive: true, mode: 0o700 });
+  mkdirSync(isoBrokerModDir, { recursive: true });
+  writeFileSync(join(isoRoot, 'pkg', 'VERSION'), '0.5.0\n', 'utf8');
+  const mockBrokerJs = join(isoBrokerModDir, 'broker.js');
+  writeFileSync(mockBrokerJs, 'process.exit(1);\n', 'utf8');
+
+  const convId = randomUUID();
+  const launchId = randomUUID();
+  const prevLaunchId = process.env.PI_COMMS_AGY_LAUNCH_ID;
+  const prevIsoBroker = process.env.PI_COMMS_BROKER_DIR;
+  process.env.PI_COMMS_AGY_LAUNCH_ID = launchId;
+  process.env.PI_COMMS_BROKER_DIR = isoRoot;
+
+  const adapter = new AgyCommsAdapter({
+    stateDir: isoState,
+    brokerUrl: pathToFileURL(mockBrokerJs),
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'retry-peer', runState: 'RUN_STATE_IDLE' }),
+  });
+
+  t.after(async () => {
+    await adapter.stop().catch(() => {});
+    try {
+      const pid = Number(readFileSync(join(isoRoot, 'broker.pid'), 'utf8').trim());
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGTERM');
+    } catch {}
+    if (prevLaunchId === undefined) delete process.env.PI_COMMS_AGY_LAUNCH_ID;
+    else process.env.PI_COMMS_AGY_LAUNCH_ID = prevLaunchId;
+    if (prevIsoBroker === undefined) delete process.env.PI_COMMS_BROKER_DIR;
+    else process.env.PI_COMMS_BROKER_DIR = prevIsoBroker;
+    rmSync(isoRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  await adapter.handleHookEvent({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot });
+  await adapter.handleHookEvent({
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    cwd: repoRoot,
+    explicitConnect: true,
+  });
+
+  await assert.rejects(() =>
+    adapter.receiveLiveCredentials({ conversationId: convId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-lc-retry' }),
+  );
+
+  const claimPath = join(isoState, 'launch-claims', `${launchId}.json`);
+  assert.equal(existsSync(claimPath), true, 'launch claim must be persisted even if first ensureConnection fails');
+  assert.equal(JSON.parse(readFileSync(claimPath, 'utf8')).conversationId, convId);
+  assert.equal(new PeerRegistry(isoState).isEnabled(convId), true);
+
+  // Restore healthy broker entry and retry credentials -> connects cleanly and retains claim for parent.
+  writeFileSync(mockBrokerJs, `import ${JSON.stringify(builtBrokerUrl.href)};\n`, 'utf8');
+  await adapter.receiveLiveCredentials({ conversationId: convId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-lc-retry' });
+  await waitFor(() => adapter.getStatus().connected === true, 5000, 'adapter connected after retry');
+  assert.equal(existsSync(claimPath), true);
+  assert.equal(JSON.parse(readFileSync(claimPath, 'utf8')).conversationId, convId);
+
+  // If writing the claim fails on first credentials, registry.upsert does NOT run so retry still claims and enables.
+  const convId2 = randomUUID();
+  const launchId2 = randomUUID();
+  const isoRoot2 = join(shortRunRoot, `lc-fail2-${randomUUID().slice(0, 8)}`);
+  const isoState2 = join(isoRoot2, 'agy-state');
+  mkdirSync(isoState2, { recursive: true, mode: 0o700 });
+  const blockerClaimsFile = join(isoState2, 'launch-claims');
+  writeFileSync(blockerClaimsFile, 'occupy-launch-claims-path', 'utf8');
+  process.env.PI_COMMS_AGY_LAUNCH_ID = launchId2;
+  process.env.PI_COMMS_BROKER_DIR = isoRoot2;
+  const adapter2 = new AgyCommsAdapter({
+    stateDir: isoState2,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'claim-retry-peer', runState: 'RUN_STATE_IDLE' }),
+  });
+  t.after(async () => {
+    await adapter2.stop().catch(() => {});
+    try {
+      const pid = Number(readFileSync(join(isoRoot2, 'broker.pid'), 'utf8').trim());
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGTERM');
+    } catch {}
+    rmSync(isoRoot2, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  await adapter2.handleHookEvent({ hookEventName: 'SessionStart', conversationId: convId2, cwd: repoRoot });
+  await adapter2.handleHookEvent({
+    hookEventName: 'PreInvocation',
+    conversationId: convId2,
+    cwd: repoRoot,
+    explicitConnect: true,
+  });
+  await assert.rejects(() =>
+    adapter2.receiveLiveCredentials({ conversationId: convId2, lsAddress: '127.0.0.1:1', csrfToken: 'tok-lc-c2' }),
+  );
+  assert.equal(new PeerRegistry(isoState2).isEnabled(convId2), false, 'registry must not mark peer saved when claim write fails');
+
+  rmSync(blockerClaimsFile, { force: true });
+  await adapter2.receiveLiveCredentials({ conversationId: convId2, lsAddress: '127.0.0.1:1', csrfToken: 'tok-lc-c2' });
+  await waitFor(() => adapter2.getStatus().connected === true, 5000, 'adapter2 connected after claim retry');
+  const claimPath2 = join(isoState2, 'launch-claims', `${launchId2}.json`);
+  assert.equal(existsSync(claimPath2), true);
+  assert.equal(JSON.parse(readFileSync(claimPath2, 'utf8')).conversationId, convId2);
+  assert.equal(new PeerRegistry(isoState2).isEnabled(convId2), true);
 });

@@ -197,7 +197,7 @@ export class IntercomClient extends EventEmitter {
     return socket;
   }
 
-  connect(session: SessionRegistration, sessionId?: string): Promise<void> {
+  connect(session: SessionRegistration, sessionId?: string, env: NodeJS.ProcessEnv = process.env): Promise<void> {
     if (this.socket) {
       return Promise.reject(new Error("Already connected"));
     }
@@ -206,7 +206,7 @@ export class IntercomClient extends EventEmitter {
       let socket: net.Socket;
       let target: BrokerConnectTarget;
       try {
-        target = getBrokerConnectTarget();
+        target = getBrokerConnectTarget(process.platform, env);
         socket = connectToBrokerTarget(target);
       } catch (error) {
         reject(toError(error));

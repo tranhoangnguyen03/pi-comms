@@ -1,6 +1,6 @@
 {
   "name": "pi-comms",
-  "version": "0.4.4",
+  "version": "0.5.0",
   "author": "Tran Hoang Nguyen",
   "repository": {
     "type": "git",
@@ -15,7 +15,13 @@
   },
   "license": "MIT",
   "keywords": [
-    "pi-package"
+    "pi-package",
+    "pi-comms",
+    "antigravity",
+    "agy",
+    "multi-agent",
+    "mcp",
+    "agent-communication"
   ],
   "engines": {
     "node": ">=22.19.0"
@@ -60,19 +66,19 @@
     }
   },
   "type": "module",
-  "description": "User-approved, exact-session communication across Pi and Antigravity sessions",
+  "description": "User-approved, exact-session multi-agent communication and visible peer orchestration for Pi and Antigravity (agy)",
   "scripts": {
     "build": "node scripts/build.mjs",
     "verify": "node .github/scripts/release-utils.mjs selftest && npm run prepare:fixture && npm run build && npm run check && npm run check:agy && npm run check:boundaries && npm test && npm run test:original && npm run test:artifact",
     "check": "tsc --noEmit --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck --allowImportingTsExtensions src/adapters/pi/extension.ts",
-    "check:agy": "tsc --noEmit --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck --allowImportingTsExtensions src/adapters/antigravity/*.ts",
+    "check:agy": "node scripts/check-agy.mjs",
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "test:artifact": "node scripts/test-artifact.mjs",
     "prepack": "npm run build",
-    "test:base": "npm run build && node --import tsx --test --test-concurrency=1 'test/**/base-*.test.ts'",
+    "test:base": "npm run build && node scripts/run-tests.mjs test/**/base-*.test.ts",
     "prepare:fixture": "node scripts/prepare-upstream.mjs",
-    "test": "node --import tsx --test --test-concurrency=1 'test/**/*.test.ts'",
-    "test:original": "cd .scratch/upstream && node --import tsx --test human-priority.pi.test.ts reply-tracker.test.ts"
+    "test": "node scripts/run-tests.mjs test/**/*.test.ts",
+    "test:original": "node scripts/run-tests.mjs --cwd .scratch/upstream human-priority.pi.test.ts reply-tracker.test.ts"
   },
   "overrides": {
     "undici": "8.12.2"

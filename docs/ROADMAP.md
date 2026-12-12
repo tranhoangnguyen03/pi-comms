@@ -1,10 +1,22 @@
 # Feature proposals and milestones
 
-**Status: proposed sequence for product review.** These features are not implemented or authorized by this document. [PRINCIPLES.md](PRINCIPLES.md) supplies the development guidance; the [README](../README.md) remains the current usage contract.
+> **Shipped progress (`v0.1.4`–`v0.5.0`):** While the sections below preserve the original milestone proposals and pre-F10 baseline notes, the major capabilities have since shipped on `main` / the release branch.
+
+| Milestone | Status | Shipped in | Notes |
+| --- | --- | --- | --- |
+| **M1–M2** (`F01`–`F07`: presence, inspection, `workRef`, `report`/`structured`, outcome delivery) | **Shipped** | `v0.1.4`–`v0.1.6` | Verified in core, Pi, and Antigravity |
+| **M3** (`F08`–`F09`: organizer API & `handoverFrom`) | **Shipped** | `v0.1.7`–`v0.1.8` | Shared event-bus API and explicit handovers |
+| **M4** (`F10`–`F12`: saved recovery, pair continuity, F12 offline mailbox, cross-home broker) | **Shipped** | `v0.1.9`–`v0.2.0` | Survives restarts & `/resume` |
+| **M5** (`F13`–`F14`: Antigravity adapter, `agy ↔ agy`, Pi-driven `comms_agy` & Antigravity-driven `comms_pi` visible launchers, Windows support) | **Shipped** | `v0.3.0`–`v0.5.0` | Cross-platform on Windows, macOS, and Linux |
+| **M6** (leaner harmonized core) | **Incremental** | Ongoing | Adapter/core/transport layering enforced in CI |
+
+---
+
+**Status (for remaining unshipped items below): proposed sequence for product review.** [PRINCIPLES.md](PRINCIPLES.md) supplies the development guidance; the [README](../README.md) remains the current usage contract.
 
 The order runs from the smallest expected change to existing behavior toward the broadest state, integration and implementation changes. It is a compatibility-risk order, not an estimate of effort. Small cleanup belongs in every milestone; M6 covers deeper consolidation after useful inherited features are established.
 
-## Current baseline
+## Historical baseline (at `v0.1.1`)
 
 At the reviewed `main` revision `ae570644d4dc68e45c93e267eecab352ede54fe7` (package 0.1.1), pi-comms has four agent tools, exact Pi session addressing, requester-side contact approval, reusable runtime reply handles, human-first intake and independent batched asks. Peer discovery already exposes online/offline state. Tool results already include structured runtime evidence.
 

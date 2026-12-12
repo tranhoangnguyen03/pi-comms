@@ -118,7 +118,7 @@ function readProcessCommandLine(pid: number): string | undefined {
       return execFileSync(
         "powershell.exe",
         ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").CommandLine`],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000 },
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000, windowsHide: true },
       ).trim();
     }
     return execFileSync("ps", ["-p", String(pid), "-o", "command="], {
@@ -153,10 +153,46 @@ function readProcessCwd(pid: number): string | undefined {
   }
 }
 
+export function extractBrokerDirArg(cmdline: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < cmdline.length) {
+    while (i < cmdline.length && /\s/.test(cmdline[i])) i++;
+    if (i >= cmdline.length) break;
+    let token = "";
+    while (i < cmdline.length && !/\s/.test(cmdline[i])) {
+      const ch = cmdline[i];
+      if (ch === '"' || (platform !== "win32" && ch === "'")) {
+        const quote = ch;
+        i++;
+        while (i < cmdline.length && cmdline[i] !== quote) {
+          token += cmdline[i];
+          i++;
+        }
+        if (i < cmdline.length && cmdline[i] === quote) i++;
+      } else {
+        token += ch;
+        i++;
+      }
+    }
+    if (token) tokens.push(token);
+  }
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const token = tokens[idx];
+    if (token === "--broker-dir" && idx + 1 < tokens.length && tokens[idx + 1]) {
+      return tokens[idx + 1];
+    }
+    if (token.startsWith("--broker-dir=") && token.length > "--broker-dir=".length) {
+      return token.slice("--broker-dir=".length);
+    }
+  }
+  return undefined;
+}
+
 /**
  * Verify that `pid` is a live pi-comms broker process for `intercomDir` before sending SIGTERM.
  * Requires the process to be signalable by this user, running `transport/broker/broker.(js|ts)`,
- * and running with `cwd` Verified to match `intercomDir` (fails closed when `cwd` cannot be read).
+ * and on POSIX verifying `cwd` matches `intercomDir` (or `--broker-dir` on Windows; fails closed otherwise).
  */
 export function verifyBrokerProcess(pid: number, intercomDir: string = getIntercomDirPath()): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return false;
@@ -168,6 +204,10 @@ export function verifyBrokerProcess(pid: number, intercomDir: string = getInterc
   const cmdline = readProcessCommandLine(pid);
   if (!cmdline || !/[\\/]transport[\\/]broker[\\/]broker\.(?:[cm]?js|ts)(?:$|[\s"'\0])/.test(cmdline)) {
     return false;
+  }
+  if (process.platform === "win32") {
+    const claimedDir = extractBrokerDirArg(cmdline);
+    return Boolean(claimedDir && sameCwd(claimedDir, intercomDir));
   }
   const procCwd = readProcessCwd(pid);
   if (!procCwd || !sameCwd(procCwd, intercomDir)) {

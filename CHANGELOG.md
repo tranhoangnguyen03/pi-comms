@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0] - 2026-12-11
+
+- Add bidirectional visible peer window management across Windows, macOS, and Linux sharing the active `PI_COMMS_BROKER_DIR`:
+  - **Pi → Antigravity (`comms_agy` tool & `pi-comms-agy spawn|wake|status|stop`):** opens clean new visible `agy` terminal windows in the target workspace (or returns `already_online` when a peer with that name is already live in that same workspace unless `fresh: true`), explicitly `wake`s saved offline peers in their saved workspace, passes session-only workspace trust via `--settings` without mutating `~/.gemini/antigravity-cli/settings.json`, runs `--dangerously-skip-permissions` by default (`askPermissions: true` / `--ask-permissions` opts into interactive prompts), auto-installs/repairs the Antigravity plugin on first use, binds brand-new AGY spawns to their exact launch via `PI_COMMS_AGY_LAUNCH_ID`, and auto-approves strictly brand-new spawned child peers (`action: "spawned"` only; `wake` and pre-existing peers require explicit human consent).
+  - **Antigravity → Pi (`comms_pi` MCP tool):** opens clean new visible Pi (`pi`) terminal windows in the target workspace (or returns `already_online` when a Pi peer with that name is already live in that same workspace unless `fresh: true`), explicitly `wake`s saved offline Pi peers tracked under `agy-state/pi-peers/` in their saved workspace (resuming transcripts via `--session <path>`), lists/stops live managed Pi windows cleanly without being blocked by dead offline history, and auto-approves strictly brand-new spawned child peers (`action: "spawned"` only).
+  - **Antigravity explicit naming fix:** preserve explicit `PI_COMMS_AGY_NAME` / `--name` and saved peer names when Antigravity's Turn 1 Language Server auto-title arrives asynchronously after connect (while still honoring explicit `/rename` changes afterwards).
+- Add full cross-platform Windows support across the Antigravity plugin, broker verification, and launchers: pure-Node credential sockets (`cred.sock` on POSIX, deterministic Windows named pipes on Windows) with `bootstrap.mjs`, `--broker-dir` verification via PowerShell `Get-CimInstance` with process creation-time identity checks, case-insensitive path comparisons, `.cmd`/junction installer support, and Windows Terminal (`wt.exe`) / PowerShell console spawning + `taskkill /T /F` tree shutdown (`windows-latest` CI verified).
+
 ## [0.4.4] - 2026-12-11
 
 - Instruct Antigravity peers (in incoming message footers, `comms_message`/`comms_ask` MCP tool descriptions, and the `pi-comms` Antigravity skill) to briefly quote sent and received message contents in chat replies since Antigravity hides incoming `SYSTEM_MESSAGE` payloads and collapses MCP arguments behind `Ctrl+O`.

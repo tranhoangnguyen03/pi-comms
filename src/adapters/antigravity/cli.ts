@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -10,17 +10,37 @@ import {
   readFileSync,
   readlinkSync,
   renameSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { INTERCOM_PACKAGE_VERSION } from '../../transport/broker/runtime-claim.ts';
-import { cleanSubprocessEnv } from './ls.ts';
-import { assertSupportedPlatform, resolveAgyBin, resolveAgyStateDir } from './paths.ts';
+import { cleanSubprocessEnv, deleteEnvKeys } from './ls.ts';
+import {
+  cmdSpawn,
+  cmdStatus,
+  cmdStop,
+  cmdWake,
+  inspectProcess,
+  isValidInstanceFilePath,
+  removeInstanceFileLocked,
+  updateInstanceFileLocked,
+} from './launcher.ts';
+import {
+  getEnvPath,
+  getHomeDir,
+  isDirectChildOfRealDir,
+  pathsEqual,
+  resolveAgyBin,
+  resolveAgyStateDir,
+  resolveNodeBin,
+  resolveWinSpawnSpec,
+} from './paths.ts';
 import { PeerRegistry, type PeerRegistryRecord } from './store.ts';
 
 function writeAtomicPrivateFile(filePath: string, value: unknown): void {
@@ -28,7 +48,9 @@ function writeAtomicPrivateFile(filePath: string, value: unknown): void {
   const tmp = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
   try {
     writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
-    chmodSync(tmp, 0o600);
+    if (process.platform !== 'win32') {
+      chmodSync(tmp, 0o600);
+    }
     renameSync(tmp, filePath);
   } finally {
     rmSync(tmp, { force: true });
@@ -57,24 +79,33 @@ interface BinMarker {
 }
 
 const INSTALL_META_FILE = '.pi-comms-install.json';
+const CMD_SHIM_MARKER = ':: managed-by: pi-comms-agy';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CONV_LINE_RE =
   /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+.+?\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(\S+)\s+(.+?)\s*$/i;
 
 function resolveRepoRoot(): string {
   const here = dirname(fileURLToPath(import.meta.url));
-  return resolve(here, '../..');
+  const twoUp = resolve(here, '../..');
+  if (existsSync(join(twoUp, 'plugins/antigravity/plugin.json'))) {
+    return twoUp;
+  }
+  const threeUp = resolve(here, '../../..');
+  if (existsSync(join(threeUp, 'plugins/antigravity/plugin.json'))) {
+    return threeUp;
+  }
+  return twoUp;
 }
 
 function getInstallTargets(env: NodeJS.ProcessEnv = process.env) {
   const repoRoot = resolveRepoRoot();
-  const home = env.HOME?.trim() || homedir();
+  const home = getHomeDir(env);
   return {
     repoRoot,
     pluginSource: join(repoRoot, 'plugins/antigravity'),
     cliSource: join(repoRoot, 'dist/antigravity/cli.js'),
     pluginLink: join(home, '.gemini/config/plugins/pi-comms'),
-    binLink: join(home, '.local/bin/pi-comms-agy'),
+    binLink: join(home, '.local/bin', process.platform === 'win32' ? 'pi-comms-agy.cmd' : 'pi-comms-agy'),
     binMetaFile: join(home, '.gemini/config/.pi-comms-bin.json'),
   };
 }
@@ -116,7 +147,7 @@ function readManagedBinMarker(metaPath: string, expectedBinLink: string): BinMar
     ) {
       return null;
     }
-    if (resolve(parsed.binLink) !== resolve(expectedBinLink)) return null;
+    if (!pathsEqual(parsed.binLink, expectedBinLink)) return null;
     return parsed as BinMarker;
   } catch {
     return null;
@@ -162,6 +193,33 @@ function parseListFlags(args: string[]) {
   return { showAll };
 }
 
+function isManagedWinCmdShim(filePath: string): boolean {
+  try {
+    return readFileSync(filePath, 'utf8').includes(CMD_SHIM_MARKER);
+  } catch {
+    return false;
+  }
+}
+
+function formatWinCmdShim(nodeBin: string, cliSource: string): string {
+  return `@echo off\r\n${CMD_SHIM_MARKER}\r\n"${nodeBin}" "${resolve(cliSource)}" %*\r\n`;
+}
+
+function removeSymlinkOrJunction(linkPath: string): void {
+  if (process.platform === 'win32') {
+    const stat = readLstat(linkPath);
+    if (stat?.isSymbolicLink()) {
+      try {
+        rmdirSync(linkPath);
+        return;
+      } catch {
+        // File symlink falls back to rmSync below.
+      }
+    }
+  }
+  rmSync(linkPath, { force: true });
+}
+
 function preflightPluginDest(
   destPath: string,
   sourcePath: string,
@@ -173,7 +231,7 @@ function preflightPluginDest(
 
   if (stat.isSymbolicLink()) {
     const currentTarget = resolve(dirname(destPath), readlinkSync(destPath));
-    if (!copy && currentTarget === resolve(sourcePath)) {
+    if (!copy && pathsEqual(currentTarget, sourcePath)) {
       return 'unchanged';
     }
     if (!force) {
@@ -204,9 +262,21 @@ function preflightBinDest(
   const stat = readLstat(destPath);
   if (!stat) return 'create';
 
+  if (process.platform === 'win32' && stat.isFile() && isManagedWinCmdShim(destPath)) {
+    const currentText = readFileSync(destPath, 'utf8').toLowerCase();
+    const expectedLine = `"${resolve(sourcePath).toLowerCase()}"`;
+    if (currentText.includes(expectedLine)) {
+      return 'unchanged';
+    }
+    if (!force) {
+      throw new Error(`Existing pi-comms-agy shim at ${destPath} targets a different build. Re-run with --force to replace it.`);
+    }
+    return 'replace';
+  }
+
   if (stat.isSymbolicLink()) {
     const currentTarget = resolve(dirname(destPath), readlinkSync(destPath));
-    if (currentTarget === resolve(sourcePath)) {
+    if (pathsEqual(currentTarget, sourcePath)) {
       return 'unchanged';
     }
     if (!force) {
@@ -222,19 +292,51 @@ function preflightBinDest(
   );
 }
 
-function applySymlink(
+function applyPluginLink(
+  linkPath: string,
+  targetPath: string,
+  plan: 'create' | 'unchanged' | 'replace',
+): 'created' | 'unchanged' | 'updated' | 'copied' {
+  if (plan === 'unchanged') return 'unchanged';
+  mkdirSync(dirname(linkPath), { recursive: true });
+  let replacedCopy = false;
+  if (plan === 'replace') {
+    const stat = readLstat(linkPath);
+    if (stat?.isSymbolicLink()) {
+      removeSymlinkOrJunction(linkPath);
+    } else if (stat && isManagedCopyDir(linkPath)) {
+      rmSync(linkPath, { recursive: true, force: true });
+      replacedCopy = true;
+    }
+  }
+  try {
+    symlinkSync(targetPath, linkPath, process.platform === 'win32' ? 'junction' : undefined);
+    return plan === 'create' ? 'created' : 'updated';
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (process.platform === 'win32' && (code === 'EPERM' || code === 'ENOTSUP' || code === 'EXDEV')) {
+      const state = applyStagedCopy(targetPath, linkPath, 'create');
+      return replacedCopy || plan === 'replace' ? 'updated' : state;
+    }
+    throw err;
+  }
+}
+
+function applyBinLink(
   linkPath: string,
   targetPath: string,
   plan: 'create' | 'unchanged' | 'replace',
 ): 'created' | 'unchanged' | 'updated' {
   if (plan === 'unchanged') return 'unchanged';
   mkdirSync(dirname(linkPath), { recursive: true });
+  if (process.platform === 'win32') {
+    writeFileSync(linkPath, formatWinCmdShim(resolveNodeBin(), targetPath), 'utf8');
+    return plan === 'create' ? 'created' : 'updated';
+  }
   if (plan === 'replace') {
     const stat = readLstat(linkPath);
     if (stat?.isSymbolicLink()) {
       rmSync(linkPath, { force: true });
-    } else if (stat && isManagedCopyDir(linkPath)) {
-      rmSync(linkPath, { recursive: true, force: true });
     }
   }
   symlinkSync(targetPath, linkPath);
@@ -285,18 +387,8 @@ function applyStagedCopy(
   }
 }
 
-function cmdInstall(args: string[]) {
-  const opts = parseInstallFlags(args);
-  const targets = getInstallTargets();
-
-  const isEphemeralNpx = targets.repoRoot.includes('/_npx/') || targets.repoRoot.includes('\\_npx\\');
-  if (isEphemeralNpx && (!opts.copy || opts.linkBin)) {
-    throw new Error(
-      'EPHEMERAL_NPX_INSTALL: invoked from an ephemeral npx cache. Re-run with "npx -y -p pi-comms pi-comms-agy install --copy" (without --link-bin), or use "npm install -g pi-comms" / "pi install npm:pi-comms" with --link-bin.',
-    );
-  }
-
-  const required = [
+function requiredPluginArtifacts(targets: ReturnType<typeof getInstallTargets>, includeCli: boolean): string[] {
+  return [
     join(targets.pluginSource, 'plugin.json'),
     join(targets.pluginSource, 'mcp_config.json'),
     join(targets.pluginSource, 'hooks.json'),
@@ -311,13 +403,53 @@ function cmdInstall(args: string[]) {
     join(targets.pluginSource, 'skills/comms-connect/SKILL.md'),
     join(targets.pluginSource, 'skills/comms-revoke/SKILL.md'),
     join(targets.pluginSource, 'skills/pi-comms/SKILL.md'),
-    ...(opts.linkBin ? [targets.cliSource] : []),
+    ...(includeCli ? [targets.cliSource] : []),
   ];
-  for (const file of required) {
+}
+
+function assertPluginArtifactsExist(targets: ReturnType<typeof getInstallTargets>, includeCli: boolean): void {
+  for (const file of requiredPluginArtifacts(targets, includeCli)) {
     if (!existsSync(file)) {
       throw new Error(`Missing built plugin artifact: ${file}. Run "npm run build" in ${targets.repoRoot} first.`);
     }
   }
+}
+
+export function ensurePluginInstalled(env: NodeJS.ProcessEnv = process.env): 'installed' | 'present' {
+  const targets = getInstallTargets(env);
+  const stat = readLstat(targets.pluginLink);
+  if (stat) {
+    if (stat.isSymbolicLink() && !existsSync(targets.pluginLink)) {
+      assertPluginArtifactsExist(targets, false);
+      applyPluginLink(targets.pluginLink, targets.pluginSource, 'replace');
+      return 'installed';
+    }
+    return 'present';
+  }
+  assertPluginArtifactsExist(targets, false);
+  try {
+    applyPluginLink(targets.pluginLink, targets.pluginSource, 'create');
+    return 'installed';
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EEXIST' && readLstat(targets.pluginLink)) {
+      return 'present';
+    }
+    throw err;
+  }
+}
+
+function cmdInstall(args: string[]) {
+  const opts = parseInstallFlags(args);
+  const targets = getInstallTargets();
+
+  const isEphemeralNpx = targets.repoRoot.includes('/_npx/') || targets.repoRoot.includes('\\_npx\\');
+  if (isEphemeralNpx && (!opts.copy || opts.linkBin)) {
+    throw new Error(
+      'EPHEMERAL_NPX_INSTALL: invoked from an ephemeral npx cache. Re-run with "npx -y -p pi-comms pi-comms-agy install --copy" (without --link-bin), or use "npm install -g pi-comms" / "pi install npm:pi-comms" with --link-bin.',
+    );
+  }
+
+  assertPluginArtifactsExist(targets, opts.linkBin);
 
   const pluginPlan = preflightPluginDest(targets.pluginLink, targets.pluginSource, opts.copy, opts.force);
   const binPlan = opts.linkBin ? preflightBinDest(targets.binLink, targets.cliSource, opts.force) : null;
@@ -327,15 +459,15 @@ function cmdInstall(args: string[]) {
     const state = applyStagedCopy(targets.pluginSource, targets.pluginLink, copyPlan);
     console.log(`Antigravity plugin (${state} copy): ${targets.pluginLink}`);
   } else {
-    const pluginState = applySymlink(targets.pluginLink, targets.pluginSource, pluginPlan);
+    const pluginState = applyPluginLink(targets.pluginLink, targets.pluginSource, pluginPlan);
     console.log(`Antigravity plugin (${pluginState}): ${targets.pluginLink} -> ${targets.pluginSource}`);
   }
 
   if (opts.linkBin && binPlan) {
     const existingMarker = binPlan === 'unchanged' ? readManagedBinMarker(targets.binMetaFile, targets.binLink) : null;
     const hadManagedMarker =
-      existingMarker !== null && resolve(existingMarker.target) === resolve(targets.cliSource);
-    const binState = applySymlink(targets.binLink, targets.cliSource, binPlan);
+      existingMarker !== null && pathsEqual(existingMarker.target, targets.cliSource);
+    const binState = applyBinLink(targets.binLink, targets.cliSource, binPlan);
     if (binPlan === 'create' || binPlan === 'replace' || hadManagedMarker) {
       writeAtomicPrivateFile(targets.binMetaFile, {
         managedBy: 'pi-comms-agy',
@@ -346,8 +478,10 @@ function cmdInstall(args: string[]) {
     }
     console.log(`Shortcut binary (${binState}): ${targets.binLink} -> ${targets.cliSource}`);
     const binDir = dirname(targets.binLink);
-    const pathDirs = (process.env.PATH || '').split(':').map((p) => resolve(p || '.'));
-    if (!pathDirs.includes(resolve(binDir))) {
+    const pathDirs = getEnvPath()
+      .split(delimiter)
+      .map((p) => resolve(p || '.'));
+    if (!pathDirs.some((p) => pathsEqual(p, binDir))) {
       console.log(`Note: ${binDir} is not currently in PATH.`);
     }
   }
@@ -358,7 +492,7 @@ function preflightRemovePlugin(destPath: string, expectedTarget: string, force: 
   if (!stat) return 'missing';
   if (stat.isSymbolicLink()) {
     const currentTarget = resolve(dirname(destPath), readlinkSync(destPath));
-    if (currentTarget !== resolve(expectedTarget) && !force) {
+    if (!pathsEqual(currentTarget, expectedTarget) && !force) {
       throw new Error(`Refusing to remove symlink at ${destPath} pointing to ${currentTarget} without --force.`);
     }
     return 'symlink';
@@ -372,9 +506,12 @@ function preflightRemovePlugin(destPath: string, expectedTarget: string, force: 
 function preflightRemoveBin(destPath: string, expectedTarget: string, force: boolean): 'missing' | 'symlink' {
   const stat = readLstat(destPath);
   if (!stat) return 'missing';
+  if (process.platform === 'win32' && stat.isFile() && isManagedWinCmdShim(destPath)) {
+    return 'symlink';
+  }
   if (stat.isSymbolicLink()) {
     const currentTarget = resolve(dirname(destPath), readlinkSync(destPath));
-    if (currentTarget !== resolve(expectedTarget) && !force) {
+    if (!pathsEqual(currentTarget, expectedTarget) && !force) {
       throw new Error(`Refusing to remove symlink at ${destPath} pointing to ${currentTarget} without --force.`);
     }
     return 'symlink';
@@ -390,7 +527,7 @@ function cmdUninstall(args: string[]) {
   const binPlan = binMarker ? preflightRemoveBin(targets.binLink, binMarker.target, force) : 'unmanaged';
 
   if (pluginPlan === 'symlink') {
-    rmSync(targets.pluginLink, { force: true });
+    removeSymlinkOrJunction(targets.pluginLink);
     console.log(`Removed plugin symlink: ${targets.pluginLink}`);
   } else if (pluginPlan === 'copy') {
     rmSync(targets.pluginLink, { recursive: true, force: true });
@@ -411,11 +548,14 @@ function cmdUninstall(args: string[]) {
 
 function listAgyConversations(agyBin: string): { rows: AgyConversationSummary[]; error?: string } {
   try {
-    const out = execFileSync(agyBin, ['conversations', 'list', '--sort', 'age', '--limit', '0'], {
+    const spawnSpec = resolveWinSpawnSpec(agyBin, ['conversations', 'list', '--sort', 'age', '--limit', '0']);
+    const out = execFileSync(spawnSpec.command, spawnSpec.args, {
       env: cleanSubprocessEnv(process.env),
       encoding: 'utf8',
       timeout: 5000,
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
+      ...(spawnSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     const rows: AgyConversationSummary[] = [];
     for (const line of out.split(/\r?\n/)) {
@@ -657,6 +797,13 @@ Usage:
       Add --link-bin to also symlink ~/.local/bin/pi-comms-agy (ensure ~/.local/bin is in PATH).
   pi-comms-agy uninstall [--force]       Remove installed plugin and shortcut symlink
   pi-comms-agy list [--all]              List registered pi-comms Antigravity peers
+  pi-comms-agy spawn [--name <label>] [--cwd <dir>] [--model <model>] [--fresh] [--ask-permissions] [--timeout <sec>] [--no-wait] [--json]
+      Open a clean new visible Antigravity terminal window in the workspace (or return if already online there)
+  pi-comms-agy wake <name|uuid> [--cwd <dir>] [--model <model>] [--ask-permissions] [--timeout <sec>] [--no-wait] [--json]
+      Reopen a saved offline Antigravity peer in its saved workspace in a visible terminal window
+  pi-comms-agy stop <name|uuid> | --all [--json]
+      Stop managed Antigravity peer window(s)
+  pi-comms-agy status [--json]           Show online and offline saved Antigravity peers
   pi-comms-agy [--name <label>] [--ask-permissions] [agy...]
       Launch new agy session with /pi-comms:comms-connect
   pi-comms-agy --resume | -r [name|uuid] Resume registered peer (or pick interactively)
@@ -680,8 +827,87 @@ Notes:
     absolute PI_COMMS_BROKER_DIR across Pi and agy shells to isolate or override.`);
 }
 
+async function cleanupTrackedInstanceFiles(
+  instanceFile: string | undefined,
+  scriptPath: string | undefined,
+  settingsFilePath?: string,
+  tempSettingsFilePath?: string,
+  launchId?: string,
+): Promise<void> {
+  const stateDir = resolveAgyStateDir();
+  if (instanceFile) {
+    await removeInstanceFileLocked(stateDir, instanceFile);
+  }
+  const launchersRoot = join(stateDir, 'launchers');
+  for (const extraPath of [scriptPath, settingsFilePath]) {
+    if (extraPath && isDirectChildOfRealDir(launchersRoot, extraPath)) {
+      rmSync(resolve(extraPath), { force: true });
+    }
+  }
+  if (tempSettingsFilePath) {
+    rmSync(tempSettingsFilePath, { force: true });
+  }
+  if (launchId && UUID_RE.test(launchId)) {
+    const claimsRoot = join(stateDir, 'launch-claims');
+    const claimPath = join(claimsRoot, `${launchId}.json`);
+    if (isDirectChildOfRealDir(claimsRoot, claimPath)) {
+      rmSync(resolve(claimPath), { force: true });
+    }
+  }
+}
+
+async function killCancelledChild(child: ChildProcess): Promise<void> {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 4000,
+      });
+    } catch {}
+    return;
+  }
+  try {
+    process.kill(child.pid, 'SIGTERM');
+  } catch {}
+  const deadline = Date.now() + 1000;
+  while (Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      process.kill(child.pid, 'SIGKILL');
+    } catch {}
+  }
+}
+
+function readTrackedInstanceScript(instanceFile: string | undefined): {
+  existingInstance?: Record<string, unknown>;
+  trackedScriptPath?: string;
+  trackedSettingsFilePath?: string;
+  trackedLaunchId?: string;
+} {
+  if (!instanceFile || !existsSync(instanceFile)) return {};
+  try {
+    const parsedRecord = JSON.parse(readFileSync(instanceFile, 'utf8')) as Record<string, unknown>;
+    if (parsedRecord && typeof parsedRecord === 'object' && !Array.isArray(parsedRecord)) {
+      return {
+        existingInstance: parsedRecord,
+        ...(typeof parsedRecord.launcherScriptPath === 'string'
+          ? { trackedScriptPath: parsedRecord.launcherScriptPath }
+          : {}),
+        ...(typeof parsedRecord.settingsFilePath === 'string'
+          ? { trackedSettingsFilePath: parsedRecord.settingsFilePath }
+          : {}),
+        ...(typeof parsedRecord.launchId === 'string' ? { trackedLaunchId: parsedRecord.launchId } : {}),
+      };
+    }
+  } catch {}
+  return {};
+}
+
 async function main() {
-  assertSupportedPlatform('pi-comms-agy');
   const argv = process.argv.slice(2);
   const first = argv[0];
 
@@ -701,49 +927,271 @@ async function main() {
     cmdList(argv.slice(1));
     return;
   }
+  if (first === 'spawn') {
+    await cmdSpawn(argv.slice(1), {
+      cliPath: fileURLToPath(import.meta.url),
+      ensurePluginInstalled,
+    });
+    return;
+  }
+  if (first === 'wake') {
+    await cmdWake(argv.slice(1), {
+      cliPath: fileURLToPath(import.meta.url),
+      ensurePluginInstalled,
+    });
+    return;
+  }
+  if (first === 'stop') {
+    await cmdStop(argv.slice(1));
+    return;
+  }
+  if (first === 'status') {
+    await cmdStatus(argv.slice(1));
+    return;
+  }
 
-  const parsed = parseLaunchArgs(argv);
-  const agyBin = resolveAgyBin();
+  const rawInstanceFile = process.env.PI_COMMS_AGY_INSTANCE_FILE?.trim() || undefined;
+  const instanceFile =
+    rawInstanceFile && isValidInstanceFilePath(resolveAgyStateDir(), rawInstanceFile)
+      ? resolve(rawInstanceFile)
+      : undefined;
+  const cancelFile = instanceFile ? `${instanceFile}.cancel` : undefined;
+  const isLaunchCancelled = () =>
+    Boolean(instanceFile && ((cancelFile && existsSync(cancelFile)) || !existsSync(instanceFile)));
+  const { trackedScriptPath, trackedSettingsFilePath, trackedLaunchId } = readTrackedInstanceScript(instanceFile);
+  const trackedOrEnvLaunchId = instanceFile
+    ? (trackedLaunchId ?? (process.env.PI_COMMS_AGY_LAUNCH_ID?.trim() || undefined))
+    : undefined;
+
+  let parsed: ReturnType<typeof parseLaunchArgs>;
+  let agyBin: string;
   const agyArgs: string[] = [];
+  let tempSettingsFilePath: string | undefined;
+  let spawnSpec: ReturnType<typeof resolveWinSpawnSpec>;
+  try {
+    parsed = parseLaunchArgs(argv);
+    agyBin = resolveAgyBin();
 
-  if (parsed.resumeRequested) {
-    const targetId = await resolveResumeTarget(parsed.resumeQuery, agyBin);
-    agyArgs.push('--resume', targetId);
+    if (parsed.resumeRequested) {
+      const targetId = await resolveResumeTarget(parsed.resumeQuery, agyBin);
+      agyArgs.push('--resume', targetId);
+    }
+
+    if (!parsed.askPermissions && !parsed.passArgs.includes('--dangerously-skip-permissions')) {
+      agyArgs.push('--dangerously-skip-permissions');
+    }
+
+    const connectPrompt = parsed.initialPrompt
+      ? `/pi-comms:comms-connect\n\n${parsed.initialPrompt}`
+      : '/pi-comms:comms-connect';
+    agyArgs.push('-i', connectPrompt);
+    const envSettingsFile = process.env.PI_COMMS_AGY_SETTINGS_FILE?.trim() || undefined;
+    const envSettingsJson = process.env.PI_COMMS_AGY_SETTINGS_JSON?.trim() || undefined;
+    if (!parsed.passArgs.some((a) => a === '--settings' || a.startsWith('--settings='))) {
+      if (envSettingsFile) {
+        agyArgs.push('--settings', envSettingsFile);
+      } else if (envSettingsJson) {
+        if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(agyBin)) {
+          tempSettingsFilePath = join(tmpdir(), `pi-comms-agy-settings-${randomUUID()}.json`);
+          writeFileSync(tempSettingsFilePath, envSettingsJson, { mode: 0o600 });
+          agyArgs.push('--settings', tempSettingsFilePath);
+        } else {
+          agyArgs.push('--settings', envSettingsJson);
+        }
+      }
+    }
+    agyArgs.push(...parsed.passArgs);
+
+    if (isLaunchCancelled()) {
+      await cleanupTrackedInstanceFiles(
+        instanceFile,
+        trackedScriptPath,
+        trackedSettingsFilePath,
+        tempSettingsFilePath,
+        trackedOrEnvLaunchId,
+      );
+      return;
+    }
+
+    spawnSpec = resolveWinSpawnSpec(agyBin, agyArgs);
+  } catch (err) {
+    await cleanupTrackedInstanceFiles(
+      instanceFile,
+      trackedScriptPath,
+      trackedSettingsFilePath,
+      tempSettingsFilePath,
+      trackedOrEnvLaunchId,
+    );
+    throw err;
   }
-
-  if (!parsed.askPermissions && !parsed.passArgs.includes('--dangerously-skip-permissions')) {
-    agyArgs.push('--dangerously-skip-permissions');
-  }
-
-  const connectPrompt = parsed.initialPrompt
-    ? `/pi-comms:comms-connect\n\n${parsed.initialPrompt}`
-    : '/pi-comms:comms-connect';
-  agyArgs.push('-i', connectPrompt, ...parsed.passArgs);
 
   const extraEnv: Record<string, string> = {};
   if (parsed.name) {
     extraEnv.PI_COMMS_AGY_NAME = parsed.name;
   }
 
-  const child = spawn(agyBin, agyArgs, {
-    stdio: 'inherit',
-    env: cleanSubprocessEnv(process.env, extraEnv),
-  });
+  const childEnv = cleanSubprocessEnv(process.env, extraEnv);
+  const stripKeys = [
+    'PI_COMMS_AGY_INSTANCE_FILE',
+    'PI_COMMS_AGY_SETTINGS_FILE',
+    'PI_COMMS_AGY_SETTINGS_JSON',
+  ];
+  if (parsed.resumeRequested || !instanceFile) {
+    stripKeys.push('PI_COMMS_AGY_LAUNCH_ID');
+  }
+  if (!parsed.name) {
+    stripKeys.push('PI_COMMS_AGY_NAME');
+  }
+  deleteEnvKeys(childEnv, stripKeys);
 
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    child.on('error', rejectPromise);
-    child.on('exit', (code, signal) => {
-      if (signal) {
-        process.kill(process.pid, signal);
-        return;
-      }
-      process.exitCode = code ?? 0;
-      resolvePromise();
+  const launcherStartMarker = instanceFile ? inspectProcess(process.pid).startMarker ?? undefined : undefined;
+  let child: ChildProcess;
+  try {
+    child = spawn(spawnSpec.command, spawnSpec.args, {
+      stdio: 'inherit',
+      env: childEnv,
+      ...(spawnSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+    });
+  } catch (err) {
+    await cleanupTrackedInstanceFiles(
+      instanceFile,
+      trackedScriptPath,
+      trackedSettingsFilePath,
+      tempSettingsFilePath,
+      trackedOrEnvLaunchId,
+    );
+    throw err;
+  }
+
+  const signals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+  const signalHandlers = new Map<NodeJS.Signals, () => void>();
+  for (const sig of signals) {
+    const handler = () => {
+      try {
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+          child.kill(sig);
+        }
+      } catch {}
+    };
+    signalHandlers.set(sig, handler);
+    process.on(sig, handler);
+  }
+  const detachSignals = () => {
+    for (const [sig, handler] of signalHandlers) {
+      process.off(sig, handler);
+    }
+    signalHandlers.clear();
+  };
+
+  let childSettled = false;
+  const childDone = new Promise<
+    { kind: 'error'; err: Error } | { kind: 'exit'; code: number | null; signal: NodeJS.Signals | null }
+  >((resolveDone) => {
+    child.once('error', (err) => {
+      childSettled = true;
+      resolveDone({ kind: 'error', err });
+    });
+    child.once('exit', (code, signal) => {
+      childSettled = true;
+      resolveDone({ kind: 'exit', code, signal });
     });
   });
+
+  if (isLaunchCancelled()) {
+    detachSignals();
+    await killCancelledChild(child);
+    await cleanupTrackedInstanceFiles(
+      instanceFile,
+      trackedScriptPath,
+      trackedSettingsFilePath,
+      tempSettingsFilePath,
+      trackedOrEnvLaunchId,
+    );
+    return;
+  }
+
+  if (instanceFile && child.pid && !childSettled) {
+    const childPid = child.pid;
+    try {
+      await updateInstanceFileLocked(instanceFile, (latest) => {
+        if (isLaunchCancelled() || childSettled) return null;
+        return {
+          ...latest,
+          launcherPid: process.pid,
+          ...(launcherStartMarker ? { launcherStartMarker } : {}),
+          agyPid: childPid,
+          pgid: process.pid,
+          updatedAt: new Date().toISOString(),
+        };
+      });
+      if (isLaunchCancelled()) {
+        detachSignals();
+        await killCancelledChild(child);
+        await cleanupTrackedInstanceFiles(
+          instanceFile,
+          trackedScriptPath,
+          trackedSettingsFilePath,
+          tempSettingsFilePath,
+          trackedOrEnvLaunchId,
+        );
+        return;
+      }
+      const agyStartMarker = !childSettled ? inspectProcess(childPid).startMarker ?? undefined : undefined;
+      if (agyStartMarker && !isLaunchCancelled() && !childSettled) {
+        await updateInstanceFileLocked(instanceFile, (latestAfter) => {
+          if (isLaunchCancelled() || childSettled) return null;
+          return {
+            ...latestAfter,
+            launcherPid: process.pid,
+            ...(launcherStartMarker ? { launcherStartMarker } : {}),
+            agyPid: childPid,
+            agyStartMarker,
+            pgid: process.pid,
+            updatedAt: new Date().toISOString(),
+          };
+        });
+      }
+      if (isLaunchCancelled()) {
+        detachSignals();
+        await killCancelledChild(child);
+        await cleanupTrackedInstanceFiles(
+          instanceFile,
+          trackedScriptPath,
+          trackedSettingsFilePath,
+          tempSettingsFilePath,
+          trackedOrEnvLaunchId,
+        );
+        return;
+      }
+    } catch {}
+  }
+
+  const outcome = await childDone;
+  detachSignals();
+  await cleanupTrackedInstanceFiles(
+    instanceFile,
+    trackedScriptPath,
+    trackedSettingsFilePath,
+    tempSettingsFilePath,
+    trackedOrEnvLaunchId,
+  );
+  if (outcome.kind === 'error') {
+    throw outcome.err;
+  }
+  if (outcome.signal && process.platform !== 'win32') {
+    process.kill(process.pid, outcome.signal);
+    return;
+  }
+  process.exitCode = outcome.signal ? 1 : (outcome.code ?? 0);
 }
 
 void main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
+  const message = err instanceof Error ? err.message : String(err);
+  if (process.argv.slice(2).includes('--json')) {
+    const code = message.split(':')[0]?.trim() || 'INTERNAL_ERROR';
+    console.log(JSON.stringify({ ok: false, error: { code, message } }));
+  } else {
+    console.error(message);
+  }
   process.exit(1);
 });

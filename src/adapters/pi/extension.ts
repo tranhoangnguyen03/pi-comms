@@ -12,12 +12,14 @@ import { IntercomClient } from '../../transport/broker/client.ts';
 import { randomUUID } from 'node:crypto';
 import { PAIR_APPROVAL_FEATURE, DURABLE_MAILBOX_FEATURE, type BrokerRuntimeInfo, type SessionInfo, type PairStatus, type Message as WireMessage } from '../../transport/types.ts';
 import { registerInlineCards, type CardMessage } from './inline-card.ts';
+import { AgyManageInput, formatAgyManageResult, runAgyManage } from './agy-bridge.ts';
 import { approvalPrompt, contactDecisionTitle, explicitApprovalTitle, CONTACT_SESSION, CONTACT_REMEMBER, CONTACT_CHOICES, CONTACT_GRANT_CHOICES, admissionDecisionStorageNotice, showInspection } from './human-view.ts';
 import { getAgentDirPath, getBrokerConnectTarget, getBrokerPidFilePath, getIntercomDirPath } from '../../transport/broker/paths.ts';
 import { INTERCOM_PACKAGE_VERSION, isBrokerVersionOlder, readBrokerArtifactVersion, readBrokerPidMetadata, verifyBrokerProcess } from '../../transport/broker/runtime-claim.ts';
 import { serveOrganizerApi, type OrganizerApi } from '../../core/organizer-api.ts';
 
 const RESET = 'One approval covers both directions of an exact session pair. "This session" lasts until either Pi session reloads or the broker restarts; "remember" survives restarts until either side runs /comms revoke. Native Pi records retain communication history and Pause. Approved exact offline peers can receive durable async mail; asks remain live-only. No automatic new-ID replay.';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HELP = 'Stop ends the current run; later peers may wake it. Pause holds peer admission/wakes, not current work or already-posted content. /comms approve | revoke | pause | resume | status | inspect | requests';
 const errorCode = (error: unknown, fallback = 'TARGET_UNAVAILABLE') =>
   (error instanceof Error ? error.message : String(error)).split(':')[0]?.trim() || fallback;
@@ -70,10 +72,18 @@ const recovery: Record<string, string> = {
   CONTEXT_LOST: 'Linkage/evidence is unavailable in this exact saved session. Inspect available records; never invent a return handle or silently replace the colleague.',
   IDENTITY_CONFLICT: 'Close the other live process claiming this saved session, then reload.',
   OUTCOME_UNKNOWN: 'Inspect the prior message/outbox. Do not blindly resend; verify through the approved colleague if needed.',
-  TARGET_UNAVAILABLE: 'The exact session is unavailable. Resume it or try again later; do not substitute a similar name.',
+  TARGET_UNAVAILABLE: 'The exact session is unavailable. If it is a saved offline Antigravity peer, call comms_agy({ action: "list" }) and wake it with comms_agy({ action: "wake", target }) first, then try again; do not substitute a similar name.',
   PERSISTENCE_FAILED: 'The native session save failed. Inspect the outbox before any retry. Repair the session storage and reload; a live Pause or revoke may not yet be saved.',
   RECOVERY_BLOCKED: 'Communication is held because saved state is incomplete. Verified history remains inspectable. Preserve and repair the native session file, then reload; do not resend uncertain work.',
   INVALID_INPUT: 'Follow the specific validation message above. Supply only fields needed for this operation; never fabricate IDs to fill optional fields. If the tool interface still forces optional fields, stop retrying and report the provider schema issue.',
+  AGY_NOT_INSTALLED: 'Antigravity CLI (agy) was not found. Ask the user to install Antigravity CLI and run "agy login" once on this machine before spinning up Antigravity peers.',
+  AGY_CONNECT_TIMEOUT: 'The Antigravity window opened, but did not finish joining pi-comms before timing out. Ask the user to check the Antigravity window (e.g. sign in with "agy login" or complete any startup prompt), then check comms_agy({ action: "list" }).',
+  AGY_EXITED_EARLY: 'The Antigravity window closed before connecting to pi-comms. Ask the user to verify Antigravity sign-in ("agy login") or startup errors.',
+  TERMINAL_UNAVAILABLE: 'No graphical terminal application was found to open a visible Antigravity window.',
+  TERMINAL_LAUNCH_FAILED: 'Could not open the visible Antigravity terminal window. Check OS permissions or launch manually.',
+  PEER_NOT_MANAGED: 'That Antigravity peer is running in an external window not started by Pi, so Pi cannot stop it remotely. The user can inspect or close that window directly.',
+  AGY_CLI_UNAVAILABLE: 'The bundled pi-comms Antigravity launcher could not be found. Reinstall or update pi-comms.',
+  UNSUPPORTED_PLATFORM: 'The requested platform operation is not supported in this environment.',
 };
 
 export default function comms(pi: ExtensionAPI) {
@@ -157,16 +167,26 @@ export default function comms(pi: ExtensionAPI) {
       if (choice !== CONTACT_SESSION && choice !== CONTACT_REMEMBER) { declined.add(id); throw new Error('CONTACT_NOT_APPROVED'); }
       const mode = choice === CONTACT_REMEMBER ? 'remembered' : 'session';
       // The broker commits one unordered A-B approval before either side uses it.
-      const state = await submitPairDecision(id, mode, work.trim().slice(0, 300));
+      const state = await submitPairDecision(id, mode, work.trim().slice(0, 300), current);
       current.syncPairStatus(state, label);
       declined.delete(id);
       context.ui.notify(`Contact with ${label} allowed${mode === 'remembered' ? ' and remembered for this pair' : ' for this session'}.`, 'info');
     }, signal ? AbortSignal.any([signal, stop.signal]) : stop.signal);
   }
-  async function submitPairDecision(peer: string, mode: 'session' | 'remembered' | 'none', work: string) {
+  async function submitPairDecision(
+    peer: string,
+    mode: 'session' | 'remembered' | 'none',
+    work: string,
+    expectedOwner: Runtime | undefined = runtime,
+  ) {
+    if (stopped || !expectedOwner || runtime !== expectedOwner) throw new Error('CONTACT_CANCELLED');
     await ensureConnection();
+    if (stopped || runtime !== expectedOwner || !client || client.sessionId !== expectedOwner.self) {
+      throw new Error('CONTACT_CANCELLED');
+    }
+    const activeClient = client;
     localPairDecisions.add(peer);
-    try { return await client!.decidePair(peer, mode, work); }
+    try { return await activeClient.decidePair(peer, mode, work); }
     finally { localPairDecisions.delete(peer); }
   }
   function cancelContact(id: string) { contactStops.get(id)?.abort(); contactStops.set(id, new AbortController()); }
@@ -606,7 +626,7 @@ export default function comms(pi: ExtensionAPI) {
           if (action === 'revoke') {
             if (await commandCtx.ui.confirm('End this contact?', 'Stops both sessions from sending new messages to each other until someone approves again. Past messages remain readable.', { signal })) {
               if (signal.aborted || runtime !== current) throw new Error('CONTACT_CANCELLED');
-              const pair = await submitPairDecision(selected, 'none', '');
+              const pair = await submitPairDecision(selected, 'none', '', current);
               current.syncPairStatus(pair, name(selected));
               endAsks('revoked', selected); cancelContact(selected);
               declined.add(selected); prompted.add(selected); status();
@@ -627,7 +647,7 @@ export default function comms(pi: ExtensionAPI) {
             explicitApprovalTitle(selected, peer.name, collaboration.trim()), CONTACT_GRANT_CHOICES, { signal });
           if (signal.aborted || runtime !== current || stopped) throw new Error('CONTACT_CANCELLED');
           if (choice !== CONTACT_SESSION && choice !== CONTACT_REMEMBER) return;
-          const pair = await submitPairDecision(selected, choice === CONTACT_REMEMBER ? 'remembered' : 'session', collaboration.trim().slice(0, 300));
+          const pair = await submitPairDecision(selected, choice === CONTACT_REMEMBER ? 'remembered' : 'session', collaboration.trim().slice(0, 300), current);
           current.syncPairStatus(pair, peer.name);
           declined.delete(selected);
           commandCtx.ui.notify(choice === CONTACT_REMEMBER ? 'Contact allowed and remembered for both sessions.' : 'Contact allowed for this session.', 'info');
@@ -667,7 +687,10 @@ export default function comms(pi: ExtensionAPI) {
       const data = await work(); const output = result(data);
       if (compact) {
         const sent = data as ReturnType<Runtime['view']>;
-        output.content = [{ type: 'text', text: `${sent.delivery === 'queued' ? 'Queued at broker for exact offline peer' : sent.delivery === 'receiver_recorded' ? 'Receiver recorded' : 'Sent'} to ${name(sent.message.to)} · ${sent.message.subject}.${sent.message.workRef ? ` Work: ${sent.message.workRef}.` : ''}${sent.message.recipientLabel ? ` Recipient label (sender-supplied, not authority): ${sent.message.recipientLabel}.` : ''}${sent.message.handoverFrom ? ` Handover from exchange ${sent.message.handoverFrom} (link only, no authority transferred).` : ''}${sent.message.report ? ` Peer reports ${sent.message.report.state} on request ${sent.message.report.request} (not acceptance).` : ''} Replies may arrive later; sending does not prove reading or completion.\nMessage: ${sent.message.id} · Exchange: ${sent.message.exchange}${sent.record.state === 'partial' ? `\n${sent.record.warning}` : sent.record.state === 'volatile' ? '\nCommunication record is live-only until Pi saves this session.' : ''}` }];
+        const offlineAgyHint = sent.delivery === 'queued'
+          ? ' (If this is an offline Antigravity peer and you need a live reply now, wake it with comms_agy({ action: "wake", target }).)'
+          : '';
+        output.content = [{ type: 'text', text: `${sent.delivery === 'queued' ? 'Queued at broker for exact offline peer' : sent.delivery === 'receiver_recorded' ? 'Receiver recorded' : 'Sent'} to ${name(sent.message.to)} · ${sent.message.subject}.${sent.message.workRef ? ` Work: ${sent.message.workRef}.` : ''}${sent.message.recipientLabel ? ` Recipient label (sender-supplied, not authority): ${sent.message.recipientLabel}.` : ''}${sent.message.handoverFrom ? ` Handover from exchange ${sent.message.handoverFrom} (link only, no authority transferred).` : ''}${sent.message.report ? ` Peer reports ${sent.message.report.state} on request ${sent.message.report.request} (not acceptance).` : ''} Replies may arrive later; sending does not prove reading or completion.${offlineAgyHint}\nMessage: ${sent.message.id} · Exchange: ${sent.message.exchange}${sent.record.state === 'partial' ? `\n${sent.record.warning}` : sent.record.state === 'volatile' ? '\nCommunication record is live-only until Pi saves this session.' : ''}` }];
       }
       return output;
     } catch (error) {
@@ -821,4 +844,104 @@ export default function comms(pi: ExtensionAPI) {
   }
   pi.registerTool({ name: 'comms_inspect', label: 'Inspect communication', description: 'Inspect without consuming: {} overview; {requests:[messageId,...]} reply progress and current peer report; {workRef:"TICKET"}, {peer}, {exchange}, {message}, {queue:"self"}, {outbox:"self"}. One selector. Saved authorized history remains readable after approval expires; previously withheld content stays hidden. Historical access is not current contact permission. Peer reports are claims, not acceptance.', parameters: InspectInput, outputSchema: Output,
     execute: async (_id, input) => run(() => inspectCommunication(input)), renderResult });
+  const agyGuidance = 'When an offline Antigravity peer needs a live reply via comms_ask (or is marked offline), check comms_agy({action:"list"}) and wake it with comms_agy({action:"wake", target}) before asking. Note: an async comms_message that returns delivery:"queued" is already stored by the broker — wake optionally so the peer processes it, do not resend.';
+  pi.registerTool({
+    name: 'comms_agy',
+    label: 'Antigravity peer manager',
+    description: 'Spawn, wake, list, or stop visible Antigravity (agy) peer windows so users can direct or inspect them via pi-comms: {action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, askPermissions?, timeoutSeconds?}. Spawn opens a clean new visible terminal window running agy in the target workspace with session-only workspace trust and autonomous tool execution (--dangerously-skip-permissions unless askPermissions:true is passed), or returns already_online if an Antigravity peer with that name is already online in that same workspace (unless fresh:true). Spawning a brand-new Antigravity peer automatically creates a remembered pair approval between this Pi session and that child peer; waking or finding an already-online pre-existing peer never auto-approves. Wake explicitly reopens a saved offline Antigravity peer in its saved workspace preserving memory and remembered approvals. Stop closes live managed window(s).',
+    promptGuidelines: [agyGuidance],
+    parameters: AgyManageInput,
+    outputSchema: Output,
+    execute: async (_id, input, signal) => {
+      try {
+        const owner = runtime;
+        const combinedSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+        const data = await runAgyManage(input, { defaultCwd: ctx?.cwd || process.cwd(), signal: combinedSignal });
+        if (stopped || (owner && runtime !== owner)) {
+          throw new Error('CONTACT_CANCELLED');
+        }
+        const peer =
+          data.peer && typeof data.peer === 'object' && !Array.isArray(data.peer)
+            ? (data.peer as { id?: unknown; name?: unknown })
+            : undefined;
+        const peerId = typeof peer?.id === 'string' ? peer.id : undefined;
+        const peerName = typeof peer?.name === 'string' && peer.name.trim() ? peer.name.trim() : undefined;
+        if (peerId && peerName && peerName !== peerId) {
+          peerNames.set(peerId, peerName);
+        }
+        if (
+          data.action === 'spawned' &&
+          owner &&
+          !stopped &&
+          runtime === owner &&
+          peerId &&
+          UUID_RE.test(peerId) &&
+          peerId !== owner.self &&
+          !owner.approval(peerId)?.remembered
+        ) {
+          const holdReason = owner.holdReason();
+          if (holdReason) {
+            data.autoApproved = false;
+            data.autoApproveError = `RECOVERY_BLOCKED: ${holdReason}`;
+          } else {
+            try {
+              const pairState = await submitPairDecision(
+                peerId,
+                'remembered',
+                'Auto-approved spawned Antigravity peer',
+                owner,
+              );
+              if (stopped || runtime !== owner) {
+                throw new Error('CONTACT_CANCELLED');
+              }
+              try {
+                owner.syncPairStatus(pairState, peerName ?? name(peerId));
+              } catch (syncErr) {
+                quarantineHeldConnection(owner);
+                status();
+                throw syncErr;
+              }
+              declined.delete(peerId);
+              admitAsks();
+              status();
+              if (ctx?.hasUI) {
+                ctx.ui.notify(`Auto-approved spawned peer ${peerName ?? peerId} (remembered).`, 'info');
+              }
+              data.autoApproved = true;
+            } catch (approveErr) {
+              if (
+                approveErr instanceof Error &&
+                (approveErr.message === 'CONTACT_CANCELLED' || approveErr.message === 'CONTEXT_LOST')
+              ) {
+                throw approveErr;
+              }
+              data.autoApproved = false;
+              data.autoApproveError = approveErr instanceof Error ? approveErr.message : String(approveErr);
+            }
+          }
+        }
+        const output = result(data);
+        output.content = [
+          {
+            type: 'text',
+            text: formatAgyManageResult(data, (id) => Boolean(owner?.isApproved(id)), {
+              hasUI: Boolean(ctx?.hasUI),
+              holdReason: owner?.holdReason() ?? null,
+              selfId: owner?.self ?? null,
+            }),
+          },
+        ];
+        return output;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const code = errorCode(error);
+        return result(undefined, {
+          code,
+          message,
+          nextAction: recovery[code] ?? 'Check comms_agy({ action: "list" }) or ask the user to inspect Antigravity CLI status.',
+        });
+      }
+    },
+    renderResult,
+  });
 }

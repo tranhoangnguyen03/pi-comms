@@ -6,12 +6,12 @@ import { join } from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = mkdtempSync(join(tmpdir(), 'pc-mailbox-'));
 process.env.PI_CODING_AGENT_DIR = root;
-after(() => rmSync(root, { recursive: true, force: true }));
+after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 // Broker path constants are captured at import time; set the isolated agent dir first.
-const { spawnBrokerIfNeeded, getBrokerSpawnOptions } = await import('../../src/transport/broker/spawn.ts');
+const { spawnBrokerIfNeeded, getBrokerSpawnArgs, getBrokerSpawnOptions } = await import('../../src/transport/broker/spawn.ts');
 const { IntercomClient } = await import('../../src/transport/broker/client.ts');
 const { DurableMailbox, MAIL_TTL_MS, MAIL_MAX_ITEMS, mailFingerprint } = await import('../../src/transport/broker/mailbox-store.ts');
 const { PairApprovalStore } = await import('../../src/transport/broker/pair-approvals.ts');
@@ -203,7 +203,7 @@ test('F12 broker auto-upgrade leaves previously acknowledged offline message int
   let old: ChildProcess | undefined;
   let a: InstanceType<typeof IntercomClient> | undefined, b: InstanceType<typeof IntercomClient> | undefined;
   try {
-    old = spawn(process.execPath, [legacyPath], {
+    old = spawn(process.execPath, getBrokerSpawnArgs(pathToFileURL(legacyPath), join(root, 'comms')), {
       ...getBrokerSpawnOptions(process.env, true), stdio: ['ignore','pipe','pipe'],
     });
     const logs: string[] = [];
@@ -238,7 +238,20 @@ test('F12 broker auto-upgrade leaves previously acknowledged offline message int
   } finally {
     await Promise.all([a,b].filter(Boolean).map(x => x!.disconnect().catch(() => undefined)));
     await stop(old);
-    try { process.kill(Number(readFileSync(join(root,'comms','broker.pid'),'utf8')), 'SIGTERM'); } catch {}
+    try {
+      const replPid = Number(readFileSync(join(root, 'comms', 'broker.pid'), 'utf8').trim());
+      if (Number.isInteger(replPid) && replPid > 0) {
+        process.kill(replPid, 'SIGTERM');
+        await waitFor(() => {
+          try {
+            process.kill(replPid, 0);
+            return false;
+          } catch {
+            return true;
+          }
+        }, 'replacement broker exit', 2000).catch(() => undefined);
+      }
+    } catch {}
   }
 });
 

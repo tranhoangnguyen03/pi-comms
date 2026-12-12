@@ -8,7 +8,7 @@ import { once } from 'node:events';
 
 // All imports that derive broker paths occur AFTER assigning the owned temporary home.
 const home = mkdtempSync(path.join(tmpdir(), 'pc-home-'));
-const agentDir = mkdtempSync('/tmp/pc-');
+const agentDir = mkdtempSync(path.join(process.platform === 'win32' ? tmpdir() : '/tmp', 'pc-'));
 process.env.HOME = home; process.env.USERPROFILE = home; process.env.PI_CODING_AGENT_DIR = agentDir;
 for (const key of ['PI_INTERCOM_SCOPE_ID', 'PI_INTERCOM_SESSION_ID', 'PI_SUBAGENT_ORCHESTRATOR_TARGET', 'PI_SUBAGENT_ORCHESTRATOR_SESSION_ID']) delete process.env[key];
 const { IntercomClient } = await import('../../.scratch/upstream/broker/client.ts');
