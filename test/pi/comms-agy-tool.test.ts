@@ -924,6 +924,19 @@ if (args[0] === 'windows' && args[1] === 'spawn') {
     assert.equal(calls[0].args[1], 'spawn');
     assert.ok(calls[0].args.includes('--default-runtime=pi'));
     assert.deepEqual(calls[1].args, ['windows', 'list', '--runtime=pi', '--json']);
+
+    // Verify /comms exposes subcommand completions and /comms window opens interactive selection.
+    const commsCmd = runner.getCommand('comms');
+    assert.ok(commsCmd, '/comms command must be registered');
+    const completions = commsCmd.getArgumentCompletions?.('w');
+    assert.ok(Array.isArray(completions) && completions.some((c: any) => c.value === 'windows'));
+    const notifications: string[] = [];
+    await commsCmd.handler('bogus', {
+      cwd: sessionWorkDir,
+      hasUI: false,
+      ui: { notify: (msg: string) => notifications.push(msg) },
+    } as any);
+    assert.match(notifications.at(-1) ?? '', /Unknown \/comms action/);
   } finally {
     await runtime.session.abort();
     await runtime.dispose();

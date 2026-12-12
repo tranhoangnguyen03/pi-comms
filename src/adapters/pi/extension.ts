@@ -519,9 +519,30 @@ export default function comms(pi: ExtensionAPI) {
     const items = ranked.slice(start, start + 30);
     return { items, nextCursor: start + items.length < ranked.length ? items.at(-1)!.id : null, nextAction: !live.length ? 'No reachable pi-comms peers. All participants must load pi-comms and share the broker agent directory. Legacy intercom-only sessions are not bridged. /comms status shows runtime location.' : view === 'known' && !items.length ? 'No approved peers. Omit view to discover online colleagues.' : 'Send to a native ID or exact unique name. First contact asks the requester for approval.' };
   }
-  pi.registerCommand('comms', { description: HELP, handler: async (args, commandCtx) => {
+  const COMMS_SUBCOMMANDS = [
+    { value: 'windows', label: 'windows', description: 'View, wake, or close Pi & Antigravity windows' },
+    { value: 'status', label: 'status', description: 'Show connection, broker, and approved peers' },
+    { value: 'approve', label: 'approve', description: 'Approve a colleague' },
+    { value: 'revoke', label: 'revoke', description: 'Revoke a colleague' },
+    { value: 'pause', label: 'pause', description: 'Hold incoming peer messages' },
+    { value: 'resume', label: 'resume', description: 'Resume incoming peer messages' },
+    { value: 'requests', label: 'requests', description: 'Review pending approval or delivery decisions' },
+    { value: 'inspect', label: 'inspect', description: 'Inspect waiting messages' },
+  ];
+  pi.registerCommand('comms', {
+    description: HELP,
+    getArgumentCompletions: (prefix) => {
+      const trimmed = prefix.trimStart().toLowerCase();
+      if (trimmed.includes(' ')) return null;
+      const matches = COMMS_SUBCOMMANDS.filter((item) => item.value.startsWith(trimmed));
+      return matches.length > 0 ? matches : null;
+    },
+    handler: async (args, commandCtx) => {
     if (!runtime) return commandCtx.ui.notify('pi-comms unavailable', 'error');
-    const [action = 'status', id] = args.trim().split(/\s+/);
+    const tokens = args.trim().split(/\s+/).filter(Boolean);
+    const rawAction = (tokens[0] ?? 'status').toLowerCase();
+    const action = rawAction === 'window' || rawAction === 'w' ? 'windows' : rawAction;
+    const id = tokens[1];
     if (action === 'windows') {
       const owner = runtime;
       const sessionSignal = lifetime.signal;
@@ -736,6 +757,10 @@ export default function comms(pi: ExtensionAPI) {
       if (stopped || runtime !== current) return;
       try { await withDialog(signal => showInspection(commandCtx, cursor => id !== undefined ? current.inspect({ message: id }, 'human') : current.inspect({ queue: 'self', ...(cursor ? { cursor } : {}) }, 'human'), { self: current.self, name, approved: current.isApproved }, signal)); }
       catch (error) { commandCtx.ui.notify(String(error), 'info'); }
+      return;
+    }
+    if (action !== 'status') {
+      commandCtx.ui.notify(`Unknown /comms action "${tokens[0]}". Try: /comms windows | status | approve | revoke | pause | resume | requests | inspect`, 'warning');
       return;
     }
     const connectedInfo = client?.isConnected() ? client.brokerInfo : undefined;
