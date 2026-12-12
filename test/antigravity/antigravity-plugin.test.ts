@@ -2757,3 +2757,108 @@ if (args[0] === 'spawn') {
   assert.equal(listed.ok, true, listed.text);
   assert.equal((listed.data as Record<string, unknown>).runtime, 'agy');
 });
+
+test('subagent SessionStart/PreInvocation/Stop (rootConversationId !== conversationId) never fence or hijack root session', async (t) => {
+  const stateDir = join(root, `state-subagent-${randomUUID().slice(0, 8)}`);
+  const runDir = join(shortRunRoot, `sub-${randomUUID().slice(0, 8)}`);
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(runDir, { recursive: true });
+  const envExtra = { PI_COMMS_AGY_STATE_DIR: stateDir, PI_COMMS_AGY_RUN_DIR: runDir };
+
+  const rootConvId = randomUUID();
+  const sub1ConvId = randomUUID();
+  const sub2ConvId = randomUUID();
+  const clearedConvId = randomUUID();
+
+  // 1. hook.js ignores subagent events completely (returns {}, writes nothing to hook-events.jsonl)
+  const rootStart = await runHook(
+    { hookEventName: 'SessionStart', conversationId: rootConvId, rootConversationId: rootConvId, cwd: repoRoot },
+    envExtra,
+  );
+  assert.equal(rootStart.code, 0);
+  const sub1Start = await runHook(
+    { hookEventName: 'SessionStart', conversationId: sub1ConvId, rootConversationId: rootConvId, cwd: repoRoot },
+    envExtra,
+  );
+  assert.equal(sub1Start.code, 0);
+  assert.equal(sub1Start.stdout.trim(), '{}');
+  const sub1Pre = await runHook(
+    {
+      hookEventName: 'PreInvocation',
+      conversationId: sub1ConvId,
+      rootConversationId: rootConvId,
+      lastUserInput: '/pi-comms:comms-connect',
+      cwd: repoRoot,
+    },
+    envExtra,
+  );
+  assert.equal(sub1Pre.code, 0);
+  assert.equal(sub1Pre.stdout.trim(), '{}');
+
+  const hookEventsRaw = readFileSync(getTempRunFiles(resolveTempRunDir(process.pid, envExtra)).hookEventsPath, 'utf8');
+  assert.match(hookEventsRaw, new RegExp(rootConvId));
+  assert.doesNotMatch(hookEventsRaw, new RegExp(sub1ConvId));
+
+  // 2. AgyCommsAdapter ignores subagent notifications even if passed directly, while genuine /clear still fences.
+  const adapter = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ id: rootConvId, title: 'root-agy', cwd: repoRoot }),
+  });
+  t.after(async () => {
+    await adapter.stop().catch(() => {});
+  });
+
+  await adapter.handleHookEvent({
+    hookEventName: 'SessionStart',
+    conversationId: rootConvId,
+    rootConversationId: rootConvId,
+    cwd: repoRoot,
+  });
+  await adapter.handleHookEvent({
+    hookEventName: 'PreInvocation',
+    conversationId: rootConvId,
+    rootConversationId: rootConvId,
+    cwd: repoRoot,
+    explicitConnect: true,
+  });
+  await adapter.receiveLiveCredentials({ conversationId: rootConvId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-sub' });
+  await waitFor(() => adapter.getStatus().connected === true, 5000, 'root agy connected');
+
+  await adapter.handleHookEvent({
+    hookEventName: 'SessionStart',
+    conversationId: sub1ConvId,
+    rootConversationId: rootConvId,
+    cwd: repoRoot,
+  });
+  await adapter.handleHookEvent({
+    hookEventName: 'SessionStart',
+    conversationId: sub2ConvId,
+    rootConversationId: rootConvId,
+    cwd: repoRoot,
+  });
+  await adapter.handleHookEvent({
+    hookEventName: 'Stop',
+    conversationId: sub1ConvId,
+    rootConversationId: rootConvId,
+    cwd: repoRoot,
+  });
+
+  const stAfterSubagents = adapter.getStatus();
+  assert.equal(stAfterSubagents.conversationId, rootConvId);
+  assert.equal(stAfterSubagents.connected, true);
+  assert.equal(stAfterSubagents.hasLiveCreds, true);
+  assert.deepEqual(stAfterSubagents.fencedConversations, []);
+
+  // Genuine /clear has rootConversationId === clearedConvId and still fences the old root session.
+  await adapter.handleHookEvent({
+    hookEventName: 'SessionStart',
+    conversationId: clearedConvId,
+    rootConversationId: clearedConvId,
+    cwd: repoRoot,
+  });
+  const stAfterClear = adapter.getStatus();
+  assert.equal(stAfterClear.conversationId, clearedConvId);
+  assert.deepEqual(stAfterClear.fencedConversations, [rootConvId]);
+});

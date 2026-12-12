@@ -59,6 +59,7 @@ import { AgySessionStore, PeerRegistry, assertConversationId, writeAtomicPrivate
 export type HookNotification = {
   hookEventName: string;
   conversationId?: string | null;
+  rootConversationId?: string | null;
   cwd?: string | null;
   terminationReason?: string | null;
   explicitConnect?: boolean;
@@ -307,6 +308,10 @@ export class AgyCommsAdapter {
       }
     }
     if (!convId) {
+      return true;
+    }
+    const rawRootConvId = ev.rootConversationId?.trim() || '';
+    if (rawRootConvId && rawRootConvId !== convId) {
       return true;
     }
     if (this.fencedConvIds.has(convId)) {

@@ -32,6 +32,7 @@ import { PeerRegistry } from './store.ts';
 interface HookInput {
   hookEventName?: string;
   conversationId?: string;
+  rootConversationId?: string;
   invocationNum?: number;
   initialNumSteps?: number;
   lastUserInput?: string;
@@ -375,6 +376,14 @@ async function main() {
     }
   }
   if (!conversationId) {
+    process.stdout.write('{}\n');
+    return;
+  }
+  // Subagent conversations share the host PID and runDir with their parent root conversation,
+  // but report rootConversationId !== conversationId. Ignore subagent hooks so spawning a
+  // subagent never triggers /clear fencing or hijacks the root conversation's pi-comms session.
+  const rawRootConvId = input.rootConversationId?.trim() || '';
+  if (rawRootConvId && rawRootConvId !== conversationId) {
     process.stdout.write('{}\n');
     return;
   }
