@@ -1107,13 +1107,15 @@ async function waitForPiPeerOnline(opts: ManagePiPeerOptions & {
   }
 }
 
-type PiManageResult = {
+export type PiManageResult = {
   ok: true;
   action: 'spawned' | 'woken' | 'already_online' | 'listed' | 'stopped';
   brokerOnline?: boolean;
   peer?: PiPeerStatusItem;
   peers?: PiPeerStatusItem[];
   stopped?: Array<{ launchId: string; id: string; name?: string; forcedKill: boolean }>;
+  autoApproved?: boolean;
+  autoApproveError?: string;
 };
 
 async function runWakeLocked(
@@ -1461,7 +1463,7 @@ export async function managePiPeer(
 }
 
 export function formatPiManageResult(
-  res: Awaited<ReturnType<typeof managePiPeer>>,
+  res: PiManageResult,
   isApprovedPeer?: (id: string) => boolean,
 ): string {
   if (res.action === 'spawned' || res.action === 'woken' || res.action === 'already_online') {
@@ -1475,10 +1477,15 @@ export function formatPiManageResult(
             ? 'Reopened visible Pi peer window (no prior saved transcript yet)'
             : 'Woke visible Pi peer window'
           : 'Pi peer is already online';
-    const approved = isApprovedPeer ? isApprovedPeer(peer.id) : false;
-    const nextHint = approved
-      ? 'Already approved — you can message or ask it right away.'
-      : `Before messaging, ask the user to run /pi-comms:comms-approve ${peer.id} here (or /comms approve in Pi).`;
+    const approved = Boolean(res.autoApproved || (isApprovedPeer ? isApprovedPeer(peer.id) : false));
+    const nextHint =
+      res.action === 'spawned' && res.autoApproved
+        ? 'Auto-approved (remembered) — you can message or ask it right away.'
+        : approved
+          ? 'Already approved — you can message or ask it right away.'
+          : res.action === 'spawned' && res.autoApproveError
+            ? `Auto-approval did not complete (${res.autoApproveError}). Before messaging, ask the user to run /pi-comms:comms-approve ${peer.id} here (or /comms approve in Pi).`
+            : `Before messaging, ask the user to run /pi-comms:comms-approve ${peer.id} here (or /comms approve in Pi).`;
     return `${verb}: ${label}${peer.cwd ? ` [${peer.cwd}]` : ''}. ${nextHint}`;
   }
 

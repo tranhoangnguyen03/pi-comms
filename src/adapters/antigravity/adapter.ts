@@ -833,8 +833,19 @@ export class AgyCommsAdapter {
       if (this.stopped || this.boundConvId !== convId || this.liveCreds !== creds) return;
       const nextTitle = meta?.title?.trim();
       if (!nextTitle) return;
-      if (this.lastSeenLsTitle !== null && nextTitle === this.lastSeenLsTitle) return;
-      this.lastSeenLsTitle = nextTitle;
+      if (this.lastSeenLsTitle === null) {
+        this.lastSeenLsTitle = nextTitle;
+        if (this.currentName) {
+          if (this.registry.get(convId)?.lsTitle !== nextTitle) {
+            this.registry.upsert(convId, { lsTitle: nextTitle });
+          }
+          return;
+        }
+      } else if (nextTitle === this.lastSeenLsTitle) {
+        return;
+      } else {
+        this.lastSeenLsTitle = nextTitle;
+      }
       if (nextTitle === this.currentName) {
         if (this.registry.get(convId)?.lsTitle !== nextTitle) {
           this.registry.upsert(convId, { lsTitle: nextTitle });
@@ -1959,7 +1970,7 @@ export class AgyCommsAdapter {
         this.client?.isConnected() && this.client.sessionId === convId && this.claimedConvIds.has(convId)
           ? this.client
           : undefined;
-      const res = await managePiPeer(input, {
+      let res = await managePiPeer(input, {
         stateDir: this.stateDir,
         intercomDir,
         brokerUrl: this.brokerUrl,
@@ -1972,6 +1983,54 @@ export class AgyCommsAdapter {
       });
       if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
         throw new Error('CONTEXT_LOST');
+      }
+      if (res.action === 'spawned' && res.peer?.id && isValidUuid(res.peer.id) && res.peer.id !== convId) {
+        const peerId = res.peer.id;
+        const peerName = res.peer.name ?? this.displayName(peerId);
+        if (peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
+        if (!owner.isApproved(peerId)) {
+          try {
+            await this.ensureConnection();
+            if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+              throw new Error('CONTEXT_LOST');
+            }
+            const client = this.client;
+            if (!client?.isConnected() || client.sessionId !== convId || !this.claimedConvIds.has(convId)) {
+              throw new Error('BROKER_UNAVAILABLE: Antigravity session is not connected to broker');
+            }
+            const pairStatus = await this.dispatchPairDecision(
+              client,
+              peerId,
+              'remembered',
+              'Auto-approved spawned Pi peer',
+            );
+            if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+              throw new Error('CONTEXT_LOST');
+            }
+            try {
+              owner.syncPairStatus(pairStatus, peerName);
+            } catch (syncError) {
+              this.quarantineHeldConnection(owner);
+              this.emitState();
+              throw syncError;
+            }
+            this.asks?.admit();
+            if (!this.busy && owner.eligible().length) {
+              this.scheduleFlush(150, 'immediate');
+            }
+            this.emitState();
+            res = { ...res, autoApproved: true };
+          } catch (approveErr) {
+            if (approveErr instanceof Error && approveErr.message === 'CONTEXT_LOST') {
+              throw approveErr;
+            }
+            res = {
+              ...res,
+              autoApproved: false,
+              autoApproveError: approveErr instanceof Error ? approveErr.message : String(approveErr),
+            };
+          }
+        }
       }
       const text = formatPiManageResult(res, (id) => owner.isApproved(id));
       return {

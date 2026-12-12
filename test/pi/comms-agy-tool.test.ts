@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import test, { after } from 'node:test';
 import { fauxProvider, fauxAssistantMessage } from '@earendil-works/pi-ai';
 import {
@@ -15,11 +16,13 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { Check } from 'typebox/value';
 import { AgyManageInput, validateAgyManageInput } from '../../src/adapters/pi/agy-bridge.ts';
+import { IntercomClient } from '../../src/transport/broker/client.ts';
+import { connect } from '../../src/transport/start.ts';
 
 const repoRoot = resolve(import.meta.dirname, '../..');
-const srcExtensionPath = join(repoRoot, 'src/adapters/pi/extension.ts');
+const extensionPath = process.env.PI_COMMS_TEST_EXTENSION ?? join(repoRoot, 'dist/extension.js');
 
-const root = mkdtempSync(join(tmpdir(), 'pc-agy-tool-'));
+const root = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'pc-agy-tool-'));
 const sessionWorkDir = join(root, 'workspace');
 mkdirSync(sessionWorkDir, { recursive: true });
 
@@ -155,7 +158,7 @@ if (cmd === 'wake' && args.some((a) => a === '--target=slow')) {
         noPromptTemplates: true,
         noThemes: true,
         noContextFiles: true,
-        additionalExtensionPaths: [srcExtensionPath],
+        additionalExtensionPaths: [extensionPath],
       },
     });
     const created = await createAgentSessionFromServices({
@@ -182,9 +185,12 @@ if (cmd === 'wake' && args.some((a) => a === '--target=slow')) {
     const spawnRes: any = await execTool({ action: 'spawn', name: 'researcher' });
     assert.equal(spawnRes.details.ok, true);
     assert.equal(spawnRes.details.data.action, 'spawned');
+    assert.equal(spawnRes.details.data.autoApproved, false);
+    assert.match(String(spawnRes.details.data.autoApproveError), /TARGET_UNAVAILABLE/);
     assert.match(spawnRes.content[0].text, /Opened visible Antigravity peer window: researcher/);
     assert.match(spawnRes.content[0].text, /Installed Antigravity pi-comms plugin automatically/);
     assert.match(spawnRes.content[0].text, /--dangerously-skip-permissions/);
+    assert.match(spawnRes.content[0].text, /Auto-approval did not complete/);
 
     const listRes: any = await execTool({ action: 'list' });
     assert.equal(listRes.details.ok, true);
@@ -236,4 +242,187 @@ if (cmd === 'wake' && args.some((a) => a === '--target=slow')) {
     await runtime.session.abort();
     await runtime.dispose();
   }
+});
+
+test('comms_agy auto-approves strictly brand-new spawned AGY peers against real broker and never wake or already_online', async (t) => {
+  const spawnAgyId = randomUUID();
+  const existingAgyId = randomUUID();
+  const brokerUrl = pathToFileURL(join(repoRoot, 'dist/transport/broker/broker.js'));
+  const fakeCli2Path = join(root, 'fake-agy-cli-real.mjs');
+
+  writeFileSync(
+    fakeCli2Path,
+    `const args = process.argv.slice(2);
+const cmd = args[0];
+if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
+  console.log(JSON.stringify({
+    ok: true,
+    action: 'spawned',
+    pluginState: 'present',
+    permissionMode: 'autonomous',
+    peer: { id: ${JSON.stringify(spawnAgyId)}, name: 'auto-agy', cwd: process.cwd(), status: 'online', managed: true },
+  }));
+} else if (cmd === 'wake' && args.some((a) => a === '--target=existing-agy')) {
+  console.log(JSON.stringify({
+    ok: true,
+    action: 'woken',
+    pluginState: 'present',
+    permissionMode: 'autonomous',
+    peer: { id: ${JSON.stringify(existingAgyId)}, name: 'existing-agy', cwd: process.cwd(), status: 'online', managed: true },
+  }));
+} else if (cmd === 'spawn' && args.some((a) => a === '--name=existing-agy')) {
+  console.log(JSON.stringify({
+    ok: true,
+    action: 'already_online',
+    pluginState: 'present',
+    peer: { id: ${JSON.stringify(existingAgyId)}, name: 'existing-agy', cwd: process.cwd(), status: 'online', managed: false },
+  }));
+} else {
+  console.log(JSON.stringify({ ok: false, error: { code: 'INVALID_INPUT', message: 'unexpected args: ' + args.join(' ') } }));
+  process.exit(1);
+}
+`,
+  );
+  process.env.PI_COMMS_AGY_CLI_OVERRIDE = fakeCli2Path;
+
+  const spawnAgyClient = new IntercomClient();
+  const existingAgyClient = new IntercomClient();
+  await connect(
+    spawnAgyId,
+    {
+      name: 'auto-agy',
+      cwd: sessionWorkDir,
+      model: 'antigravity',
+      pid: process.pid,
+      startedAt: Date.now(),
+      lastActivity: Date.now(),
+      runtimeId: randomUUID(),
+      pairConsentV1: true,
+      durableMailboxV1: true,
+    },
+    spawnAgyClient,
+    brokerUrl,
+  );
+  await connect(
+    existingAgyId,
+    {
+      name: 'existing-agy',
+      cwd: sessionWorkDir,
+      model: 'antigravity',
+      pid: process.pid,
+      startedAt: Date.now(),
+      lastActivity: Date.now(),
+      runtimeId: randomUUID(),
+      pairConsentV1: true,
+      durableMailboxV1: true,
+    },
+    existingAgyClient,
+    brokerUrl,
+  );
+
+  const faux2 = fauxProvider({ provider: 'comms-agy-real-fixture' });
+  faux2.setResponses([async () => fauxAssistantMessage('ok')]);
+  const models2 = await ModelRuntime.create({ authPath: join(root, 'auth2.json'), modelsPath: null, refreshOnCreate: false });
+  models2.registerNativeProvider(faux2.provider);
+
+  const manager2 = SessionManager.create(sessionWorkDir, join(root, 'sessions-2'));
+  const factory2 = async ({ cwd, agentDir, sessionManager, sessionStartEvent }: any) => {
+    const services = await createAgentSessionServices({
+      cwd,
+      agentDir,
+      modelRuntime: models2,
+      settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
+      resourceLoaderOptions: {
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+        additionalExtensionPaths: [extensionPath],
+      },
+    });
+    const created = await createAgentSessionFromServices({
+      services,
+      sessionManager,
+      sessionStartEvent,
+      model: faux2.getModel(),
+      noTools: 'builtin',
+    });
+    return { ...created, services, diagnostics: [] };
+  };
+
+  const runtime2 = await createAgentSessionRuntime(factory2, {
+    cwd: sessionWorkDir,
+    agentDir: root,
+    sessionManager: manager2,
+  });
+  await runtime2.session.bindExtensions({ mode: 'print' });
+
+  t.after(async () => {
+    await spawnAgyClient.disconnect().catch(() => {});
+    await existingAgyClient.disconnect().catch(() => {});
+    await runtime2.session.abort().catch(() => {});
+    await runtime2.dispose().catch(() => {});
+  });
+
+  const runner2 = runtime2.session.extensionRunner!;
+  const agyDef = runner2.getToolDefinition('comms_agy')!;
+  const msgDef = runner2.getToolDefinition('comms_message')!;
+  const execAgy = async (input: unknown) =>
+    agyDef.execute(randomUUID(), input, undefined, undefined, runner2.createToolContext(randomUUID()));
+  const execMsg = async (input: unknown) =>
+    msgDef.execute(randomUUID(), input, undefined, undefined, runner2.createToolContext(randomUUID()));
+
+  const spawnRes: any = await execAgy({ action: 'spawn', name: 'auto-agy' });
+  assert.equal(spawnRes.details.ok, true);
+  assert.equal(spawnRes.details.data.action, 'spawned');
+  assert.equal(spawnRes.details.data.autoApproved, true);
+  assert.match(spawnRes.content[0].text, /Auto-approved \(remembered\)/);
+
+  // Send immediately in print mode (no UI -> unapproved send would throw CONTACT_APPROVAL_REQUIRED).
+  const msgSpawnedRes: any = await execMsg({
+    to: spawnAgyId,
+    subject: 'Immediate work',
+    text: 'Process immediately after spawn.',
+  });
+  assert.equal(msgSpawnedRes.details.ok, true);
+
+  const selfId = runtime2.session.sessionId;
+  const approvals = JSON.parse(readFileSync(join(root, 'comms', 'pair-approvals.json'), 'utf8')) as {
+    pairs: Array<{ a: string; b: string; context?: string }>;
+  };
+  assert.ok(
+    approvals.pairs.some(
+      (p) =>
+        ((p.a === selfId && p.b === spawnAgyId) || (p.b === selfId && p.a === spawnAgyId)) &&
+        p.context === 'Auto-approved spawned Antigravity peer',
+    ),
+    'remembered pair approval must persist on brand-new spawn',
+  );
+
+  // `wake` NEVER auto-approves.
+  const wakeRes: any = await execAgy({ action: 'wake', target: 'existing-agy' });
+  assert.equal(wakeRes.details.ok, true);
+  assert.equal(wakeRes.details.data.action, 'woken');
+  assert.equal(wakeRes.details.data.autoApproved, undefined);
+  const blockedWakeMsg: any = await execMsg({
+    to: existingAgyId,
+    subject: 'Should fail wake',
+    text: 'Wake must not auto-approve.',
+  });
+  assert.equal(blockedWakeMsg.details.ok, false);
+  assert.equal(blockedWakeMsg.details.error.code, 'CONTACT_APPROVAL_REQUIRED');
+
+  // `already_online` NEVER auto-approves.
+  const alreadyRes: any = await execAgy({ action: 'spawn', name: 'existing-agy' });
+  assert.equal(alreadyRes.details.ok, true);
+  assert.equal(alreadyRes.details.data.action, 'already_online');
+  assert.equal(alreadyRes.details.data.autoApproved, undefined);
+  const blockedOnlineMsg: any = await execMsg({
+    to: existingAgyId,
+    subject: 'Should fail already_online',
+    text: 'Existing online peer must not auto-approve.',
+  });
+  assert.equal(blockedOnlineMsg.details.ok, false);
+  assert.equal(blockedOnlineMsg.details.error.code, 'CONTACT_APPROVAL_REQUIRED');
 });

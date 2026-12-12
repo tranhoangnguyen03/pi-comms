@@ -47,7 +47,8 @@ process.env.PI_COMMS_BROKER_DIR = brokerDir;
 delete process.env.PI_CODING_AGENT_SESSION_DIR;
 
 const [
-  { PiManageInput, checkManagedPiPid, managePiPeer, pruneStalePiInstances, validatePiManageInput, verifyPiBinary },
+  { PiManageInput, checkManagedPiPid, formatPiManageResult, managePiPeer, pruneStalePiInstances, validatePiManageInput, verifyPiBinary },
+  { AgyCommsAdapter },
   { isPidAlive },
   { formatWinCmdCommandLine, getTempRunFiles, resolveTempRunDir },
   { PeerRegistry },
@@ -55,6 +56,7 @@ const [
   { connect },
 ] = await Promise.all([
   import('../../src/adapters/antigravity/pi-launcher.ts'),
+  import('../../src/adapters/antigravity/adapter.ts'),
   import('../../src/adapters/antigravity/launcher.ts'),
   import('../../src/adapters/antigravity/paths.ts'),
   import('../../src/adapters/antigravity/store.ts'),
@@ -942,7 +944,7 @@ test('mcp.js exposes comms_pi tool, enforces OPT_IN_REQUIRED before connect, and
           }, 3000),
         ),
       ]);
-      if (proc.exitCode === null && proc.signalCode === null) {
+    if (proc.exitCode === null && proc.signalCode === null) {
         await new Promise<void>((resolveExit) => {
           proc.once('exit', () => resolveExit());
           setTimeout(resolveExit, 500);
@@ -950,4 +952,298 @@ test('mcp.js exposes comms_pi tool, enforces OPT_IN_REQUIRED before connect, and
       }
     }
   }
+});
+
+test('AgyCommsAdapter.toolPi auto-approves strictly brand-new spawned Pi peers and never wake or already_online', async (t) => {
+  const isWin = process.platform === 'win32';
+  const toolBrokerDir = join(shortRoot, 'tb');
+  const toolStateDir = join(toolBrokerDir, 'agy-state');
+  const toolWs = join(shortRoot, 'tws');
+  const toolBin = join(shortRoot, 'tbin');
+  const toolPids = join(shortRoot, 'tpids.log');
+  mkdirSync(toolBrokerDir, { recursive: true, mode: 0o700 });
+  mkdirSync(toolWs, { recursive: true });
+  mkdirSync(toolBin, { recursive: true });
+
+  const fakePiNode = join(toolBin, 'fake-pi-node.ts');
+  const fakePi = join(toolBin, isWin ? 'fake-pi.mjs' : 'fake-pi');
+  const fakeTerminal = join(toolBin, isWin ? 'fake-terminal.ps1' : 'fake-terminal');
+
+  writeFileSync(
+    fakePiNode,
+    `import { appendFileSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { IntercomClient } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'src/transport/broker/client.ts')).href)};
+import { connect } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'src/transport/start.ts')).href)};
+
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(toolPids)}, process.pid + '\\n');
+const sessIdx = args.indexOf('--session');
+const sidIdx = args.indexOf('--session-id');
+const nameIdx = args.indexOf('--name');
+
+let sessionFile = sessIdx >= 0 && args[sessIdx + 1] ? args[sessIdx + 1] : undefined;
+let sessionId;
+let peerName = nameIdx >= 0 && args[nameIdx + 1] ? args[nameIdx + 1] : undefined;
+
+if (sessionFile) {
+  const lines = readFileSync(sessionFile, 'utf8').trim().split(/\\r?\\n/).map((l) => JSON.parse(l));
+  sessionId = lines[0]?.id;
+  for (const entry of lines) {
+    if (entry.type === 'session_info' && entry.name && !peerName) {
+      peerName = entry.name;
+    }
+  }
+} else {
+  sessionId = sidIdx >= 0 && args[sidIdx + 1] ? args[sidIdx + 1] : randomUUID();
+  const cwdKey = '--' + realpathSync(process.cwd()).replace(/^[/\\\\]/, '').replace(/[/\\\\:]/g, '-') + '--';
+  const baseDir = process.env.PI_CODING_AGENT_SESSION_DIR || join(process.env.PI_CODING_AGENT_DIR || '', 'sessions', cwdKey);
+  mkdirSync(baseDir, { recursive: true });
+  sessionFile = join(baseDir, '2026-12-12T00-00-00-000Z_' + sessionId + '.jsonl');
+  const entries = [{ type: 'session', version: 3, id: sessionId, timestamp: new Date().toISOString(), cwd: resolve(process.cwd()) }];
+  if (peerName) entries.push({ type: 'session_info', id: randomUUID(), timestamp: new Date().toISOString(), name: peerName });
+  writeFileSync(sessionFile, entries.map((e) => JSON.stringify(e)).join('\\n') + '\\n', 'utf8');
+}
+
+const legacyPeer = peerName === 'old-pi';
+
+async function main() {
+  const client = new IntercomClient();
+  const brokerUrl = pathToFileURL(${JSON.stringify(join(repoRoot, 'plugins/antigravity/dist/transport/broker/broker.js'))});
+  await connect(sessionId, {
+    name: peerName ?? 'unnamed',
+    cwd: process.cwd(),
+    model: 'claude-sonnet-4-5',
+    pid: process.pid,
+    startedAt: Date.now(),
+    lastActivity: Date.now(),
+    runtimeId: randomUUID(),
+    pairConsentV1: !legacyPeer,
+    durableMailboxV1: !legacyPeer,
+  }, client, brokerUrl);
+
+  const shutdown = async () => {
+    await client.disconnect().catch(() => {});
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => void shutdown());
+  process.on('SIGINT', () => void shutdown());
+  process.on('SIGHUP', () => void shutdown());
+  setInterval(() => {}, 1000);
+}
+void main();
+`,
+    'utf8',
+  );
+
+  if (isWin) {
+    writeFileSync(
+      fakePi,
+      `import { spawnSync } from 'node:child_process';
+const res = spawnSync(
+  process.execPath,
+  ['--import', ${JSON.stringify(tsxLoader)}, ${JSON.stringify(fakePiNode)}, ...process.argv.slice(2)],
+  { stdio: 'inherit' },
+);
+process.exit(res.status ?? 1);
+`,
+      'utf8',
+    );
+    writeFileSync(
+      fakeTerminal,
+      `param([string]$script)\r\nStart-Process -WindowStyle Hidden -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $script + '"')\r\n`,
+      'utf8',
+    );
+  } else {
+    writeFileSync(
+      fakePi,
+      `#!/usr/bin/env bash
+exec ${JSON.stringify(process.execPath)} --import ${JSON.stringify(tsxLoader)} ${JSON.stringify(fakePiNode)} "$@"
+`,
+      { mode: 0o700 },
+    );
+    chmodSync(fakePi, 0o700);
+    writeFileSync(
+      fakeTerminal,
+      `#!/usr/bin/env bash
+nohup bash "$1" >/dev/null 2>&1 &
+`,
+      { mode: 0o700 },
+    );
+    chmodSync(fakeTerminal, 0o700);
+  }
+
+  const prevPiBin = process.env.PI_COMMS_PI_BIN;
+  const prevTerm = process.env.PI_COMMS_TERMINAL;
+  const prevToolBroker = process.env.PI_COMMS_BROKER_DIR;
+  const prevToolAgent = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_COMMS_PI_BIN = fakePi;
+  process.env.PI_COMMS_TERMINAL = fakeTerminal;
+  process.env.PI_COMMS_BROKER_DIR = toolBrokerDir;
+  process.env.PI_CODING_AGENT_DIR = shortRoot;
+
+  const brokerUrl = pathToFileURL(join(repoRoot, 'plugins/antigravity/dist/transport/broker/broker.js'));
+  const conv1 = randomUUID();
+  const conv2 = randomUUID();
+  const adapter1 = new AgyCommsAdapter({
+    stateDir: toolStateDir,
+    brokerUrl,
+    cwd: toolWs,
+    getConvMeta: async () => ({ title: 'agy-boss-1', runState: 'RUN_STATE_IDLE' }),
+  });
+  const adapter2 = new AgyCommsAdapter({
+    stateDir: toolStateDir,
+    brokerUrl,
+    cwd: toolWs,
+    getConvMeta: async () => ({ title: 'agy-boss-2', runState: 'RUN_STATE_IDLE' }),
+  });
+  const preExistingPi = new IntercomClient();
+  const preExistingId = randomUUID();
+
+  t.after(async () => {
+    await adapter1.toolPi({ action: 'stop', all: true }).catch(() => {});
+    await preExistingPi.disconnect().catch(() => {});
+    await adapter1.stop().catch(() => {});
+    await adapter2.stop().catch(() => {});
+    try {
+      if (existsSync(toolPids)) {
+        for (const line of readFileSync(toolPids, 'utf8').split('\n')) {
+          const pid = Number(line.trim());
+          if (Number.isInteger(pid) && pid > 0) {
+            try {
+              process.kill(pid, 'SIGKILL');
+            } catch {}
+          }
+        }
+      }
+    } catch {}
+    if (prevPiBin === undefined) delete process.env.PI_COMMS_PI_BIN;
+    else process.env.PI_COMMS_PI_BIN = prevPiBin;
+    if (prevTerm === undefined) delete process.env.PI_COMMS_TERMINAL;
+    else process.env.PI_COMMS_TERMINAL = prevTerm;
+    if (prevToolBroker === undefined) delete process.env.PI_COMMS_BROKER_DIR;
+    else process.env.PI_COMMS_BROKER_DIR = prevToolBroker;
+    if (prevToolAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevToolAgent;
+  });
+
+  await adapter1.handleHookEvent({ hookEventName: 'SessionStart', conversationId: conv1, cwd: toolWs });
+  await adapter1.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: conv1, cwd: toolWs, explicitConnect: true });
+  await adapter1.receiveLiveCredentials({ conversationId: conv1, lsAddress: '127.0.0.1:1', csrfToken: 'tok-tool-1' });
+
+  await adapter2.handleHookEvent({ hookEventName: 'SessionStart', conversationId: conv2, cwd: toolWs });
+  await adapter2.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: conv2, cwd: toolWs, explicitConnect: true });
+  await adapter2.receiveLiveCredentials({ conversationId: conv2, lsAddress: '127.0.0.1:1', csrfToken: 'tok-tool-2' });
+
+  // 1. Brand-new spawn auto-approves (remembered) and allows immediate messaging.
+  const spawnRes = await adapter1.toolPi({ action: 'spawn', name: 'fresh-pi' });
+  assert.equal(spawnRes.ok, true);
+  assert.equal((spawnRes.data as any).action, 'spawned');
+  assert.equal((spawnRes.data as any).autoApproved, true);
+  assert.match(spawnRes.text, /Auto-approved \(remembered\)/);
+  const freshPiId = (spawnRes.data as any).peer.id as string;
+
+  const approvals = JSON.parse(readFileSync(join(toolBrokerDir, 'pair-approvals.json'), 'utf8')) as {
+    pairs: Array<{ a: string; b: string; context?: string }>;
+  };
+  assert.ok(
+    approvals.pairs.some(
+      (p) =>
+        ((p.a === conv1 && p.b === freshPiId) || (p.b === conv1 && p.a === freshPiId)) &&
+        p.context === 'Auto-approved spawned Pi peer',
+    ),
+    'remembered pair approval must be persisted on brand-new spawn',
+  );
+
+  const sendFresh = await adapter1.toolMessage({
+    to: freshPiId,
+    subject: 'Immediate greeting',
+    text: 'Work right away after spawn.',
+  });
+  assert.equal(sendFresh.ok, true);
+
+  // 2. Pre-existing online peer (`already_online`) NEVER auto-approves.
+  await connect(
+    preExistingId,
+    {
+      name: 'other-pi',
+      cwd: toolWs,
+      model: 'claude-sonnet-4-5',
+      pid: process.pid,
+      startedAt: Date.now(),
+      lastActivity: Date.now(),
+      runtimeId: randomUUID(),
+      pairConsentV1: true,
+      durableMailboxV1: true,
+    },
+    preExistingPi,
+    brokerUrl,
+  );
+  const alreadyRes = await adapter1.toolPi({ action: 'spawn', name: 'other-pi' });
+  assert.equal(alreadyRes.ok, true);
+  assert.equal((alreadyRes.data as any).action, 'already_online');
+  assert.equal((alreadyRes.data as any).autoApproved, undefined);
+  assert.match(alreadyRes.text, /\/pi-comms:comms-approve/);
+
+  const sendAlready = await adapter1.toolMessage({
+    to: preExistingId,
+    subject: 'Should fail',
+    text: 'Pre-existing peer must require consent.',
+  });
+  assert.equal(sendAlready.ok, false);
+  assert.equal(sendAlready.error?.code, 'CONTACT_NOT_APPROVED');
+
+  // 3. `wake` AND `spawn` auto-waking a saved offline peer NEVER auto-approve for another session (`adapter2`).
+  const stopRes = await adapter1.toolPi({ action: 'stop', target: 'fresh-pi' });
+  assert.equal(stopRes.ok, true);
+
+  const wakeRes = await adapter2.toolPi({ action: 'wake', target: 'fresh-pi' });
+  assert.equal(wakeRes.ok, true);
+  assert.equal((wakeRes.data as any).action, 'woken');
+  assert.notEqual((wakeRes.data as any).autoApproved, true);
+  assert.match(wakeRes.text, /\/pi-comms:comms-approve/);
+
+  const wakeSend = await adapter2.toolMessage({
+    to: freshPiId,
+    subject: 'Blocked wake',
+    text: 'Must fail without human approval.',
+  });
+  assert.equal(wakeSend.ok, false);
+  assert.equal(wakeSend.error?.code, 'CONTACT_NOT_APPROVED');
+
+  await adapter2.toolPi({ action: 'stop', target: 'fresh-pi' });
+  const autoWakeRes = await adapter2.toolPi({ action: 'spawn', name: 'fresh-pi' });
+  assert.equal(autoWakeRes.ok, true);
+  assert.equal((autoWakeRes.data as any).action, 'woken');
+  assert.notEqual((autoWakeRes.data as any).autoApproved, true);
+  assert.match(autoWakeRes.text, /\/pi-comms:comms-approve/);
+
+  const autoWakeSend = await adapter2.toolMessage({
+    to: freshPiId,
+    subject: 'Blocked auto-wake',
+    text: 'Auto-woken peer must require human approval for adapter2.',
+  });
+  assert.equal(autoWakeSend.ok, false);
+  assert.equal(autoWakeSend.error?.code, 'CONTACT_NOT_APPROVED');
+
+  // 4. Auto-approval failure (peer lacks pairConsentV1 -> PEER_OUTDATED) still reports spawned + fallback hint.
+  const failRes = await adapter1.toolPi({ action: 'spawn', name: 'old-pi' });
+  assert.equal(failRes.ok, true);
+  assert.equal((failRes.data as any).action, 'spawned');
+  assert.equal((failRes.data as any).autoApproved, false);
+  assert.match(String((failRes.data as any).autoApproveError), /PEER_OUTDATED/);
+  assert.match(failRes.text, /Auto-approval did not complete/);
+  assert.match(failRes.text, /\/pi-comms:comms-approve/);
+
+  const formattedFallback = formatPiManageResult({
+    ok: true,
+    action: 'spawned',
+    peer: { id: conv1, name: 'pi-fail', status: 'online', managed: true },
+    autoApproved: false,
+    autoApproveError: 'TARGET_UNAVAILABLE: lost',
+  });
+  assert.match(formattedFallback, /Auto-approval did not complete \(TARGET_UNAVAILABLE: lost\)/);
+  assert.match(formattedFallback, /\/pi-comms:comms-approve/);
 });

@@ -19,6 +19,7 @@ import { INTERCOM_PACKAGE_VERSION, isBrokerVersionOlder, readBrokerArtifactVersi
 import { serveOrganizerApi, type OrganizerApi } from '../../core/organizer-api.ts';
 
 const RESET = 'One approval covers both directions of an exact session pair. "This session" lasts until either Pi session reloads or the broker restarts; "remember" survives restarts until either side runs /comms revoke. Native Pi records retain communication history and Pause. Approved exact offline peers can receive durable async mail; asks remain live-only. No automatic new-ID replay.';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HELP = 'Stop ends the current run; later peers may wake it. Pause holds peer admission/wakes, not current work or already-posted content. /comms approve | revoke | pause | resume | status | inspect | requests';
 const errorCode = (error: unknown, fallback = 'TARGET_UNAVAILABLE') =>
   (error instanceof Error ? error.message : String(error)).split(':')[0]?.trim() || fallback;
@@ -837,16 +838,79 @@ export default function comms(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'comms_agy',
     label: 'Antigravity peer manager',
-    description: 'Spawn, wake, list, or stop visible Antigravity (agy) peer windows so users can direct or inspect them via pi-comms: {action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, askPermissions?, timeoutSeconds?}. Spawn opens a visible terminal window running agy with session-only workspace trust and autonomous tool execution (--dangerously-skip-permissions unless askPermissions:true is passed), or wakes an existing saved offline peer with the same name unless fresh:true, and waits until online. Wake reopens a saved offline Antigravity peer preserving memory and remembered approvals. Stop closes managed window(s).',
+    description: 'Spawn, wake, list, or stop visible Antigravity (agy) peer windows so users can direct or inspect them via pi-comms: {action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, askPermissions?, timeoutSeconds?}. Spawn opens a visible terminal window running agy with session-only workspace trust and autonomous tool execution (--dangerously-skip-permissions unless askPermissions:true is passed), or wakes an existing saved offline peer with the same name unless fresh:true, and waits until online. Spawning a brand-new Antigravity peer automatically creates a remembered pair approval between this Pi session and that child peer; waking or finding an already-online pre-existing peer never auto-approves. Wake reopens a saved offline Antigravity peer preserving memory and remembered approvals. Stop closes managed window(s).',
     promptGuidelines: [agyGuidance],
     parameters: AgyManageInput,
     outputSchema: Output,
     execute: async (_id, input, signal) => {
       try {
+        const owner = runtime;
         const combinedSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
         const data = await runAgyManage(input, { defaultCwd: ctx?.cwd || process.cwd(), signal: combinedSignal });
+        if (stopped || (owner && runtime !== owner)) {
+          throw new Error('CONTACT_CANCELLED');
+        }
+        const peer =
+          data.peer && typeof data.peer === 'object' && !Array.isArray(data.peer)
+            ? (data.peer as { id?: unknown; name?: unknown })
+            : undefined;
+        const peerId = typeof peer?.id === 'string' ? peer.id : undefined;
+        const peerName = typeof peer?.name === 'string' && peer.name.trim() ? peer.name.trim() : undefined;
+        if (peerId && peerName && peerName !== peerId) {
+          peerNames.set(peerId, peerName);
+        }
+        if (
+          data.action === 'spawned' &&
+          owner &&
+          !stopped &&
+          runtime === owner &&
+          peerId &&
+          UUID_RE.test(peerId) &&
+          peerId !== owner.self &&
+          !owner.isApproved(peerId)
+        ) {
+          const holdReason = owner.holdReason();
+          if (holdReason) {
+            data.autoApproved = false;
+            data.autoApproveError = `RECOVERY_BLOCKED: ${holdReason}`;
+          } else {
+            try {
+              const pairState = await submitPairDecision(
+                peerId,
+                'remembered',
+                'Auto-approved spawned Antigravity peer',
+              );
+              if (stopped || runtime !== owner) {
+                throw new Error('CONTACT_CANCELLED');
+              }
+              try {
+                owner.syncPairStatus(pairState, peerName ?? name(peerId));
+              } catch (syncErr) {
+                quarantineHeldConnection(owner);
+                status();
+                throw syncErr;
+              }
+              declined.delete(peerId);
+              admitAsks();
+              status();
+              if (ctx?.hasUI) {
+                ctx.ui.notify(`Auto-approved spawned peer ${peerName ?? peerId} (remembered).`, 'info');
+              }
+              data.autoApproved = true;
+            } catch (approveErr) {
+              if (
+                approveErr instanceof Error &&
+                (approveErr.message === 'CONTACT_CANCELLED' || approveErr.message === 'CONTEXT_LOST')
+              ) {
+                throw approveErr;
+              }
+              data.autoApproved = false;
+              data.autoApproveError = approveErr instanceof Error ? approveErr.message : String(approveErr);
+            }
+          }
+        }
         const output = result(data);
-        output.content = [{ type: 'text', text: formatAgyManageResult(data) }];
+        output.content = [{ type: 'text', text: formatAgyManageResult(data, (id) => Boolean(owner?.isApproved(id))) }];
         return output;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

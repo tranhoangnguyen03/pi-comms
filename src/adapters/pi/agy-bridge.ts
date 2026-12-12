@@ -292,12 +292,14 @@ export async function runAgyManage(
   });
 }
 
-export function formatAgyManageResult(data: unknown): string {
+export function formatAgyManageResult(data: unknown, isApprovedPeer?: (id: string) => boolean): string {
   if (!data || typeof data !== 'object') return String(data);
   const obj = data as {
     action?: string;
     pluginState?: string;
     permissionMode?: string;
+    autoApproved?: boolean;
+    autoApproveError?: string;
     peer?: { id?: string; name?: string; cwd?: string; status?: string };
     peers?: Array<{ id: string; name?: string; cwd?: string; status: string; managed: boolean }>;
     stopped?: Array<{ launchId?: string; id?: string; name?: string; forcedKill?: boolean }>;
@@ -320,7 +322,16 @@ export function formatAgyManageResult(data: unknown): string {
           ? ' Tool permissions: interactive (--ask-permissions).'
           : ' Tool permissions: autonomous (--dangerously-skip-permissions).'
         : '';
-    return `${verb}: ${label}${peer.cwd ? ` [${peer.cwd}]` : ''}.${pluginNote}${permNote} You can contact it directly with comms_message or comms_ask.`;
+    const approved = Boolean(obj.autoApproved || (peer.id && isApprovedPeer?.(peer.id)));
+    const approvalNote =
+      obj.action === 'spawned' && obj.autoApproved === true
+        ? ' Auto-approved (remembered) — you can message or ask it directly with comms_message or comms_ask.'
+        : approved
+          ? ' Already approved — you can message or ask it directly with comms_message or comms_ask.'
+          : obj.action === 'spawned' && obj.autoApproveError
+            ? ` Auto-approval did not complete (${obj.autoApproveError}). You can contact it with comms_message or comms_ask (first contact will ask the user to approve).`
+            : ' You can contact it with comms_message or comms_ask (first contact will ask the user to approve).';
+    return `${verb}: ${label}${peer.cwd ? ` [${peer.cwd}]` : ''}.${pluginNote}${permNote}${approvalNote}`;
   }
 
   if (obj.action === 'stopped') {

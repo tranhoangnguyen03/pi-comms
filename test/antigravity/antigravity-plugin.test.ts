@@ -773,6 +773,88 @@ test('explicit PI_COMMS_AGY_NAME beats Turn 1 LS auto-title, survives restart, a
   assert.equal(regAfterRename?.lsTitle, 'peer-renamed');
 });
 
+test('delayed Turn 1 LS auto-title does not clobber explicit PI_COMMS_AGY_NAME, and later /rename still updates name', async (t) => {
+  const stateDir = join(root, `delayed-name-state-${randomUUID()}`);
+  const convId = randomUUID();
+  let lsTitle: string | undefined;
+  const prevName = process.env.PI_COMMS_AGY_NAME;
+  process.env.PI_COMMS_AGY_NAME = 'agy-main';
+  t.after(() => {
+    if (prevName === undefined) delete process.env.PI_COMMS_AGY_NAME;
+    else process.env.PI_COMMS_AGY_NAME = prevName;
+  });
+
+  const a1 = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ ...(lsTitle ? { title: lsTitle } : {}), runState: 'RUN_STATE_IDLE' }),
+  });
+  t.after(async () => {
+    await a1.stop();
+  });
+
+  await a1.handleHookEvent({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot });
+  await a1.handleHookEvent({
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    cwd: repoRoot,
+    explicitConnect: true,
+  });
+  await a1.receiveLiveCredentials({ conversationId: convId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-delay-1' });
+  assert.equal(a1.getStatus().name, 'agy-main');
+  assert.equal(new PeerRegistry(stateDir).get(convId)?.lsTitle, undefined);
+
+  // Delayed Turn 1 LS auto-title arrives asynchronously after connect: baseline it without clobbering agy-main.
+  lsTitle = 'Pi Comms Connect Integration';
+  await a1.syncTitleFromLs();
+  assert.equal(a1.getStatus().name, 'agy-main');
+  const regAfterAutoTitle = new PeerRegistry(stateDir).get(convId);
+  assert.equal(regAfterAutoTitle?.name, 'agy-main');
+  assert.equal(regAfterAutoTitle?.lsTitle, 'Pi Comms Connect Integration');
+
+  // Repeating the same LS title remains a no-op.
+  await a1.syncTitleFromLs();
+  assert.equal(a1.getStatus().name, 'agy-main');
+
+  // Later explicit /rename changes LS title from baseline -> updates peer name cleanly.
+  lsTitle = 'boss-renamed';
+  await a1.syncTitleFromLs();
+  assert.equal(a1.getStatus().name, 'boss-renamed');
+  const regAfterRename = new PeerRegistry(stateDir).get(convId);
+  assert.equal(regAfterRename?.name, 'boss-renamed');
+  assert.equal(regAfterRename?.lsTitle, 'boss-renamed');
+
+  // Unnamed bare agy session (no PI_COMMS_AGY_NAME) still adopts its first delayed LS auto-title.
+  delete process.env.PI_COMMS_AGY_NAME;
+  const unnamedId = randomUUID();
+  let unnamedLsTitle: string | undefined;
+  const a2 = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl: builtBrokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ ...(unnamedLsTitle ? { title: unnamedLsTitle } : {}), runState: 'RUN_STATE_IDLE' }),
+  });
+  t.after(async () => {
+    await a2.stop();
+  });
+
+  await a2.handleHookEvent({ hookEventName: 'SessionStart', conversationId: unnamedId, cwd: repoRoot });
+  await a2.handleHookEvent({
+    hookEventName: 'PreInvocation',
+    conversationId: unnamedId,
+    cwd: repoRoot,
+    explicitConnect: true,
+  });
+  await a2.receiveLiveCredentials({ conversationId: unnamedId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-delay-2' });
+  assert.equal(a2.getStatus().name, null);
+
+  unnamedLsTitle = 'Auto Topic';
+  await a2.syncTitleFromLs();
+  assert.equal(a2.getStatus().name, 'Auto Topic');
+  assert.equal(new PeerRegistry(stateDir).get(unnamedId)?.name, 'Auto Topic');
+});
+
 test('getConversationMetadata and waitUntilConversationIdle fall back to GetAllCascadeTrajectories on 404', async (t) => {
   const convId = randomUUID();
   let trajectoryCalls = 0;
