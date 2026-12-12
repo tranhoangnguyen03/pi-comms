@@ -5,7 +5,7 @@ description: Use when coordinating existing Pi or Antigravity sessions, choosing
 
 # Communicate with colleagues
 
-Use this skill for multi-step collaboration, not every message. pi-comms connects **existing** Pi and Antigravity (`agy`) sessions on the shared broker. Find peers with `comms_peers`, send requests with `comms_message`, wait for a first reply with `comms_ask`, and inspect available evidence with `comms_inspect`. The owner approves a new contact at first send from Pi (or via `/pi-comms:comms-approve` from Antigravity), choosing session-only or remembered consent.
+Use this skill for multi-step collaboration, not every message. pi-comms connects **existing** Pi and Antigravity (`agy`) sessions on the shared broker. Find peers with `comms_peers`, send requests with `comms_message`, wait for a first reply with `comms_ask`, and inspect available evidence with `comms_inspect`. The owner approves a new contact at first send from Pi (or via `/pi-comms:comms-approve` from Antigravity), choosing session-only or remembered consent (brand-new child peers spawned via `comms_agy` auto-approve as remembered).
 
 ## Choose the least disruptive call
 

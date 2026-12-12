@@ -5,7 +5,7 @@ description: Collaborate with Pi and Antigravity sessions over pi-comms MCP tool
 
 # pi-comms Coordination
 
-Coordinate with exact Pi (`pi`) and Antigravity (`agy`) sessions connected to the shared `pi-comms` broker. Contact approval is human-only: ask the user to run `/pi-comms:comms-approve <peer>` here (or `/comms approve` in Pi).
+Coordinate with exact Pi (`pi`) and Antigravity (`agy`) sessions connected to the shared `pi-comms` broker. Contact approval is human-only (except brand-new child peers spawned via `comms_pi`, which auto-approve as remembered): ask the user to run `/pi-comms:comms-approve <peer>` here (or `/comms approve` in Pi).
 
 ## Tool Invocation Note
 
@@ -25,7 +25,7 @@ In Antigravity CLI, `pi-comms` MCP tools are normally lazy MCP tools under `Serv
 ## Managing Pi Peers from Antigravity
 
 - **Spawn a Pi peer:** `comms_pi({ action: "spawn", name: "worker-1" })` opens a clean new visible terminal window running Pi in the target workspace and waits until it joins the broker (unless a Pi peer with that name is already online in that same workspace, in which case it returns `already_online` unless `fresh: true` is passed). Spawned Pi windows run interactive Pi with `pi-comms` installed (not auto-installed). Use `wake` explicitly to resume a saved offline Pi peer recorded under `agy-state/pi-peers/` in its saved workspace; if another online peer elsewhere shares the chosen name, address the new peer by its returned UUID.
-- **Auto-approval boundary:** Spawning a brand-new Pi peer (`action: "spawned"`) automatically creates a remembered pair approval between this Antigravity session and that new child peer so you can message/ask it right away. Waking a saved offline peer (`action: "wake"`) or matching an already-online pre-existing peer never auto-approves — if unapproved, ask the user to run `/pi-comms:comms-approve <uuid>` here (or `/comms approve` in Pi) before sending.
+- **Auto-approval boundary:** Spawning a brand-new Pi peer (`action: "spawned"`) automatically creates a remembered pair approval between this Antigravity session and that new child peer so you can message/ask it right away. Waking a saved offline peer (`action: "woken"`) or matching an already-online pre-existing peer (`action: "already_online"`) never auto-approves — if unapproved, ask the user to run `/pi-comms:comms-approve <uuid>` here (or `/comms approve` in Pi) before sending.
 - **Wake offline Pi peers:** If a saved Pi peer in `comms_pi({ action: "list" })` is offline and needs a live reply via `comms_ask`, wake it with `comms_pi({ action: "wake", target: "<name|uuid>" })` before asking (`wake` always reopens in its saved workspace and resumes its saved transcript when present on disk). Note: an async `comms_message` that returns `queued` is already saved by the broker — wake optionally so the peer handles it, do **not** resend.
 - **Stop managed windows:** `comms_pi({ action: "stop", target: "<name|uuid>" })` or `{ action: "stop", all: true }` closes live Pi windows spawned by `comms_pi`.
 

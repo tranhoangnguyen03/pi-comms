@@ -20,7 +20,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { INTERCOM_PACKAGE_VERSION } from '../../transport/broker/runtime-claim.ts';
-import { cleanSubprocessEnv } from './ls.ts';
+import { cleanSubprocessEnv, deleteEnvKeys } from './ls.ts';
 import { cmdSpawn, cmdStatus, cmdStop, cmdWake, inspectProcess } from './launcher.ts';
 import {
   getEnvPath,
@@ -791,7 +791,7 @@ Usage:
   pi-comms-agy spawn [--name <label>] [--cwd <dir>] [--model <model>] [--fresh] [--ask-permissions] [--timeout <sec>] [--no-wait] [--json]
       Open a clean new visible Antigravity terminal window in the workspace (or return if already online there)
   pi-comms-agy wake <name|uuid> [--cwd <dir>] [--model <model>] [--ask-permissions] [--timeout <sec>] [--no-wait] [--json]
-      Reopen a saved offline Antigravity peer in a visible terminal window
+      Reopen a saved offline Antigravity peer in its saved workspace in a visible terminal window
   pi-comms-agy stop <name|uuid> | --all [--json]
       Stop managed Antigravity peer window(s)
   pi-comms-agy status [--json]           Show online and offline saved Antigravity peers
@@ -922,7 +922,6 @@ async function main() {
     await cmdSpawn(argv.slice(1), {
       cliPath: fileURLToPath(import.meta.url),
       ensurePluginInstalled,
-      resolveResumeTarget,
     });
     return;
   }
@@ -930,7 +929,6 @@ async function main() {
     await cmdWake(argv.slice(1), {
       cliPath: fileURLToPath(import.meta.url),
       ensurePluginInstalled,
-      resolveResumeTarget,
     });
     return;
   }
@@ -948,7 +946,9 @@ async function main() {
   const isLaunchCancelled = () =>
     Boolean(instanceFile && ((cancelFile && existsSync(cancelFile)) || !existsSync(instanceFile)));
   const { trackedScriptPath, trackedSettingsFilePath, trackedLaunchId } = readTrackedInstanceScript(instanceFile);
-  const trackedOrEnvLaunchId = trackedLaunchId ?? (process.env.PI_COMMS_AGY_LAUNCH_ID?.trim() || undefined);
+  const trackedOrEnvLaunchId = instanceFile
+    ? (trackedLaunchId ?? (process.env.PI_COMMS_AGY_LAUNCH_ID?.trim() || undefined))
+    : undefined;
 
   let parsed: ReturnType<typeof parseLaunchArgs>;
   let agyBin: string;
@@ -1018,12 +1018,18 @@ async function main() {
   }
 
   const childEnv = cleanSubprocessEnv(process.env, extraEnv);
-  delete childEnv.PI_COMMS_AGY_INSTANCE_FILE;
-  delete childEnv.PI_COMMS_AGY_SETTINGS_FILE;
-  delete childEnv.PI_COMMS_AGY_SETTINGS_JSON;
-  if (parsed.resumeRequested) {
-    delete childEnv.PI_COMMS_AGY_LAUNCH_ID;
+  const stripKeys = [
+    'PI_COMMS_AGY_INSTANCE_FILE',
+    'PI_COMMS_AGY_SETTINGS_FILE',
+    'PI_COMMS_AGY_SETTINGS_JSON',
+  ];
+  if (parsed.resumeRequested || !instanceFile) {
+    stripKeys.push('PI_COMMS_AGY_LAUNCH_ID');
   }
+  if (!parsed.name) {
+    stripKeys.push('PI_COMMS_AGY_NAME');
+  }
+  deleteEnvKeys(childEnv, stripKeys);
 
   const launcherStartMarker = instanceFile ? inspectProcess(process.pid).startMarker ?? undefined : undefined;
   let child: ChildProcess;

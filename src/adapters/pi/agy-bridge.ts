@@ -292,7 +292,11 @@ export async function runAgyManage(
   });
 }
 
-export function formatAgyManageResult(data: unknown, isApprovedPeer?: (id: string) => boolean): string {
+export function formatAgyManageResult(
+  data: unknown,
+  isApprovedPeer?: (id: string) => boolean,
+  opts?: { hasUI?: boolean; holdReason?: string | null },
+): string {
   if (!data || typeof data !== 'object') return String(data);
   const obj = data as {
     action?: string;
@@ -306,6 +310,8 @@ export function formatAgyManageResult(data: unknown, isApprovedPeer?: (id: strin
     stopped?: Array<{ launchId?: string; id?: string; name?: string; forcedKill?: boolean }>;
     brokerOnline?: boolean;
   };
+  const hasUI = opts?.hasUI ?? true;
+  const holdReason = opts?.holdReason ?? null;
 
   if (obj.action === 'spawned' || obj.action === 'woken' || obj.action === 'already_online') {
     const peer = obj.peer ?? {};
@@ -324,14 +330,29 @@ export function formatAgyManageResult(data: unknown, isApprovedPeer?: (id: strin
           : ' Tool permissions: autonomous (--dangerously-skip-permissions).'
         : '';
     const approved = Boolean(obj.autoApproved || (peer.id && isApprovedPeer?.(peer.id)));
-    const approvalNote =
-      obj.action === 'spawned' && obj.autoApproved === true
-        ? ' Auto-approved (remembered) — you can message or ask it directly with comms_message or comms_ask.'
-        : approved
-          ? ' Already approved — you can message or ask it directly with comms_message or comms_ask.'
-          : obj.action === 'spawned' && obj.autoApproveError
-            ? ` Auto-approval did not complete (${obj.autoApproveError}). You can contact it with comms_message or comms_ask (first contact will ask the user to approve).`
-            : ' You can contact it with comms_message or comms_ask (first contact will ask the user to approve).';
+    const isHeld = Boolean(holdReason || obj.autoApproveError?.startsWith('RECOVERY_BLOCKED'));
+    const targetHint = peer.id || '<uuid>';
+    let approvalNote: string;
+    if (obj.action === 'spawned' && obj.autoApproved === true) {
+      approvalNote = ' Auto-approved (remembered) — you can message or ask it directly with comms_message or comms_ask.';
+    } else if (isHeld) {
+      approvalNote =
+        obj.action === 'spawned' && obj.autoApproveError
+          ? ` Auto-approval skipped (${obj.autoApproveError}). Sending is blocked until the session recovery hold is resolved.`
+          : ` Sending is blocked until the session recovery hold is resolved${holdReason ? ` (${holdReason})` : ''}.`;
+    } else if (approved) {
+      approvalNote = ' Already approved — you can message or ask it directly with comms_message or comms_ask.';
+    } else if (!hasUI) {
+      approvalNote =
+        obj.action === 'spawned' && obj.autoApproveError
+          ? ` Auto-approval did not complete (${obj.autoApproveError}). Before messaging from a headless Pi session, run /pi-comms:comms-approve ${targetHint} in Antigravity or approve via /comms approve in an interactive Pi session.`
+          : ` Before messaging from a headless Pi session, run /pi-comms:comms-approve ${targetHint} in Antigravity or approve via /comms approve in an interactive Pi session.`;
+    } else {
+      approvalNote =
+        obj.action === 'spawned' && obj.autoApproveError
+          ? ` Auto-approval did not complete (${obj.autoApproveError}). You can contact it with comms_message or comms_ask (first contact will ask the user to approve).`
+          : ' You can contact it with comms_message or comms_ask (first contact will ask the user to approve).';
+    }
     const duplicateNote =
       obj.action === 'spawned' && obj.duplicateOnlineName && peer.name && peer.id
         ? ` Note: another online peer also uses "${peer.name}"; address this peer by UUID (${peer.id}).`

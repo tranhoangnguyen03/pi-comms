@@ -51,13 +51,15 @@ process.env.PI_COMMS_BROKER_DIR = brokerDir;
 const [
   { IntercomClient },
   { connect },
-  { buildTrustedWorkspaceSettingsArg, checkManagedPeerPid, decodeProcCmdline, isPeerProcessCommand, isPidAlive },
+  { buildTrustedWorkspaceSettingsArg, checkManagedPeerPid, decodeProcCmdline, isPeerProcessCommand, isPidAlive, pruneStaleInstances, readManagedInstances },
+  { cleanSubprocessEnv, deleteEnvKeys },
   { pathsEqual, resolveWinSpawnSpec },
   { PeerRegistry },
 ] = await Promise.all([
   import('../../src/transport/broker/client.ts'),
   import('../../src/transport/start.ts'),
   import('../../src/adapters/antigravity/launcher.ts'),
+  import('../../src/adapters/antigravity/ls.ts'),
   import('../../src/adapters/antigravity/paths.ts'),
   import('../../src/adapters/antigravity/store.ts'),
 ]);
@@ -574,6 +576,9 @@ const convId = resumeIdx >= 0 && args[resumeIdx + 1] ? args[resumeIdx + 1] : ran
 const peerName = process.env.PI_COMMS_AGY_NAME || undefined;
 const launchId = resumeIdx < 0 ? process.env.PI_COMMS_AGY_LAUNCH_ID || undefined : undefined;
 const delayMs = Number(process.env.PC_FAKE_AGY_CONNECT_DELAY_MS || '0');
+if (process.env.PC_FAKE_AGY_EXIT_IMMEDIATELY === '1') {
+  process.exit(0);
+}
 
 async function main() {
   if (delayMs > 0) {
@@ -1149,6 +1154,122 @@ nohup bash "$1" >/dev/null 2>&1 &
     } finally {
       await extSameName.disconnect();
       await runCliJson(['stop', '--all', '--json'], testEnv);
+    }
+
+    // G) Direct `reconcileLaunchClaims`: `--no-wait` spawn binds conversationId during `status` and deletes claim file.
+    const recSpawn = await runCliJson(['spawn', '--name', 'rec-peer', '--cwd', wsDir, '--no-wait', '--json'], testEnv);
+    assert.equal(recSpawn.code, 0, recSpawn.stderr || recSpawn.stdout);
+    const recLaunchId = recSpawn.json.launchId as string;
+    const recClaimPath = join(brokerDir, 'agy-state', 'launch-claims', `${recLaunchId}.json`);
+    await waitFor(() => existsSync(recClaimPath), isWin ? 20000 : 10000, 'reconcile test claim file created');
+    const recStatus = await runCliJson(['status', '--json'], testEnv);
+    assert.equal(recStatus.code, 0);
+    const recRow = recStatus.json.peers.find((p: any) => p.launchId === recLaunchId);
+    assert.ok(recRow?.id && recRow.id !== recLaunchId, 'status must reconcile conversationId onto instance');
+    assert.equal(recRow.managed, true);
+    assert.equal(existsSync(recClaimPath), false, 'reconciled claim file must be cleaned up');
+    const recStop = await runCliJson(['stop', recRow.id, '--json'], testEnv);
+    assert.equal(recStop.code, 0, recStop.stderr || recStop.stdout);
+
+    // H) Online `wake` rejects mismatched `--cwd` with INVALID_INPUT.
+    const onlineWakeSpawn = await runCliJson(['spawn', '--name', 'wake-online-cwd', '--cwd', wsDir, '--json'], testEnv);
+    assert.equal(onlineWakeSpawn.code, 0);
+    try {
+      const badOnlineWake = await runCliJson(
+        ['wake', onlineWakeSpawn.json.peer.id, '--cwd', otherWsDir, '--json'],
+        testEnv,
+      );
+      assert.notEqual(badOnlineWake.code, 0);
+      assert.equal(badOnlineWake.json?.error?.code, 'INVALID_INPUT');
+    } finally {
+      await runCliJson(['stop', '--all', '--json'], testEnv);
+    }
+
+    // I) No `PI_COMMS_AGY_*` leak into direct `pi-comms-agy` or unnamed `wake` runs, and foreign launch-claims stay intact.
+    const foreignLaunchId = randomUUID();
+    const foreignClaimPath = join(brokerDir, 'agy-state', 'launch-claims', `${foreignLaunchId}.json`);
+    mkdirSync(join(brokerDir, 'agy-state', 'launch-claims'), { recursive: true });
+    writeFileSync(
+      foreignClaimPath,
+      JSON.stringify({ launchId: foreignLaunchId, conversationId: randomUUID(), claimedAt: new Date().toISOString() }),
+      'utf8',
+    );
+    try {
+      await execFileAsync(process.execPath, ['--import', tsxLoader, srcCliPath, '-i', 'hello'], {
+        env: {
+          ...testEnv,
+          PC_FAKE_AGY_EXIT_IMMEDIATELY: '1',
+          PI_COMMS_AGY_LAUNCH_ID: foreignLaunchId,
+          PI_COMMS_AGY_NAME: 'leaked-parent-name',
+        },
+        encoding: 'utf8',
+      });
+      const directInvocations = readFileSync(invocationsFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l));
+      const directInv = directInvocations[directInvocations.length - 1];
+      assert.equal(directInv.launchId, null);
+      assert.equal(directInv.name, null);
+      assert.equal(existsSync(foreignClaimPath), true, 'direct launch exit must never unlink a foreign launch claim');
+    } finally {
+      rmSync(foreignClaimPath, { force: true });
+    }
+
+    const unnamedWakeId = randomUUID();
+    new PeerRegistry(join(brokerDir, 'agy-state')).upsert(unnamedWakeId, {
+      enabled: true,
+      cwd: wsDir,
+    });
+    const unnamedWake = await runCliJson(['wake', unnamedWakeId, '--json'], {
+      ...testEnv,
+      PI_COMMS_AGY_NAME: 'leaked-wake-name',
+    });
+    assert.equal(unnamedWake.code, 0, unnamedWake.stderr || unnamedWake.stdout);
+    const wakeInvocations = readFileSync(invocationsFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(wakeInvocations[wakeInvocations.length - 1].name, null);
+    await runCliJson(['stop', '--all', '--json'], testEnv);
+
+    // J) Case-insensitive env helpers and path-traversal containment on instances / launch-claims.
+    const mergedEnv = cleanSubprocessEnv(
+      { pi_comms_agy_name: 'old', Pi_Comms_Agy_Launch_Id: foreignLaunchId, KEEP_VAR: 'ok' },
+      { PI_COMMS_AGY_NAME: 'new' },
+    );
+    assert.equal('pi_comms_agy_name' in mergedEnv, false);
+    assert.equal(mergedEnv.PI_COMMS_AGY_NAME, 'new');
+    assert.equal(mergedEnv.KEEP_VAR, 'ok');
+    deleteEnvKeys(mergedEnv, ['PI_COMMS_AGY_LAUNCH_ID', 'PI_COMMS_AGY_NAME']);
+    assert.equal('Pi_Comms_Agy_Launch_Id' in mergedEnv, false);
+    assert.equal('PI_COMMS_AGY_NAME' in mergedEnv, false);
+
+    const agyStateDir = join(brokerDir, 'agy-state');
+    const victimPeerPath = join(agyStateDir, 'peers', 'victim.json');
+    const evilInstPath = join(agyStateDir, 'instances', 'evil.json');
+    mkdirSync(join(agyStateDir, 'peers'), { recursive: true });
+    mkdirSync(join(agyStateDir, 'instances'), { recursive: true });
+    writeFileSync(victimPeerPath, '{"keep":true}\n', 'utf8');
+    writeFileSync(
+      evilInstPath,
+      JSON.stringify({
+        launchId: '../peers/victim',
+        cwd: wsDir,
+        startedAt: '2020-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    );
+    try {
+      assert.equal(
+        readManagedInstances(agyStateDir).some((r) => r.launchId.includes('victim')),
+        false,
+      );
+      pruneStaleInstances(agyStateDir);
+      assert.equal(existsSync(victimPeerPath), true, 'path traversal launchId must never unlink outside instances/');
+    } finally {
+      rmSync(victimPeerPath, { force: true });
+      rmSync(evilInstPath, { force: true });
     }
   } finally {
     await piClient.disconnect();

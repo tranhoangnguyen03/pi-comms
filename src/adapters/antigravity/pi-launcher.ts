@@ -18,7 +18,6 @@ import { Type, type Static } from 'typebox';
 import { validate } from '../../core/schema.ts';
 import { getAgentDirPath } from '../../transport/broker/paths.ts';
 import { IntercomClient } from '../../transport/broker/client.ts';
-import { normalizeCwd } from '../../transport/cwd.ts';
 import { connect } from '../../transport/start.ts';
 import type { SessionInfo } from '../../transport/types.ts';
 import {
@@ -35,7 +34,7 @@ import {
   withLaunchLock,
   type PidCheckState,
 } from './launcher.ts';
-import { cleanSubprocessEnv } from './ls.ts';
+import { cleanSubprocessEnv, deleteEnvKeys } from './ls.ts';
 import {
   ensurePrivateDir,
   formatWinCmdCommandLine,
@@ -353,6 +352,10 @@ function findPiSessionFile(
   return null;
 }
 
+function isSafeLaunchId(launchId: string): boolean {
+  return Boolean(launchId) && !/[\\/]/.test(launchId) && launchId !== '.' && launchId !== '..' && !launchId.includes('..');
+}
+
 function getPiInstanceFilePath(stateDir: string, launchId: string): string {
   return join(stateDir, 'pi-instances', `${launchId}.json`);
 }
@@ -395,7 +398,9 @@ function safeUnlinkUnderDir(rootDir: string, targetPath: string | undefined): vo
 }
 
 function cleanupPiInstanceFiles(stateDir: string, rec: ManagedPiInstanceRecord): void {
-  rmSync(getPiInstanceFilePath(stateDir, rec.launchId), { force: true });
+  if (isSafeLaunchId(rec.launchId)) {
+    safeUnlinkUnderDir(join(stateDir, 'pi-instances'), getPiInstanceFilePath(stateDir, rec.launchId));
+  }
   safeUnlinkUnderDir(join(stateDir, 'pi-launchers'), rec.launcherScriptPath);
   safeUnlinkUnderDir(join(stateDir, 'pi-launchers'), rec.pidFilePath);
 }
@@ -412,10 +417,13 @@ function readManagedPiInstances(stateDir: string): ManagedPiInstanceRecord[] {
   const records: ManagedPiInstanceRecord[] = [];
   for (const file of files) {
     if (!file.endsWith('.json') || file.includes('.tmp.')) continue;
+    const expectedLaunchId = file.slice(0, -'.json'.length);
     const parsed = readJsonSafe<Partial<ManagedPiInstanceRecord>>(join(dir, file));
     if (
       parsed &&
       typeof parsed.launchId === 'string' &&
+      isSafeLaunchId(parsed.launchId) &&
+      parsed.launchId === expectedLaunchId &&
       typeof parsed.sessionId === 'string' &&
       typeof parsed.cwd === 'string' &&
       typeof parsed.startedAt === 'string'
@@ -785,6 +793,13 @@ async function launchPiTerminalWindow(opts: {
   const cleanEnv = cleanSubprocessEnv(opts.env, {
     PI_COMMS_BROKER_DIR: opts.intercomDir,
   });
+  deleteEnvKeys(cleanEnv, [
+    'PI_COMMS_AGY_LAUNCH_ID',
+    'PI_COMMS_AGY_NAME',
+    'PI_COMMS_AGY_INSTANCE_FILE',
+    'PI_COMMS_AGY_SETTINGS_FILE',
+    'PI_COMMS_AGY_SETTINGS_JSON',
+  ]);
 
   if (process.platform === 'win32') {
     const isJsBin = /\.(?:mjs|js|cjs)$/i.test(opts.piBin);
@@ -795,6 +810,8 @@ async function launchPiTerminalWindow(opts: {
       `Set-Location -LiteralPath ${psSingleQuote(resolvedCwd)} -ErrorAction Stop`,
       ...(pathPrefix ? [`$env:PATH = ${psSingleQuote(pathPrefix)} + ';' + $env:PATH`] : []),
       `$env:PI_COMMS_BROKER_DIR = ${psSingleQuote(opts.intercomDir)}`,
+      'Remove-Item Env:PI_COMMS_AGY_LAUNCH_ID -ErrorAction SilentlyContinue',
+      'Remove-Item Env:PI_COMMS_AGY_NAME -ErrorAction SilentlyContinue',
     ];
     for (const key of [
       'USERPROFILE',
@@ -824,6 +841,7 @@ async function launchPiTerminalWindow(opts: {
     const envExports: string[] = [
       ...(pathPrefix ? [`export PATH=${shellSingleQuote(pathPrefix)}:"$PATH"`] : []),
       `export PI_COMMS_BROKER_DIR=${shellSingleQuote(opts.intercomDir)}`,
+      'unset PI_COMMS_AGY_LAUNCH_ID PI_COMMS_AGY_NAME',
     ];
     for (const key of ['HOME', 'PI_CODING_AGENT_DIR', 'PI_CODING_AGENT_SESSION_DIR'] as const) {
       const val = cleanEnv[key]?.trim();
@@ -1173,24 +1191,26 @@ async function runWakeLocked(
   if (!chosen) {
     throw new Error(`PEER_NOT_FOUND: no saved or online Pi peer matching "${target}".`);
   }
+  const saved = state.savedPeers.find((p) => p.sessionId === chosen.id);
+  const existingCwd = chosen.cwd || saved?.cwd;
+  if (rawInput.cwd?.trim() && existingCwd) {
+    const requestedCwd = validateWorkspaceCwd(rawInput.cwd.trim());
+    if (!pathsEqual(realpathOrResolve(requestedCwd), realpathOrResolve(existingCwd))) {
+      const wsLabel = chosen.status === 'online' ? 'workspace' : 'saved workspace';
+      throw new Error(
+        `INVALID_INPUT: action "wake" must target Pi peer "${chosen.name || chosen.id}" in its ${wsLabel} (${existingCwd}); omit "cwd" or use "spawn" to start a new peer in ${requestedCwd}.`,
+      );
+    }
+  }
   if (chosen.status === 'online') {
     return { ok: true, action: 'already_online', peer: chosen };
   }
 
-  const saved = state.savedPeers.find((p) => p.sessionId === chosen.id);
   if (!saved) {
     throw new Error(`PEER_NOT_FOUND: no saved offline Pi peer matching "${target}".`);
   }
 
   const targetCwd = validateWorkspaceCwd(saved.cwd);
-  if (rawInput.cwd?.trim()) {
-    const requestedCwd = validateWorkspaceCwd(rawInput.cwd.trim());
-    if (!pathsEqual(realpathOrResolve(requestedCwd), realpathOrResolve(targetCwd))) {
-      throw new Error(
-        `INVALID_INPUT: action "wake" must reopen saved Pi peer "${saved.name || saved.sessionId}" in its saved workspace (${targetCwd}); omit "cwd" or pass spawn with fresh: true.`,
-      );
-    }
-  }
 
   const resolvedModel = rawInput.model?.trim() || saved.model;
   const transcriptPath = findPiSessionFile(saved.sessionId, targetCwd, env, saved.transcriptPath);
@@ -1380,9 +1400,9 @@ export async function managePiPeer(
       }
 
       const targetCwd = validateWorkspaceCwd(rawInput.cwd?.trim() || opts.defaultCwd);
-      const canonicalTargetCwd = normalizeCwd(targetCwd);
+      const canonicalTargetCwd = realpathOrResolve(targetCwd);
       const sameCwdSaved = state.savedPeers.filter((p) =>
-        pathsEqual(normalizeCwd(p.cwd), canonicalTargetCwd),
+        pathsEqual(realpathOrResolve(p.cwd), canonicalTargetCwd),
       );
       const targetName =
         rawInput.name?.trim() ||
@@ -1393,7 +1413,7 @@ export async function managePiPeer(
           s.name === targetName &&
           !s.name?.startsWith('pi-comms-ctl-') &&
           Boolean(s.cwd) &&
-          pathsEqual(normalizeCwd(s.cwd!), canonicalTargetCwd),
+          pathsEqual(realpathOrResolve(s.cwd!), canonicalTargetCwd),
       );
       if (!rawInput.fresh && existingMatches.length > 1) {
         throw new Error(

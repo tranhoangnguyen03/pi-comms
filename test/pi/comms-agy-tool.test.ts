@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import net from 'node:net';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -17,7 +18,15 @@ import {
 import { Check } from 'typebox/value';
 import { AgyManageInput, formatAgyManageResult, validateAgyManageInput } from '../../src/adapters/pi/agy-bridge.ts';
 import { IntercomClient } from '../../src/transport/broker/client.ts';
+import { createMessageReader, writeMessage } from '../../src/transport/broker/framing.ts';
+import {
+  getBrokerSocketPath,
+  INTERCOM_PROTOCOL_NAME,
+  INTERCOM_PROTOCOL_VERSION,
+} from '../../src/transport/broker/paths.ts';
+import { INTERCOM_PACKAGE_VERSION } from '../../src/transport/broker/runtime-claim.ts';
 import { connect } from '../../src/transport/start.ts';
+import { DURABLE_MAILBOX_FEATURE, PAIR_APPROVAL_FEATURE } from '../../src/transport/types.ts';
 
 const repoRoot = resolve(import.meta.dirname, '../..');
 const extensionPath = process.env.PI_COMMS_TEST_EXTENSION ?? join(repoRoot, 'dist/extension.js');
@@ -247,6 +256,7 @@ if (cmd === 'wake' && args.some((a) => a === '--target=slow')) {
 test('comms_agy auto-approves strictly brand-new spawned AGY peers against real broker and never wake or already_online', async (t) => {
   const spawnAgyId = randomUUID();
   const existingAgyId = randomUUID();
+  const upgradeAgyId = randomUUID();
   const brokerUrl = pathToFileURL(join(repoRoot, 'dist/transport/broker/broker.js'));
   const fakeCli2Path = join(root, 'fake-agy-cli-real.mjs');
 
@@ -261,6 +271,14 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
     pluginState: 'present',
     permissionMode: 'autonomous',
     peer: { id: ${JSON.stringify(spawnAgyId)}, name: 'auto-agy', cwd: process.cwd(), status: 'online', managed: true },
+  }));
+} else if (cmd === 'spawn' && args.some((a) => a === '--name=upgrade-agy')) {
+  console.log(JSON.stringify({
+    ok: true,
+    action: 'spawned',
+    pluginState: 'present',
+    permissionMode: 'autonomous',
+    peer: { id: ${JSON.stringify(upgradeAgyId)}, name: 'upgrade-agy', cwd: process.cwd(), status: 'online', managed: true },
   }));
 } else if (cmd === 'wake' && args.some((a) => a === '--target=existing-agy')) {
   console.log(JSON.stringify({
@@ -287,6 +305,7 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
 
   const spawnAgyClient = new IntercomClient();
   const existingAgyClient = new IntercomClient();
+  const upgradeAgyClient = new IntercomClient();
   await connect(
     spawnAgyId,
     {
@@ -317,6 +336,22 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
       durableMailboxV1: true,
     },
     existingAgyClient,
+    brokerUrl,
+  );
+  await connect(
+    upgradeAgyId,
+    {
+      name: 'upgrade-agy',
+      cwd: sessionWorkDir,
+      model: 'antigravity',
+      pid: process.pid,
+      startedAt: Date.now(),
+      lastActivity: Date.now(),
+      runtimeId: randomUUID(),
+      pairConsentV1: true,
+      durableMailboxV1: true,
+    },
+    upgradeAgyClient,
     brokerUrl,
   );
 
@@ -361,6 +396,7 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
   t.after(async () => {
     await spawnAgyClient.disconnect().catch(() => {});
     await existingAgyClient.disconnect().catch(() => {});
+    await upgradeAgyClient.disconnect().catch(() => {});
     await runtime2.session.abort().catch(() => {});
     await runtime2.dispose().catch(() => {});
   });
@@ -368,10 +404,13 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
   const runner2 = runtime2.session.extensionRunner!;
   const agyDef = runner2.getToolDefinition('comms_agy')!;
   const msgDef = runner2.getToolDefinition('comms_message')!;
+  const peersDef = runner2.getToolDefinition('comms_peers')!;
   const execAgy = async (input: unknown) =>
     agyDef.execute(randomUUID(), input, undefined, undefined, runner2.createToolContext(randomUUID()));
   const execMsg = async (input: unknown) =>
     msgDef.execute(randomUUID(), input, undefined, undefined, runner2.createToolContext(randomUUID()));
+  const execPeers = async (input: unknown) =>
+    peersDef.execute(randomUUID(), input, undefined, undefined, runner2.createToolContext(randomUUID()));
 
   const spawnRes: any = await execAgy({ action: 'spawn', name: 'auto-agy' });
   assert.equal(spawnRes.details.ok, true);
@@ -433,4 +472,277 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
     peer: { id: spawnAgyId, name: 'auto-agy', cwd: sessionWorkDir, status: 'online' },
   });
   assert.match(dupWarn, /another online peer also uses "auto-agy"; address this peer by UUID/);
+
+  // Session-only pre-approval upgrades to remembered on fresh `comms_agy` spawn.
+  await upgradeAgyClient.decidePair(selfId, 'session', 'Temp session pre-approval');
+  const waitDeadline = Date.now() + 3000;
+  let sawSessionApproval = false;
+  while (Date.now() < waitDeadline) {
+    const knownRes: any = await execPeers({ view: 'known' });
+    if (knownRes.details?.data?.items?.some((p: any) => p.id === upgradeAgyId)) {
+      sawSessionApproval = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  assert.equal(sawSessionApproval, true, 'runtime2 must observe session-only approval before spawn');
+
+  const upgradeSpawnRes: any = await execAgy({ action: 'spawn', name: 'upgrade-agy' });
+  assert.equal(upgradeSpawnRes.details.ok, true);
+  assert.equal(upgradeSpawnRes.details.data.action, 'spawned');
+  assert.equal(upgradeSpawnRes.details.data.autoApproved, true);
+  const approvalsUpgraded = JSON.parse(readFileSync(join(root, 'comms', 'pair-approvals.json'), 'utf8')) as {
+    pairs: Array<{ a: string; b: string; context?: string }>;
+  };
+  assert.ok(
+    approvalsUpgraded.pairs.some(
+      (p) =>
+        ((p.a === selfId && p.b === upgradeAgyId) || (p.b === selfId && p.a === upgradeAgyId)) &&
+        p.context === 'Auto-approved spawned Antigravity peer',
+    ),
+    'session-only approval must upgrade to remembered on fresh comms_agy spawn',
+  );
+
+  // `formatAgyManageResult` renders accurate headless (!hasUI) and recovery-hold guidance.
+  const headlessText = formatAgyManageResult(
+    {
+      action: 'woken',
+      peer: { id: existingAgyId, name: 'existing-agy', cwd: sessionWorkDir, status: 'online' },
+    },
+    undefined,
+    { hasUI: false },
+  );
+  assert.doesNotMatch(headlessText, /first contact will ask/i);
+  assert.match(headlessText, /headless Pi session/i);
+  assert.match(headlessText, /\/pi-comms:comms-approve/);
+
+  const heldSpawnText = formatAgyManageResult(
+    {
+      action: 'spawned',
+      autoApproved: false,
+      autoApproveError: 'RECOVERY_BLOCKED: corrupt log',
+      peer: { id: spawnAgyId, name: 'auto-agy', cwd: sessionWorkDir, status: 'online' },
+    },
+    undefined,
+    { hasUI: false, holdReason: 'corrupt log' },
+  );
+  assert.match(heldSpawnText, /RECOVERY_BLOCKED: corrupt log/);
+  assert.match(heldSpawnText, /Sending is blocked until the session recovery hold is resolved/);
+  assert.doesNotMatch(heldSpawnText, /first contact will ask/i);
+});
+
+test('submitPairDecision refuses to mutate a newly switched Pi session when ensureConnection resolves across session switch', async () => {
+  const raceRoot = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'pc-race-'));
+  const raceBrokerDir = join(raceRoot, 'comms');
+  const raceWs = join(raceRoot, 'ws');
+  const raceCliPath = join(raceRoot, 'fake-race-agy.mjs');
+  mkdirSync(raceBrokerDir, { recursive: true, mode: 0o700 });
+  mkdirSync(raceWs, { recursive: true });
+  const spawnedChildId = randomUUID();
+  writeFileSync(
+    raceCliPath,
+    `console.log(JSON.stringify({
+  ok: true,
+  action: 'spawned',
+  pluginState: 'present',
+  permissionMode: 'autonomous',
+  peer: { id: ${JSON.stringify(spawnedChildId)}, name: 'race-child', cwd: process.cwd(), status: 'online', managed: true },
+}));
+`,
+    'utf8',
+  );
+
+  const prevAgent = process.env.PI_CODING_AGENT_DIR;
+  const prevBroker = process.env.PI_COMMS_BROKER_DIR;
+  const prevCli = process.env.PI_COMMS_AGY_CLI_OVERRIDE;
+  process.env.PI_CODING_AGENT_DIR = raceRoot;
+  process.env.PI_COMMS_BROKER_DIR = raceBrokerDir;
+  process.env.PI_COMMS_AGY_CLI_OVERRIDE = raceCliPath;
+
+  const raceEnv = { ...process.env, PI_CODING_AGENT_DIR: raceRoot, PI_COMMS_BROKER_DIR: raceBrokerDir };
+  const socketPath = getBrokerSocketPath(process.platform, raceRoot, raceEnv);
+
+  const socketsBySession = new Map<string, net.Socket>();
+  const decidePairCalls: Array<{ sessionId: string | null; peerId: string; mode: string; context: string }> = [];
+  let holdSessionId: string | null = null;
+  let heldPairList: { socket: net.Socket; requestId: string } | null = null;
+  let notifyHeld: (() => void) | null = null;
+
+  const server = net.createServer((socket) => {
+    let boundSessionId: string | null = null;
+    const reader = createMessageReader(
+      (raw: any) => {
+        if (raw.type === 'health') {
+          writeMessage(socket, {
+            type: 'health_ok',
+            requestId: raw.requestId,
+            protocol: INTERCOM_PROTOCOL_NAME,
+            version: INTERCOM_PROTOCOL_VERSION,
+            packageVersion: INTERCOM_PACKAGE_VERSION,
+            pid: process.pid,
+            startedAt: Date.now(),
+          });
+          return;
+        }
+        if (raw.type === 'register') {
+          boundSessionId = typeof raw.sessionId === 'string' ? raw.sessionId : randomUUID();
+          socketsBySession.set(boundSessionId, socket);
+          writeMessage(socket, {
+            type: 'registered',
+            sessionId: boundSessionId,
+            features: [PAIR_APPROVAL_FEATURE, DURABLE_MAILBOX_FEATURE],
+            packageVersion: INTERCOM_PACKAGE_VERSION,
+            pid: process.pid,
+            startedAt: Date.now(),
+          });
+          return;
+        }
+        if (raw.type === 'pair_list') {
+          if (boundSessionId && boundSessionId === holdSessionId) {
+            heldPairList = { socket, requestId: raw.requestId };
+            notifyHeld?.();
+            notifyHeld = null;
+            return;
+          }
+          writeMessage(socket, { type: 'pair_list_result', requestId: raw.requestId, items: [] });
+          return;
+        }
+        if (raw.type === 'pair_decide') {
+          decidePairCalls.push({
+            sessionId: boundSessionId,
+            peerId: raw.peerId,
+            mode: raw.mode,
+            context: raw.context,
+          });
+          writeMessage(socket, {
+            type: 'pair_decision_result',
+            requestId: raw.requestId,
+            status: { peer: raw.peerId, mode: raw.mode, revision: 1, context: raw.context },
+          });
+          return;
+        }
+        if (raw.type === 'list') {
+          writeMessage(socket, { type: 'sessions', requestId: raw.requestId, sessions: [] });
+          return;
+        }
+        if (raw.type === 'unregister' && boundSessionId) {
+          socketsBySession.delete(boundSessionId);
+        }
+      },
+      () => socket.destroy(),
+    );
+    socket.on('data', reader);
+    socket.on('close', () => {
+      if (boundSessionId && socketsBySession.get(boundSessionId) === socket) {
+        socketsBySession.delete(boundSessionId);
+      }
+    });
+  });
+
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(socketPath, () => resolveListen());
+  });
+
+  let raceRuntime: Awaited<ReturnType<typeof createAgentSessionRuntime>> | undefined;
+  try {
+    const fauxRace = fauxProvider({ provider: 'comms-agy-race-fixture' });
+    fauxRace.setResponses([async () => fauxAssistantMessage('ok')]);
+    const modelsRace = await ModelRuntime.create({
+      authPath: join(raceRoot, 'auth.json'),
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+    modelsRace.registerNativeProvider(fauxRace.provider);
+
+    const raceManager = SessionManager.create(raceWs, join(raceRoot, 'sessions'));
+    const raceFactory = async ({ cwd, agentDir, sessionManager, sessionStartEvent }: any) => {
+      const services = await createAgentSessionServices({
+        cwd,
+        agentDir,
+        modelRuntime: modelsRace,
+        settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
+        resourceLoaderOptions: {
+          noExtensions: true,
+          noSkills: true,
+          noPromptTemplates: true,
+          noThemes: true,
+          noContextFiles: true,
+          additionalExtensionPaths: [extensionPath],
+        },
+      });
+      const created = await createAgentSessionFromServices({
+        services,
+        sessionManager,
+        sessionStartEvent,
+        model: fauxRace.getModel(),
+        noTools: 'builtin',
+      });
+      return { ...created, services, diagnostics: [] };
+    };
+
+    raceRuntime = await createAgentSessionRuntime(raceFactory, {
+      cwd: raceWs,
+      agentDir: raceRoot,
+      sessionManager: raceManager,
+    });
+    await raceRuntime.session.bindExtensions({ mode: 'print' });
+
+    const sessionAId = raceRuntime.session.sessionId;
+    const raceRunner = raceRuntime.session.extensionRunner!;
+    const raceAgyDef = raceRunner.getToolDefinition('comms_agy')!;
+
+    // Wait for session A's initial socket, then drop it while holding its reconnect `pair_list`.
+    const deadlineSock = Date.now() + 3000;
+    while (!socketsBySession.get(sessionAId) && Date.now() < deadlineSock) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const sockA = socketsBySession.get(sessionAId);
+    assert.ok(sockA, 'session A must connect to mock broker');
+
+    holdSessionId = sessionAId;
+    const pairListHeldPromise = new Promise<void>((resolveHeld) => {
+      notifyHeld = resolveHeld;
+    });
+    sockA.destroy();
+    await new Promise((r) => setTimeout(r, 50));
+
+    const spawnPromise = raceAgyDef.execute(
+      randomUUID(),
+      { action: 'spawn', name: 'race-child' },
+      undefined,
+      undefined,
+      raceRunner.createToolContext(randomUUID()),
+    );
+    await pairListHeldPromise;
+    assert.ok(heldPairList, 'session A reconnect must reach pair_list');
+
+    // Switch to session B while A's ensureConnection is suspended on pair_list.
+    await raceRuntime.newSession();
+    const sessionBId = raceRuntime.session.sessionId;
+    assert.notEqual(sessionBId, sessionAId);
+
+    // Unblock A's held pair_list so A's ensureConnection() resolves after B took over `client`.
+    const held: { socket: net.Socket; requestId: string } = heldPairList;
+    writeMessage(held.socket, { type: 'pair_list_result', requestId: held.requestId, items: [] });
+
+    const raceRes: any = await spawnPromise;
+    assert.equal(raceRes.details.ok, false);
+    assert.equal(raceRes.details.error.code, 'CONTACT_CANCELLED');
+    assert.equal(decidePairCalls.length, 0, 'stale session A spawn must never decide_pair via session B client');
+  } finally {
+    await raceRuntime?.session.abort().catch(() => {});
+    await raceRuntime?.dispose().catch(() => {});
+    for (const s of socketsBySession.values()) {
+      s.destroy();
+    }
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgent;
+    if (prevBroker === undefined) delete process.env.PI_COMMS_BROKER_DIR;
+    else process.env.PI_COMMS_BROKER_DIR = prevBroker;
+    if (prevCli === undefined) delete process.env.PI_COMMS_AGY_CLI_OVERRIDE;
+    else process.env.PI_COMMS_AGY_CLI_OVERRIDE = prevCli;
+    rmSync(raceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 });

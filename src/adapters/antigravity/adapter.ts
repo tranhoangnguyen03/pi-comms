@@ -45,7 +45,7 @@ import {
   type ConversationMetadata,
   type LiveCreds,
 } from './ls.ts';
-import { resolveAgyBin, resolveAgyStateDir, resolveBrokerEntryUrl } from './paths.ts';
+import { isWithinDir, resolveAgyBin, resolveAgyStateDir, resolveBrokerEntryUrl } from './paths.ts';
 import { formatPiManageResult, managePiPeer, validatePiManageInput } from './pi-launcher.ts';
 import { AgySessionStore, PeerRegistry, assertConversationId, writeAtomicPrivateJson } from './store.ts';
 
@@ -403,6 +403,18 @@ export class AgyCommsAdapter {
       ...(lsTitle ? { lsTitle } : {}),
       cwd: this.defaultCwd,
     });
+    if (envLaunchId && isValidUuid(envLaunchId) && isBrandNewConv && !this.claimedLaunchIds.has(envLaunchId)) {
+      const claimsRoot = join(this.stateDir, 'launch-claims');
+      const claimPath = join(claimsRoot, `${envLaunchId}.json`);
+      if (isWithinDir(claimsRoot, claimPath) && !existsSync(claimPath)) {
+        writeAtomicPrivateJson(claimPath, {
+          launchId: envLaunchId,
+          conversationId: convId,
+          claimedAt: new Date().toISOString(),
+        });
+      }
+      this.claimedLaunchIds.add(envLaunchId);
+    }
 
     await this.ensureConnection();
     if (this.stopped || this.boundConvId !== convId || this.liveCreds !== boundCreds) {
@@ -411,17 +423,6 @@ export class AgyCommsAdapter {
     if (this.client?.isConnected() && title) {
       this.client.updatePresence({ name: title, status: this.busy ? 'working' : 'idle' });
       this.lastPresenceAt = Date.now();
-    }
-    if (envLaunchId && isValidUuid(envLaunchId) && isBrandNewConv && !this.claimedLaunchIds.has(envLaunchId)) {
-      const claimPath = join(this.stateDir, 'launch-claims', `${envLaunchId}.json`);
-      if (!existsSync(claimPath)) {
-        writeAtomicPrivateJson(claimPath, {
-          launchId: envLaunchId,
-          conversationId: convId,
-          claimedAt: new Date().toISOString(),
-        });
-      }
-      this.claimedLaunchIds.add(envLaunchId);
     }
     this.startMaintenanceTimer();
 
@@ -1993,7 +1994,7 @@ export class AgyCommsAdapter {
         env: process.env,
         agyRegistry: this.registry,
         ...(activeClient
-          ? { listOnlineSessions: () => activeClient.listSessions().then((all) => all.filter((s) => s.id !== convId)) }
+          ? { listOnlineSessions: () => activeClient.listSessions() }
           : {}),
       });
       if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
@@ -2003,7 +2004,7 @@ export class AgyCommsAdapter {
         const peerId = res.peer.id;
         const peerName = res.peer.name ?? this.displayName(peerId);
         if (peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
-        if (!owner.isApproved(peerId)) {
+        if (!owner.approval(peerId)?.remembered) {
           try {
             await this.ensureConnection();
             if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {

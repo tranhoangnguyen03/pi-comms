@@ -167,16 +167,26 @@ export default function comms(pi: ExtensionAPI) {
       if (choice !== CONTACT_SESSION && choice !== CONTACT_REMEMBER) { declined.add(id); throw new Error('CONTACT_NOT_APPROVED'); }
       const mode = choice === CONTACT_REMEMBER ? 'remembered' : 'session';
       // The broker commits one unordered A-B approval before either side uses it.
-      const state = await submitPairDecision(id, mode, work.trim().slice(0, 300));
+      const state = await submitPairDecision(id, mode, work.trim().slice(0, 300), current);
       current.syncPairStatus(state, label);
       declined.delete(id);
       context.ui.notify(`Contact with ${label} allowed${mode === 'remembered' ? ' and remembered for this pair' : ' for this session'}.`, 'info');
     }, signal ? AbortSignal.any([signal, stop.signal]) : stop.signal);
   }
-  async function submitPairDecision(peer: string, mode: 'session' | 'remembered' | 'none', work: string) {
+  async function submitPairDecision(
+    peer: string,
+    mode: 'session' | 'remembered' | 'none',
+    work: string,
+    expectedOwner: Runtime | undefined = runtime,
+  ) {
+    if (stopped || !expectedOwner || runtime !== expectedOwner) throw new Error('CONTACT_CANCELLED');
     await ensureConnection();
+    if (stopped || runtime !== expectedOwner || !client || client.sessionId !== expectedOwner.self) {
+      throw new Error('CONTACT_CANCELLED');
+    }
+    const activeClient = client;
     localPairDecisions.add(peer);
-    try { return await client!.decidePair(peer, mode, work); }
+    try { return await activeClient.decidePair(peer, mode, work); }
     finally { localPairDecisions.delete(peer); }
   }
   function cancelContact(id: string) { contactStops.get(id)?.abort(); contactStops.set(id, new AbortController()); }
@@ -616,7 +626,7 @@ export default function comms(pi: ExtensionAPI) {
           if (action === 'revoke') {
             if (await commandCtx.ui.confirm('End this contact?', 'Stops both sessions from sending new messages to each other until someone approves again. Past messages remain readable.', { signal })) {
               if (signal.aborted || runtime !== current) throw new Error('CONTACT_CANCELLED');
-              const pair = await submitPairDecision(selected, 'none', '');
+              const pair = await submitPairDecision(selected, 'none', '', current);
               current.syncPairStatus(pair, name(selected));
               endAsks('revoked', selected); cancelContact(selected);
               declined.add(selected); prompted.add(selected); status();
@@ -637,7 +647,7 @@ export default function comms(pi: ExtensionAPI) {
             explicitApprovalTitle(selected, peer.name, collaboration.trim()), CONTACT_GRANT_CHOICES, { signal });
           if (signal.aborted || runtime !== current || stopped) throw new Error('CONTACT_CANCELLED');
           if (choice !== CONTACT_SESSION && choice !== CONTACT_REMEMBER) return;
-          const pair = await submitPairDecision(selected, choice === CONTACT_REMEMBER ? 'remembered' : 'session', collaboration.trim().slice(0, 300));
+          const pair = await submitPairDecision(selected, choice === CONTACT_REMEMBER ? 'remembered' : 'session', collaboration.trim().slice(0, 300), current);
           current.syncPairStatus(pair, peer.name);
           declined.delete(selected);
           commandCtx.ui.notify(choice === CONTACT_REMEMBER ? 'Contact allowed and remembered for both sessions.' : 'Contact allowed for this session.', 'info');
@@ -867,7 +877,7 @@ export default function comms(pi: ExtensionAPI) {
           peerId &&
           UUID_RE.test(peerId) &&
           peerId !== owner.self &&
-          !owner.isApproved(peerId)
+          !owner.approval(peerId)?.remembered
         ) {
           const holdReason = owner.holdReason();
           if (holdReason) {
@@ -879,6 +889,7 @@ export default function comms(pi: ExtensionAPI) {
                 peerId,
                 'remembered',
                 'Auto-approved spawned Antigravity peer',
+                owner,
               );
               if (stopped || runtime !== owner) {
                 throw new Error('CONTACT_CANCELLED');
@@ -910,7 +921,15 @@ export default function comms(pi: ExtensionAPI) {
           }
         }
         const output = result(data);
-        output.content = [{ type: 'text', text: formatAgyManageResult(data, (id) => Boolean(owner?.isApproved(id))) }];
+        output.content = [
+          {
+            type: 'text',
+            text: formatAgyManageResult(data, (id) => Boolean(owner?.isApproved(id)), {
+              hasUI: Boolean(ctx?.hasUI),
+              holdReason: owner?.holdReason() ?? null,
+            }),
+          },
+        ];
         return output;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

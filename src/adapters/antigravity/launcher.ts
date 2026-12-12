@@ -9,6 +9,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -17,9 +18,9 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { IntercomClient } from '../../transport/broker/client.ts';
 import { getAgentDirPath, getBrokerConnectTarget, getIntercomDirPath } from '../../transport/broker/paths.ts';
-import { normalizeCwd } from '../../transport/cwd.ts';
 import { connect } from '../../transport/start.ts';
 import type { SessionInfo } from '../../transport/types.ts';
+import { deleteEnvKeys } from './ls.ts';
 import {
   ensurePrivateDir,
   getEnvPath,
@@ -77,7 +78,6 @@ export interface AgyPeerStatusItem {
 export interface LauncherDeps {
   cliPath: string;
   ensurePluginInstalled: (env?: NodeJS.ProcessEnv) => 'installed' | 'present';
-  resolveResumeTarget?: (query: string | null, agyBin: string) => Promise<string>;
 }
 
 const DEFAULT_WAIT_TIMEOUT_MS = 60_000;
@@ -683,6 +683,19 @@ export function buildTrustedWorkspaceSettingsArg(cwd: string, env: NodeJS.Proces
   return JSON.stringify({ trustedWorkspaces: [...trusted] });
 }
 
+function realpathOrResolve(targetPath: string): string {
+  const resolved = resolve(targetPath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isSafeLaunchId(launchId: string): boolean {
+  return Boolean(launchId) && !/[\\/]/.test(launchId) && launchId !== '.' && launchId !== '..' && !launchId.includes('..');
+}
+
 export function getInstanceFilePath(stateDir: string, launchId: string): string {
   return join(stateDir, 'instances', `${launchId}.json`);
 }
@@ -692,8 +705,10 @@ export function getLaunchClaimPath(stateDir: string, launchId: string): string {
 }
 
 function readLaunchClaim(stateDir: string, launchId: string): string | null {
+  if (!isSafeLaunchId(launchId)) return null;
+  const claimsRoot = join(stateDir, 'launch-claims');
   const claimPath = getLaunchClaimPath(stateDir, launchId);
-  if (!existsSync(claimPath)) return null;
+  if (!isWithinDir(claimsRoot, claimPath) || !existsSync(claimPath)) return null;
   const parsed = readJsonSafe<{ launchId?: unknown; conversationId?: unknown }>(claimPath);
   if (
     parsed &&
@@ -707,17 +722,23 @@ function readLaunchClaim(stateDir: string, launchId: string): string | null {
 }
 
 function reconcileLaunchClaims(stateDir: string, instances: ManagedInstanceRecord[]): void {
+  const instancesRoot = join(stateDir, 'instances');
+  const claimsRoot = join(stateDir, 'launch-claims');
   for (const inst of instances) {
     if (inst.conversationId) continue;
+    if (!isSafeLaunchId(inst.launchId)) continue;
     const claimedId = readLaunchClaim(stateDir, inst.launchId);
     if (!claimedId) continue;
     inst.conversationId = claimedId;
     inst.updatedAt = new Date().toISOString();
     const instPath = getInstanceFilePath(stateDir, inst.launchId);
-    if (existsSync(instPath)) {
+    if (isWithinDir(instancesRoot, instPath) && existsSync(instPath)) {
       writeManagedInstance(instPath, inst);
     }
-    rmSync(getLaunchClaimPath(stateDir, inst.launchId), { force: true });
+    const claimPath = getLaunchClaimPath(stateDir, inst.launchId);
+    if (isWithinDir(claimsRoot, claimPath)) {
+      rmSync(resolve(claimPath), { force: true });
+    }
   }
 }
 
@@ -741,11 +762,23 @@ export function cleanupInstanceFiles(
   rec: ManagedInstanceRecord,
   keepCancel = false,
 ): void {
-  const instanceFile = getInstanceFilePath(stateDir, rec.launchId);
-  rmSync(instanceFile, { force: true });
-  rmSync(getLaunchClaimPath(stateDir, rec.launchId), { force: true });
-  if (!keepCancel) {
-    rmSync(`${instanceFile}.cancel`, { force: true });
+  if (isSafeLaunchId(rec.launchId)) {
+    const instancesRoot = join(stateDir, 'instances');
+    const claimsRoot = join(stateDir, 'launch-claims');
+    const instanceFile = getInstanceFilePath(stateDir, rec.launchId);
+    if (isWithinDir(instancesRoot, instanceFile)) {
+      rmSync(resolve(instanceFile), { force: true });
+      if (!keepCancel) {
+        const cancelFile = `${instanceFile}.cancel`;
+        if (isWithinDir(instancesRoot, cancelFile)) {
+          rmSync(resolve(cancelFile), { force: true });
+        }
+      }
+    }
+    const claimPath = getLaunchClaimPath(stateDir, rec.launchId);
+    if (isWithinDir(claimsRoot, claimPath)) {
+      rmSync(resolve(claimPath), { force: true });
+    }
   }
   safeUnlinkLauncherScript(stateDir, rec.launcherScriptPath);
   safeUnlinkLauncherScript(stateDir, rec.settingsFilePath);
@@ -767,10 +800,13 @@ export function readManagedInstances(stateDir: string): ManagedInstanceRecord[] 
   const records: ManagedInstanceRecord[] = [];
   for (const file of files) {
     if (!file.endsWith('.json') || file.includes('.tmp.')) continue;
+    const expectedLaunchId = file.slice(0, -'.json'.length);
     const parsed = readJsonSafe<Partial<ManagedInstanceRecord>>(join(dir, file));
     if (
       parsed &&
       typeof parsed.launchId === 'string' &&
+      isSafeLaunchId(parsed.launchId) &&
+      parsed.launchId === expectedLaunchId &&
       typeof parsed.cwd === 'string' &&
       typeof parsed.startedAt === 'string'
     ) {
@@ -1277,6 +1313,7 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
       ...(opts.resumeId
         ? ['Remove-Item Env:PI_COMMS_AGY_LAUNCH_ID -ErrorAction SilentlyContinue']
         : [`$env:PI_COMMS_AGY_LAUNCH_ID = ${psSingleQuote(launchId)}`]),
+      ...(!opts.name ? ['Remove-Item Env:PI_COMMS_AGY_NAME -ErrorAction SilentlyContinue'] : []),
       ...(settingsFilePath
         ? [`$env:PI_COMMS_AGY_SETTINGS_FILE = ${psSingleQuote(settingsFilePath)}`]
         : autoSettingsJson
@@ -1303,6 +1340,7 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
       `export PI_COMMS_AGY_BIN=${shellSingleQuote(opts.agyBin)}`,
       `export PI_COMMS_AGY_INSTANCE_FILE=${shellSingleQuote(instanceFile)}`,
       ...(opts.resumeId ? ['unset PI_COMMS_AGY_LAUNCH_ID'] : [`export PI_COMMS_AGY_LAUNCH_ID=${shellSingleQuote(launchId)}`]),
+      ...(!opts.name ? ['unset PI_COMMS_AGY_NAME'] : []),
     ];
     for (const key of ['HOME', 'PI_CODING_AGENT_DIR', 'PI_COMMS_AGY_RUN_DIR'] as const) {
       const val = opts.env[key]?.trim();
@@ -1332,12 +1370,21 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
     startedAt: new Date().toISOString(),
   };
 
+  const terminalEnv: NodeJS.ProcessEnv = { ...opts.env };
+  deleteEnvKeys(terminalEnv, [
+    'PI_COMMS_AGY_LAUNCH_ID',
+    'PI_COMMS_AGY_NAME',
+    'PI_COMMS_AGY_INSTANCE_FILE',
+    'PI_COMMS_AGY_SETTINGS_FILE',
+    'PI_COMMS_AGY_SETTINGS_JSON',
+  ]);
+
   try {
     await openScriptInVisibleTerminal({
       scriptPath: launcherScriptPath,
       title,
       cwd: resolvedCwd,
-      env: opts.env,
+      env: terminalEnv,
       terminalOverride: opts.env.PI_COMMS_AGY_TERMINAL,
       overrideEnvName: 'PI_COMMS_AGY_TERMINAL',
       onBeforeLaunch: (terminalLabel) => {
@@ -1747,7 +1794,7 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
   const stateDir = resolveAgyStateDir(env);
   const brokerEntryUrl = resolveBrokerEntryUrl(import.meta.url);
   const spawnCwd = validateWorkspaceCwd(opts.cwd ?? process.cwd());
-  const canonicalSpawnCwd = normalizeCwd(spawnCwd);
+  const canonicalSpawnCwd = realpathOrResolve(spawnCwd);
 
   const payload = await withLaunchLock(join(stateDir, 'agy-launch.lock'), async () => {
     const managedInstances = pruneStaleInstances(stateDir);
@@ -1758,13 +1805,13 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
     const savedById = new Map(savedPeers.map((p) => [p.conversationId, p]));
     const onlineAgySessions = onlineSessions.filter((s) => isAgySession(s, savedById));
     const sameCwdSaved = savedPeers.filter(
-      (p) => p.enabled && p.cwd && pathsEqual(normalizeCwd(p.cwd), canonicalSpawnCwd),
+      (p) => p.enabled && p.cwd && pathsEqual(realpathOrResolve(p.cwd), canonicalSpawnCwd),
     );
     const label = opts.name ?? pickAutoPeerName(onlineSessions, sameCwdSaved, managedInstances);
 
     if (!opts.fresh) {
       const onlineMatches = onlineAgySessions.filter(
-        (s) => s.name === label && Boolean(s.cwd) && pathsEqual(normalizeCwd(s.cwd!), canonicalSpawnCwd),
+        (s) => s.name === label && Boolean(s.cwd) && pathsEqual(realpathOrResolve(s.cwd!), canonicalSpawnCwd),
       );
       if (onlineMatches.length > 1) {
         throw new Error(
@@ -1786,7 +1833,7 @@ export async function cmdSpawn(argv: string[], deps: LauncherDeps, env: NodeJS.P
       }
 
       const pendingMatches = managedInstances.filter(
-        (m) => !m.conversationId && m.name === label && pathsEqual(normalizeCwd(m.cwd), canonicalSpawnCwd),
+        (m) => !m.conversationId && m.name === label && pathsEqual(realpathOrResolve(m.cwd), canonicalSpawnCwd),
       );
       if (pendingMatches.length > 1) {
         throw new Error(
@@ -1953,18 +2000,19 @@ export async function cmdWake(argv: string[], deps: LauncherDeps, env: NodeJS.Pr
     const targetId = chosen.id;
     const saved = chosen.saved ?? registry.get(targetId);
     const wakeName = saved?.name ?? chosen.name;
+    const existingCwd = chosen.cwd || saved?.cwd;
+    if (opts.cwd?.trim() && existingCwd) {
+      const requestedCwd = validateWorkspaceCwd(opts.cwd);
+      if (!pathsEqual(realpathOrResolve(requestedCwd), realpathOrResolve(existingCwd))) {
+        throw new Error(
+          `INVALID_INPUT: action "wake" must target Antigravity peer "${wakeName || targetId}" in its workspace (${existingCwd}); omit "cwd" or use "spawn" to start a new peer in ${requestedCwd}.`,
+        );
+      }
+    }
     let wakeCwd: string;
     if (chosen.status === 'online') {
       wakeCwd = chosen.cwd || saved?.cwd || process.cwd();
     } else if (saved?.cwd) {
-      if (opts.cwd?.trim()) {
-        const requestedCwd = validateWorkspaceCwd(opts.cwd);
-        if (!pathsEqual(normalizeCwd(requestedCwd), normalizeCwd(saved.cwd))) {
-          throw new Error(
-            `INVALID_INPUT: action "wake" must reopen saved Antigravity peer "${wakeName || targetId}" in its saved workspace (${saved.cwd}); omit "cwd" or use "spawn" to start a new peer in ${requestedCwd}.`,
-          );
-        }
-      }
       wakeCwd = validateWorkspaceCwd(saved.cwd);
     } else {
       wakeCwd = validateWorkspaceCwd(opts.cwd ?? process.cwd());

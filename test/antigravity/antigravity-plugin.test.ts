@@ -2575,3 +2575,65 @@ test('AgyCommsAdapter toolPi list/stop works offline after opt-in without spawni
   assert.match(stopOffline.text, /No running managed Pi peers/);
   assert.equal(existsSync(join(isoRoot, 'broker.pid')), false, 'stop all offline must not spawn a broker');
 });
+
+test('launch claim survives initial ensureConnection failure and connects cleanly on retry', async (t) => {
+  const isoRoot = join(shortRunRoot, `lc-fail-${randomUUID().slice(0, 8)}`);
+  const isoState = join(isoRoot, 'agy-state');
+  const isoBrokerModDir = join(isoRoot, 'pkg', 'transport', 'broker');
+  mkdirSync(isoState, { recursive: true, mode: 0o700 });
+  mkdirSync(isoBrokerModDir, { recursive: true });
+  writeFileSync(join(isoRoot, 'pkg', 'VERSION'), '0.5.0\n', 'utf8');
+  const mockBrokerJs = join(isoBrokerModDir, 'broker.js');
+  writeFileSync(mockBrokerJs, 'process.exit(1);\n', 'utf8');
+
+  const convId = randomUUID();
+  const launchId = randomUUID();
+  const prevLaunchId = process.env.PI_COMMS_AGY_LAUNCH_ID;
+  const prevIsoBroker = process.env.PI_COMMS_BROKER_DIR;
+  process.env.PI_COMMS_AGY_LAUNCH_ID = launchId;
+  process.env.PI_COMMS_BROKER_DIR = isoRoot;
+
+  const adapter = new AgyCommsAdapter({
+    stateDir: isoState,
+    brokerUrl: pathToFileURL(mockBrokerJs),
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'retry-peer', runState: 'RUN_STATE_IDLE' }),
+  });
+
+  t.after(async () => {
+    await adapter.stop().catch(() => {});
+    try {
+      const pid = Number(readFileSync(join(isoRoot, 'broker.pid'), 'utf8').trim());
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGTERM');
+    } catch {}
+    if (prevLaunchId === undefined) delete process.env.PI_COMMS_AGY_LAUNCH_ID;
+    else process.env.PI_COMMS_AGY_LAUNCH_ID = prevLaunchId;
+    if (prevIsoBroker === undefined) delete process.env.PI_COMMS_BROKER_DIR;
+    else process.env.PI_COMMS_BROKER_DIR = prevIsoBroker;
+    rmSync(isoRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  await adapter.handleHookEvent({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot });
+  await adapter.handleHookEvent({
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    cwd: repoRoot,
+    explicitConnect: true,
+  });
+
+  await assert.rejects(() =>
+    adapter.receiveLiveCredentials({ conversationId: convId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-lc-retry' }),
+  );
+
+  const claimPath = join(isoState, 'launch-claims', `${launchId}.json`);
+  assert.equal(existsSync(claimPath), true, 'launch claim must be persisted even if first ensureConnection fails');
+  assert.equal(JSON.parse(readFileSync(claimPath, 'utf8')).conversationId, convId);
+  assert.equal(new PeerRegistry(isoState).isEnabled(convId), true);
+
+  // Restore healthy broker entry and retry credentials -> connects cleanly and retains claim for parent.
+  writeFileSync(mockBrokerJs, `import ${JSON.stringify(builtBrokerUrl.href)};\n`, 'utf8');
+  await adapter.receiveLiveCredentials({ conversationId: convId, lsAddress: '127.0.0.1:1', csrfToken: 'tok-lc-retry' });
+  await waitFor(() => adapter.getStatus().connected === true, 5000, 'adapter connected after retry');
+  assert.equal(existsSync(claimPath), true);
+  assert.equal(JSON.parse(readFileSync(claimPath, 'utf8')).conversationId, convId);
+});

@@ -10,6 +10,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -187,6 +188,8 @@ appendFileSync(${JSON.stringify(invocationsFile)}, JSON.stringify({
   sessionId,
   sessionFile: sessionFile ?? null,
   brokerDir: process.env.PI_COMMS_BROKER_DIR ?? null,
+  agyLaunchId: process.env.PI_COMMS_AGY_LAUNCH_ID ?? null,
+  agyName: process.env.PI_COMMS_AGY_NAME ?? null,
   cwd: process.cwd(),
   pid: process.pid,
 }) + '\\n');
@@ -669,6 +672,95 @@ nohup bash "$1" >/dev/null 2>&1 &
     const checkNone = await managePiPeer({ action: 'stop', all: true }, opts);
     assert.deepEqual(checkNone.stopped, []);
 
+    // 6) Online Pi `wake` rejects mismatched `cwd` cleanly.
+    const owRes = await managePiPeer({ action: 'spawn', name: 'online-wake-pi', cwd: wsDir }, opts);
+    assert.equal(owRes.action, 'spawned');
+    try {
+      await assert.rejects(
+        () => managePiPeer({ action: 'wake', target: owRes.peer!.id, cwd: otherWsDir }, opts),
+        (err: any) =>
+          /INVALID_INPUT/.test(err?.message) &&
+          /use "spawn"/.test(err?.message) &&
+          !/fresh: true/.test(err?.message),
+      );
+    } finally {
+      await managePiPeer({ action: 'stop', target: owRes.peer!.id }, opts);
+    }
+
+    // 7) Symlink retargeting invalidates prior directory identity so `spawn` opens a peer in the new target.
+    const symA = join(shortRoot, 'sym-a');
+    const symB = join(shortRoot, 'sym-b');
+    const wsLink = join(shortRoot, 'ws-link');
+    mkdirSync(symA, { recursive: true });
+    mkdirSync(symB, { recursive: true });
+    symlinkSync(symA, wsLink, isWin ? 'junction' : 'dir');
+    try {
+      const symFirst = await managePiPeer({ action: 'spawn', name: 'sym-worker', cwd: wsLink }, opts);
+      assert.equal(symFirst.action, 'spawned');
+      if (isWin) {
+        try {
+          rmSync(wsLink, { force: true });
+        } catch {
+          rmdirSync(wsLink);
+        }
+      } else {
+        rmSync(wsLink, { force: true });
+      }
+      symlinkSync(symB, wsLink, isWin ? 'junction' : 'dir');
+      const symSecond = await managePiPeer({ action: 'spawn', name: 'sym-worker', cwd: wsLink }, opts);
+      assert.equal(symSecond.action, 'spawned');
+      assert.notEqual(symSecond.peer?.id, symFirst.peer?.id);
+    } finally {
+      await managePiPeer({ action: 'stop', all: true }, opts);
+    }
+
+    // 8) Spawned Pi window does not inherit parent `PI_COMMS_AGY_LAUNCH_ID` or `PI_COMMS_AGY_NAME`.
+    const leakedEnvSpawn = await managePiPeer(
+      { action: 'spawn', name: 'no-agy-env-leak' },
+      {
+        ...opts,
+        env: {
+          ...testEnv,
+          PI_COMMS_AGY_LAUNCH_ID: randomUUID(),
+          PI_COMMS_AGY_NAME: 'leaked-boss',
+        },
+      },
+    );
+    assert.equal(leakedEnvSpawn.action, 'spawned');
+    const leakedInvocations = readFileSync(invocationsFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    const leakedEntry = leakedInvocations.reverse().find((e) => e.sessionId === leakedEnvSpawn.peer!.id);
+    assert.ok(leakedEntry);
+    assert.equal(leakedEntry.agyLaunchId, null);
+    assert.equal(leakedEntry.agyName, null);
+    await managePiPeer({ action: 'stop', target: leakedEnvSpawn.peer!.id }, opts);
+
+    // 9) Path-traversal `launchId` in `pi-instances/` cannot unlink files outside `pi-instances/`.
+    const piVictimPath = join(stateDir, 'pi-peers', 'victim.json');
+    const piEvilInstPath = join(stateDir, 'pi-instances', 'evil.json');
+    mkdirSync(join(stateDir, 'pi-peers'), { recursive: true });
+    mkdirSync(join(stateDir, 'pi-instances'), { recursive: true });
+    writeFileSync(piVictimPath, '{"keep":true}\n', 'utf8');
+    writeFileSync(
+      piEvilInstPath,
+      JSON.stringify({
+        launchId: '../pi-peers/victim',
+        sessionId: randomUUID(),
+        cwd: wsDir,
+        startedAt: '2020-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    );
+    try {
+      pruneStalePiInstances(stateDir);
+      assert.equal(existsSync(piVictimPath), true, 'path traversal launchId must never unlink outside pi-instances/');
+    } finally {
+      rmSync(piVictimPath, { force: true });
+      rmSync(piEvilInstPath, { force: true });
+    }
+
     // Wait: re-spawn once so existing `stopAll` + `stopAllAgain` assertions check 1 -> 0 cleanly.
     await managePiPeer({ action: 'spawn', name: 'worker-1', fresh: true }, opts);
 
@@ -1085,8 +1177,9 @@ const legacyPeer = peerName === 'old-pi';
 async function main() {
   const client = new IntercomClient();
   const brokerUrl = pathToFileURL(${JSON.stringify(join(repoRoot, 'plugins/antigravity/dist/transport/broker/broker.js'))});
+  const initialName = peerName === 'session-upgrade-pi' ? 'pi-comms-ctl-prep' : (peerName ?? 'unnamed');
   await connect(sessionId, {
-    name: peerName ?? 'unnamed',
+    name: initialName,
     cwd: process.cwd(),
     model: 'claude-sonnet-4-5',
     pid: process.pid,
@@ -1096,6 +1189,16 @@ async function main() {
     pairConsentV1: !legacyPeer,
     durableMailboxV1: !legacyPeer,
   }, client, brokerUrl);
+
+  if (peerName === 'session-upgrade-pi') {
+    const sessions = await client.listSessions();
+    const boss = sessions.find((s) => s.name === 'agy-boss-1');
+    if (boss) {
+      await client.decidePair(boss.id, 'session', 'Temp session pre-approval');
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    client.updatePresence({ name: peerName });
+  }
 
   const shutdown = async () => {
     await client.disconnect().catch(() => {});
@@ -1326,4 +1429,69 @@ nohup bash "$1" >/dev/null 2>&1 &
   });
   assert.match(formattedFallback, /Auto-approval did not complete \(TARGET_UNAVAILABLE: lost\)/);
   assert.match(formattedFallback, /\/pi-comms:comms-approve/);
+
+  // 5. Parent-inclusive Pi auto-naming and `duplicateOnlineName` when AGY parent itself is named `pi-1`.
+  const otherToolWs = join(shortRoot, 'tws-parent-name');
+  mkdirSync(otherToolWs, { recursive: true });
+  const convNamedPi1 = randomUUID();
+  const adapterNamedPi1 = new AgyCommsAdapter({
+    stateDir: toolStateDir,
+    brokerUrl,
+    cwd: otherToolWs,
+    getConvMeta: async () => ({ title: 'pi-1', runState: 'RUN_STATE_IDLE' }),
+  });
+  try {
+    await adapterNamedPi1.handleHookEvent({ hookEventName: 'SessionStart', conversationId: convNamedPi1, cwd: otherToolWs });
+    await adapterNamedPi1.handleHookEvent({
+      hookEventName: 'PreInvocation',
+      conversationId: convNamedPi1,
+      cwd: otherToolWs,
+      explicitConnect: true,
+    });
+    await adapterNamedPi1.receiveLiveCredentials({
+      conversationId: convNamedPi1,
+      lsAddress: '127.0.0.1:1',
+      csrfToken: 'tok-tool-pi1',
+    });
+
+    const autoNamed = await adapterNamedPi1.toolPi({ action: 'spawn', cwd: otherToolWs });
+    assert.equal(autoNamed.ok, true);
+    assert.equal((autoNamed.data as any).action, 'spawned');
+    assert.equal((autoNamed.data as any).peer.name, 'pi-2');
+
+    const dupNamed = await adapterNamedPi1.toolPi({ action: 'spawn', name: 'pi-1', cwd: otherToolWs });
+    assert.equal(dupNamed.ok, true);
+    assert.equal((dupNamed.data as any).action, 'spawned');
+    assert.equal((dupNamed.data as any).duplicateOnlineName, true);
+    assert.match(dupNamed.text, /another online peer also uses "pi-1"; address this peer by UUID/);
+
+    await adapterNamedPi1.toolPi({ action: 'stop', target: (autoNamed.data as any).peer.id });
+    await adapterNamedPi1.toolPi({ action: 'stop', target: (dupNamed.data as any).peer.id });
+  } finally {
+    await adapterNamedPi1.stop();
+  }
+
+  // 6. Session-only pre-approval upgrades to remembered on fresh `comms_pi` spawn.
+  const sessionUpgradeRes = await adapter1.toolPi({ action: 'spawn', name: 'session-upgrade-pi' });
+  assert.equal(sessionUpgradeRes.ok, true);
+  assert.equal((sessionUpgradeRes.data as any).action, 'spawned');
+  assert.equal((sessionUpgradeRes.data as any).autoApproved, true);
+  const sessionUpgradeId = (sessionUpgradeRes.data as any).peer.id as string;
+  const approvalsAfterUpgrade = JSON.parse(readFileSync(join(toolBrokerDir, 'pair-approvals.json'), 'utf8')) as {
+    pairs: Array<{ a: string; b: string; context?: string }>;
+  };
+  assert.ok(
+    approvalsAfterUpgrade.pairs.some(
+      (p) =>
+        ((p.a === conv1 && p.b === sessionUpgradeId) || (p.b === conv1 && p.a === sessionUpgradeId)) &&
+        p.context === 'Auto-approved spawned Pi peer',
+    ),
+    'session-only approval must upgrade to remembered on fresh comms_pi spawn',
+  );
+  const sendUpgraded = await adapter1.toolMessage({
+    to: sessionUpgradeId,
+    subject: 'Remembered check',
+    text: 'Upgraded cleanly.',
+  });
+  assert.equal(sendUpgraded.ok, true);
 });

@@ -17,15 +17,30 @@ export interface ConversationMetadata {
   runState?: string;
 }
 
+export function deleteEnvKeys(env: NodeJS.ProcessEnv, keys: readonly string[]): void {
+  const targets = new Set(keys.map((k) => k.toUpperCase()));
+  for (const key of Object.keys(env)) {
+    if (targets.has(key.toUpperCase())) {
+      delete env[key];
+    }
+  }
+}
+
 export function cleanSubprocessEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   extra: Record<string, string> = {},
 ): NodeJS.ProcessEnv {
+  const extraUpper = new Set(Object.keys(extra).map((k) => k.toUpperCase()));
   const out: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
     const upper = key.toUpperCase();
-    if (upper.startsWith('ANTIGRAVITY_') || upper.startsWith('AGY_') || upper.startsWith('ORCA_')) {
+    if (
+      extraUpper.has(upper) ||
+      upper.startsWith('ANTIGRAVITY_') ||
+      upper.startsWith('AGY_') ||
+      upper.startsWith('ORCA_')
+    ) {
       continue;
     }
     out[key] = value;
