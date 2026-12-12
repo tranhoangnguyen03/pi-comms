@@ -1075,6 +1075,9 @@ async function cmdWindows(argv: string[]): Promise<void> {
   const stateDir = resolveAgyStateDir(process.env);
   const intercomDir = getIntercomDirPath(getAgentDirPath(process.env), process.env);
   const brokerUrl = resolveBrokerEntryUrl(import.meta.url);
+  const selfPath = fileURLToPath(import.meta.url);
+  const siblingCli = join(dirname(selfPath), 'cli.js');
+  const agyCliPath = existsSync(siblingCli) ? siblingCli : selfPath;
   const res = await manageWindows(rawInput, {
     defaultRuntime,
     stateDir,
@@ -1084,7 +1087,7 @@ async function cmdWindows(argv: string[]): Promise<void> {
     env: process.env,
     agyRegistry: new PeerRegistry(stateDir),
     agyDeps: {
-      cliPath: fileURLToPath(import.meta.url),
+      cliPath: agyCliPath,
       ensurePluginInstalled,
     },
   });

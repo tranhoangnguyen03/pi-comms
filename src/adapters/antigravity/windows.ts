@@ -382,9 +382,9 @@ export async function manageWindows(
         `PEER_NOT_FOUND: no saved or online Pi or Antigravity window matching "${query}". Run comms_windows({ action: "list" }) to see saved windows.`,
       );
     }
-    if (piMatches.length > 0 && agyMatches.length > 0) {
+    if (total.length > 1) {
       throw new Error(
-        `AMBIGUOUS_PEER: multiple windows match "${query}": ${total.map(formatCandidate).join('; ')}. Pass an exact UUID or runtime ("pi" or "agy").`,
+        `AMBIGUOUS_PEER: multiple windows match "${query}": ${total.map(formatCandidate).join('; ')}. Pass an exact UUID${piMatches.length > 0 && agyMatches.length > 0 ? ' or runtime ("pi" or "agy")' : ''}.`,
       );
     }
     const chosen = total[0];

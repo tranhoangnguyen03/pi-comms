@@ -570,11 +570,22 @@ export default function comms(pi: ExtensionAPI) {
         const picked = rows.find((r) => r.label === pickedLabel)?.peer;
         if (!picked) return;
         if (picked.status === 'offline') {
+          const actions = picked.managed ? ['Close window', 'Wake window', 'Cancel'] : ['Wake window', 'Cancel'];
           const choice = await commandCtx.ui.select(
-            `${picked.name || picked.id} is saved offline`,
-            ['Wake window', 'Cancel'],
+            `${picked.name || picked.id} is ${picked.managed ? 'disconnected / starting (managed)' : 'saved offline'}`,
+            actions,
           );
-          if (choice !== 'Wake window' || stale()) return;
+          if (stale()) return;
+          if (choice === 'Close window') {
+            const closed = await runWindowManage(
+              { action: 'stop', target: picked.id, ...(picked.runtime ? { runtime: picked.runtime } : {}) },
+              { defaultCwd: commandCtx.cwd || process.cwd(), signal: sessionSignal },
+            );
+            if (stale()) return;
+            commandCtx.ui.notify(formatWindowManageResult(closed), 'info');
+            return;
+          }
+          if (choice !== 'Wake window') return;
           const woke = await runWindowManage(
             { action: 'wake', target: picked.id, ...(picked.runtime ? { runtime: picked.runtime } : {}) },
             { defaultCwd: commandCtx.cwd || process.cwd(), signal: sessionSignal },
