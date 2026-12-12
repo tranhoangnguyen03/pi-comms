@@ -9,6 +9,32 @@ import { getAgentDirPath, getIntercomDirPath } from '../../transport/broker/path
 
 const NonEmptyText = Type.String({ minLength: 1, pattern: '\\S' });
 
+export const PeerManageInput = Type.Object(
+  {
+    runtime: Type.Union([Type.Literal('pi'), Type.Literal('agy')], {
+      description: 'Target peer runtime: "pi" for a visible Pi terminal window, or "agy" for a visible Antigravity terminal window.',
+    }),
+    action: Type.Union(
+      [Type.Literal('spawn'), Type.Literal('wake'), Type.Literal('list'), Type.Literal('stop')],
+      {
+        description:
+          'Lifecycle action: spawn opens a clean new visible peer window in the target workspace (or returns already_online if one with that name is already running in that workspace), wake reopens an offline saved peer in its saved workspace, list shows online/offline peers for the chosen runtime, stop closes live managed window(s).',
+      },
+    ),
+    name: Type.Optional(Type.String({ ...NonEmptyText, description: 'Friendly peer name for spawn.' })),
+    target: Type.Optional(Type.String({ ...NonEmptyText, description: 'Saved peer name or session/conversation UUID for wake or stop.' })),
+    all: Type.Optional(Type.Boolean({ description: 'For stop: stop all currently managed windows for the chosen runtime.' })),
+    cwd: Type.Optional(Type.String({ ...NonEmptyText, description: 'Workspace folder for spawn (defaults to current workspace).' })),
+    model: Type.Optional(Type.String({ ...NonEmptyText, description: 'Optional model override for spawn or wake.' })),
+    fresh: Type.Optional(Type.Boolean({ description: 'For spawn: always create a fresh session even if a same-named peer already exists.' })),
+    askPermissions: Type.Optional(Type.Boolean({ description: 'Antigravity only: disable autonomous --dangerously-skip-permissions mode so tool calls prompt interactively.' })),
+    timeoutSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 180, description: 'Max seconds to wait for the peer to come online.' })),
+  },
+  { additionalProperties: false },
+);
+
+export type PeerManageInput = Static<typeof PeerManageInput>;
+
 export const AgyManageInput = Type.Object(
   {
     action: Type.Union(
@@ -196,21 +222,71 @@ export function buildAgyCliArgs(input: AgyManageInput, defaultCwd: string): stri
   }
 }
 
-export async function runAgyManage(
-  input: AgyManageInput,
+export function buildPiCliArgs(input: Omit<AgyManageInput, 'askPermissions'>, defaultCwd: string): string[] {
+  switch (input.action) {
+    case 'spawn':
+      return [
+        'pi',
+        'spawn',
+        ...(input.name ? [`--name=${input.name}`] : []),
+        `--cwd=${input.cwd ?? defaultCwd}`,
+        ...(input.model ? [`--model=${input.model}`] : []),
+        ...(input.fresh ? ['--fresh'] : []),
+        ...(input.timeoutSeconds !== undefined ? [`--timeout=${input.timeoutSeconds}`] : []),
+        '--json',
+      ];
+    case 'wake':
+      return [
+        'pi',
+        'wake',
+        `--target=${input.target!}`,
+        ...(input.model ? [`--model=${input.model}`] : []),
+        ...(input.timeoutSeconds !== undefined ? [`--timeout=${input.timeoutSeconds}`] : []),
+        '--json',
+      ];
+    case 'list':
+      return ['pi', 'status', '--json'];
+    case 'stop':
+      return ['pi', 'stop', ...(input.all ? ['--all'] : [`--target=${input.target!}`]), '--json'];
+  }
+}
+
+export async function runPeerManage(
+  input: PeerManageInput,
   options: { defaultCwd?: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv } = {},
 ): Promise<Record<string, unknown>> {
-  validateAgyManageInput(input);
+  if (input.runtime !== 'pi' && input.runtime !== 'agy') {
+    throw new Error('INVALID_INPUT: runtime must be "pi" or "agy"');
+  }
+  const { runtime, ...rest } = input;
+  if (runtime === 'agy') {
+    const res = await runAgyManage(rest, options);
+    return { ...res, runtime: 'agy' };
+  }
+  validateAgyManageInput({ ...rest, askPermissions: undefined });
   if (options.signal?.aborted) {
-    throw new Error('CONTACT_CANCELLED: Antigravity peer operation was cancelled.');
+    throw new Error('CONTACT_CANCELLED: Pi peer operation was cancelled.');
   }
   const env = options.env ?? process.env;
   const defaultCwd = options.defaultCwd || process.cwd();
   const cliPath = resolveAgyCliPath(env);
   const nodeBin = resolveBridgeNodeBin(env);
   const intercomDir = getIntercomDirPath(getAgentDirPath(env), env);
-  const args = buildAgyCliArgs(input, defaultCwd);
+  const args = buildPiCliArgs(rest, defaultCwd);
+  const parsed = await execBridgeCli(nodeBin, cliPath, args, defaultCwd, intercomDir, env, options.signal, 'Pi');
+  return { ...parsed, runtime: 'pi' };
+}
 
+async function execBridgeCli(
+  nodeBin: string,
+  cliPath: string,
+  args: string[],
+  defaultCwd: string,
+  intercomDir: string,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal | undefined,
+  label: string,
+): Promise<Record<string, unknown>> {
   return new Promise((resolvePromise, rejectPromise) => {
     let tsxImport = 'tsx';
     if (cliPath.endsWith('.ts')) {
@@ -228,38 +304,29 @@ export async function runAgyManage(
 
     let stdout = '';
     let stderr = '';
-    child.stdout?.on('data', (chunk) => {
-      stdout += String(chunk);
-    });
-    child.stderr?.on('data', (chunk) => {
-      stderr += String(chunk);
-    });
+    child.stdout?.on('data', (chunk) => { stdout += String(chunk); });
+    child.stderr?.on('data', (chunk) => { stderr += String(chunk); });
 
     let aborted = false;
     let settled = false;
     const onAbort = () => {
       aborted = true;
-      try {
-        child.kill('SIGTERM');
-      } catch {}
+      try { child.kill('SIGTERM'); } catch {}
     };
-    options.signal?.addEventListener('abort', onAbort, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
-      options.signal?.removeEventListener('abort', onAbort);
+      signal?.removeEventListener('abort', onAbort);
       fn();
     };
 
-    child.on('error', (err) => {
-      finish(() => rejectPromise(err));
-    });
-
+    child.on('error', (err) => finish(() => rejectPromise(err)));
     child.on('close', (code, sig) => {
       finish(() => {
         if (aborted) {
-          rejectPromise(new Error('CONTACT_CANCELLED: Antigravity peer operation was cancelled.'));
+          rejectPromise(new Error(`CONTACT_CANCELLED: ${label} peer operation was cancelled.`));
           return;
         }
         let parsed: Record<string, unknown> | null = null;
@@ -290,6 +357,23 @@ export async function runAgyManage(
       });
     });
   });
+}
+
+export async function runAgyManage(
+  input: AgyManageInput,
+  options: { defaultCwd?: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv } = {},
+): Promise<Record<string, unknown>> {
+  validateAgyManageInput(input);
+  if (options.signal?.aborted) {
+    throw new Error('CONTACT_CANCELLED: Antigravity peer operation was cancelled.');
+  }
+  const env = options.env ?? process.env;
+  const defaultCwd = options.defaultCwd || process.cwd();
+  const cliPath = resolveAgyCliPath(env);
+  const nodeBin = resolveBridgeNodeBin(env);
+  const intercomDir = getIntercomDirPath(getAgentDirPath(env), env);
+  const args = buildAgyCliArgs(input, defaultCwd);
+  return execBridgeCli(nodeBin, cliPath, args, defaultCwd, intercomDir, env, options.signal, 'Antigravity');
 }
 
 export function formatAgyManageResult(

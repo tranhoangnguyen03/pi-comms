@@ -1,6 +1,8 @@
+import { spawn as spawnChild } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Asks, type AskItem } from '../../core/ask.ts';
 import { messageContextLines, peerActivity } from '../../core/communication-view.ts';
 import { modelView } from '../../core/model-view.ts';
@@ -2059,7 +2061,7 @@ export class AgyCommsAdapter {
       const text = formatPiManageResult(res, (id) => owner.isApproved(id));
       return {
         ok: true,
-        data: res,
+        data: { ...res, runtime: 'pi' },
         observedAt: new Date().toISOString(),
         text,
       };
@@ -2085,6 +2087,221 @@ export class AgyCommsAdapter {
         text: `${message}\nNext action: ${nextAction}`,
       };
     }
+  }
+
+  async toolAgy(rawInput: Record<string, unknown> = {}): Promise<ToolResultEnvelope> {
+    try {
+      const convId = this.boundConvId;
+      const startGen = this.generation;
+      if (!this.runtime || !convId) {
+        throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
+      }
+      if (this.fencedConvIds.has(convId)) {
+        throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
+      }
+      if (!this.registry.isEnabled(convId)) {
+        throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
+      }
+      const action = typeof rawInput.action === 'string' ? rawInput.action : '';
+      if (action !== 'spawn' && action !== 'wake' && action !== 'list' && action !== 'stop') {
+        throw new Error('INVALID_INPUT: action must be "spawn", "wake", "list", or "stop"');
+      }
+      if (action === 'wake' && (typeof rawInput.target !== 'string' || !rawInput.target.trim())) {
+        throw new Error('INVALID_INPUT: wake requires a non-empty target (peer name or UUID)');
+      }
+      if (action === 'stop' && !rawInput.all && (typeof rawInput.target !== 'string' || !rawInput.target.trim())) {
+        throw new Error('INVALID_INPUT: stop requires target or all: true');
+      }
+      if (action === 'stop' && rawInput.all && typeof rawInput.target === 'string' && rawInput.target.trim()) {
+        throw new Error('INVALID_INPUT: stop accepts either target or all: true, not both');
+      }
+      const needsBroker = action === 'spawn' || action === 'wake';
+      if (needsBroker) {
+        await this.ensureConnection();
+      }
+      const owner = this.runtime;
+      if (
+        this.stopped ||
+        this.generation !== startGen ||
+        this.boundConvId !== convId ||
+        !owner ||
+        (needsBroker && !this.client?.isConnected())
+      ) {
+        throw new Error('CONTEXT_LOST');
+      }
+
+      const intercomDir =
+        basename(this.stateDir) === 'agy-state'
+          ? dirname(this.stateDir)
+          : getIntercomDirPath(getAgentDirPath(process.env), process.env);
+      const here = dirname(fileURLToPath(import.meta.url));
+      const overrideCli = process.env.PI_COMMS_AGY_CLI_OVERRIDE?.trim();
+      const cliCandidates = [
+        ...(overrideCli ? [overrideCli] : []),
+        join(here, 'cli.js'),
+        join(here, 'cli.ts'),
+        join(here, '..', '..', '..', 'dist', 'antigravity', 'cli.js'),
+      ];
+      const cliPath = cliCandidates.find((p) => existsSync(p));
+      if (!cliPath) {
+        throw new Error('TARGET_UNAVAILABLE: pi-comms Antigravity launcher CLI not found');
+      }
+
+      const cliArgs =
+        action === 'spawn'
+          ? [
+              'spawn',
+              ...(typeof rawInput.name === 'string' && rawInput.name.trim() ? [`--name=${rawInput.name.trim()}`] : []),
+              `--cwd=${typeof rawInput.cwd === 'string' && rawInput.cwd.trim() ? rawInput.cwd.trim() : this.defaultCwd}`,
+              ...(typeof rawInput.model === 'string' && rawInput.model.trim() ? [`--model=${rawInput.model.trim()}`] : []),
+              ...(rawInput.fresh === true ? ['--fresh'] : []),
+              ...(rawInput.askPermissions === true ? ['--ask-permissions'] : []),
+              ...(typeof rawInput.timeoutSeconds === 'number' ? [`--timeout=${rawInput.timeoutSeconds}`] : []),
+              '--json',
+            ]
+          : action === 'wake'
+            ? [
+                'wake',
+                `--target=${String(rawInput.target).trim()}`,
+                ...(typeof rawInput.cwd === 'string' && rawInput.cwd.trim() ? [`--cwd=${rawInput.cwd.trim()}`] : []),
+                ...(typeof rawInput.model === 'string' && rawInput.model.trim() ? [`--model=${rawInput.model.trim()}`] : []),
+                ...(rawInput.askPermissions === true ? ['--ask-permissions'] : []),
+                ...(typeof rawInput.timeoutSeconds === 'number' ? [`--timeout=${rawInput.timeoutSeconds}`] : []),
+                '--json',
+              ]
+            : action === 'list'
+              ? ['status', '--json']
+              : ['stop', ...(rawInput.all === true ? ['--all'] : [`--target=${String(rawInput.target).trim()}`]), '--json'];
+
+      const nodeArgs = cliPath.endsWith('.ts') ? ['--import', 'tsx', cliPath, ...cliArgs] : [cliPath, ...cliArgs];
+      const parsed = await new Promise<Record<string, unknown>>((resolvePromise, rejectPromise) => {
+        const child = spawnChild(process.execPath, nodeArgs, {
+          cwd: existsSync(this.defaultCwd) ? this.defaultCwd : process.cwd(),
+          env: { ...process.env, PI_COMMS_BROKER_DIR: intercomDir },
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout?.on('data', (chunk) => { stdout += String(chunk); });
+        child.stderr?.on('data', (chunk) => { stderr += String(chunk); });
+        child.on('error', rejectPromise);
+        child.on('close', (code, sig) => {
+          let json: Record<string, unknown> | null = null;
+          if (stdout.trim()) {
+            try {
+              json = JSON.parse(stdout) as Record<string, unknown>;
+            } catch {
+              json = null;
+            }
+          }
+          if (code !== 0) {
+            const errObj = json?.error as { code?: unknown; message?: unknown } | undefined;
+            if (errObj && typeof errObj.message === 'string') {
+              const codeStr = typeof errObj.code === 'string' && errObj.code ? errObj.code : 'TARGET_UNAVAILABLE';
+              rejectPromise(new Error(errObj.message.startsWith(`${codeStr}:`) ? errObj.message : `${codeStr}: ${errObj.message}`));
+              return;
+            }
+            rejectPromise(new Error((stderr || stdout || `Antigravity launcher exited with ${sig ?? code}`).trim()));
+            return;
+          }
+          if (!json || typeof json !== 'object') {
+            rejectPromise(new Error(`TARGET_UNAVAILABLE: invalid launcher JSON (${stdout.trim()})`));
+            return;
+          }
+          resolvePromise(json);
+        });
+      });
+
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+        throw new Error('CONTEXT_LOST');
+      }
+
+      const peer =
+        parsed.peer && typeof parsed.peer === 'object' && !Array.isArray(parsed.peer)
+          ? (parsed.peer as { id?: unknown; name?: unknown })
+          : undefined;
+      const peerId = typeof peer?.id === 'string' ? peer.id : undefined;
+      const peerName = typeof peer?.name === 'string' && peer.name.trim() ? peer.name.trim() : undefined;
+      if (peerId && peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
+
+      if (parsed.action === 'spawned' && peerId && isValidUuid(peerId) && peerId !== convId) {
+        if (!owner.approval(peerId)?.remembered) {
+          try {
+            await this.ensureConnection();
+            if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+              throw new Error('CONTEXT_LOST');
+            }
+            const client = this.client;
+            if (!client?.isConnected() || client.sessionId !== convId || !this.claimedConvIds.has(convId)) {
+              throw new Error('BROKER_UNAVAILABLE: Antigravity session is not connected to broker');
+            }
+            const pairStatus = await this.dispatchPairDecision(
+              client,
+              peerId,
+              'remembered',
+              'Auto-approved spawned Antigravity peer',
+            );
+            if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+              throw new Error('CONTEXT_LOST');
+            }
+            try {
+              owner.syncPairStatus(pairStatus, peerName ?? this.displayName(peerId));
+            } catch (syncError) {
+              this.quarantineHeldConnection(owner);
+              this.emitState();
+              throw syncError;
+            }
+            this.asks?.admit();
+            if (!this.busy && owner.eligible().length) {
+              this.scheduleFlush(150, 'immediate');
+            }
+            this.emitState();
+            parsed.autoApproved = true;
+          } catch (approveErr) {
+            if (approveErr instanceof Error && approveErr.message === 'CONTEXT_LOST') {
+              throw approveErr;
+            }
+            parsed.autoApproved = false;
+            parsed.autoApproveError = approveErr instanceof Error ? approveErr.message : String(approveErr);
+          }
+        }
+      }
+
+      const data = { ...parsed, runtime: 'agy' };
+      return {
+        ok: true,
+        data,
+        observedAt: new Date().toISOString(),
+        text: JSON.stringify(data, null, 2),
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const code = errorCode(error, 'INVALID_INPUT');
+      const nextAction = nextActionFor(code, this.boundConvId);
+      return {
+        ok: false,
+        error: { code, message, nextAction },
+        observedAt: new Date().toISOString(),
+        text: `${message}\nNext action: ${nextAction}`,
+      };
+    }
+  }
+
+  async toolPeer(rawInput: Record<string, unknown> = {}): Promise<ToolResultEnvelope> {
+    const runtimeName = typeof rawInput.runtime === 'string' ? rawInput.runtime.trim().toLowerCase() : '';
+    if (runtimeName !== 'pi' && runtimeName !== 'agy') {
+      const message = 'INVALID_INPUT: runtime must be "pi" or "agy"';
+      const nextAction = 'Pass runtime: "pi" or runtime: "agy" to comms_peer.';
+      return {
+        ok: false,
+        error: { code: 'INVALID_INPUT', message, nextAction },
+        observedAt: new Date().toISOString(),
+        text: `${message}\nNext action: ${nextAction}`,
+      };
+    }
+    const { runtime: _ignored, ...rest } = rawInput;
+    return runtimeName === 'pi' ? this.toolPi(rest) : this.toolAgy(rest);
   }
 
   async stop(): Promise<void> {

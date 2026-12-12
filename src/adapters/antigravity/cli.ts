@@ -31,6 +31,8 @@ import {
   removeInstanceFileLocked,
   updateInstanceFileLocked,
 } from './launcher.ts';
+import { formatPiManageResult, managePiPeer, validatePiManageInput } from './pi-launcher.ts';
+import { getAgentDirPath, getIntercomDirPath } from '../../transport/broker/paths.ts';
 import {
   getEnvPath,
   getHomeDir,
@@ -38,6 +40,7 @@ import {
   pathsEqual,
   resolveAgyBin,
   resolveAgyStateDir,
+  resolveBrokerEntryUrl,
   resolveNodeBin,
   resolveWinSpawnSpec,
 } from './paths.ts';
@@ -907,6 +910,85 @@ function readTrackedInstanceScript(instanceFile: string | undefined): {
   return {};
 }
 
+function parsePiSubcommandArgs(argv: string[]): { rawInput: Record<string, unknown>; json: boolean } {
+  const [sub, ...rest] = argv;
+  if (!sub || (sub !== 'spawn' && sub !== 'wake' && sub !== 'status' && sub !== 'list' && sub !== 'stop')) {
+    throw new Error('INVALID_INPUT: usage: pi-comms-agy pi <spawn|wake|status|stop> [flags] [--json]');
+  }
+  const action = sub === 'status' ? 'list' : sub;
+  const rawInput: Record<string, unknown> = { action };
+  let json = false;
+  const positionals: string[] = [];
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const raw = rest[i];
+    if (raw === '--json') {
+      json = true;
+      continue;
+    }
+    if (raw === '--fresh') {
+      rawInput.fresh = true;
+      continue;
+    }
+    if (raw === '--all') {
+      rawInput.all = true;
+      continue;
+    }
+    let flag = raw;
+    let inline: string | undefined;
+    if (raw.startsWith('--') && raw.includes('=')) {
+      const idx = raw.indexOf('=');
+      flag = raw.slice(0, idx);
+      inline = raw.slice(idx + 1);
+    }
+    const readVal = () => {
+      if (inline !== undefined) return inline;
+      const next = rest[i + 1];
+      if (next === undefined) throw new Error(`INVALID_INPUT: missing value for ${flag}`);
+      i += 1;
+      return next;
+    };
+    if (flag === '--name') rawInput.name = readVal();
+    else if (flag === '--target') rawInput.target = readVal();
+    else if (flag === '--cwd') rawInput.cwd = readVal();
+    else if (flag === '--model') rawInput.model = readVal();
+    else if (flag === '--timeout') {
+      const n = Number(readVal());
+      if (!Number.isFinite(n)) throw new Error('INVALID_INPUT: --timeout must be a number');
+      rawInput.timeoutSeconds = n;
+    } else if (raw.startsWith('-')) {
+      throw new Error(`INVALID_INPUT: unknown flag ${raw}`);
+    } else {
+      positionals.push(raw);
+    }
+  }
+  if ((action === 'wake' || action === 'stop') && !rawInput.target && positionals[0]) {
+    rawInput.target = positionals[0];
+  }
+  return { rawInput, json };
+}
+
+async function cmdPiManage(argv: string[]): Promise<void> {
+  const { rawInput, json } = parsePiSubcommandArgs(argv);
+  const input = validatePiManageInput(rawInput);
+  const stateDir = resolveAgyStateDir(process.env);
+  const intercomDir = getIntercomDirPath(getAgentDirPath(process.env), process.env);
+  const brokerUrl = resolveBrokerEntryUrl(import.meta.url);
+  const res = await managePiPeer(input, {
+    stateDir,
+    intercomDir,
+    brokerUrl,
+    defaultCwd: process.cwd(),
+    env: process.env,
+    agyRegistry: new PeerRegistry(stateDir),
+  });
+  if (json) {
+    process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+  } else {
+    process.stdout.write(formatPiManageResult(res, () => false) + '\n');
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const first = argv[0];
@@ -947,6 +1029,10 @@ async function main() {
   }
   if (first === 'status') {
     await cmdStatus(argv.slice(1));
+    return;
+  }
+  if (first === 'pi') {
+    await cmdPiManage(argv.slice(1));
     return;
   }
 

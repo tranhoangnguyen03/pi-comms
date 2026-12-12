@@ -784,3 +784,117 @@ console.log(JSON.stringify({
     rmSync(raceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test('comms_peer supports Pi -> Pi spawn with auto-approval and delegates pi subcommands', async (t) => {
+  const childPiId = randomUUID();
+  const brokerUrl = pathToFileURL(join(repoRoot, 'dist/transport/broker/broker.js'));
+  const fakeCliPath = join(root, `fake-peer-pi-cli-${randomUUID()}.mjs`);
+  const logPath = join(root, `fake-peer-pi-calls-${randomUUID()}.jsonl`);
+  writeFileSync(
+    fakeCliPath,
+    `import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ args }) + '\\n');
+if (args[0] === 'pi' && args[1] === 'spawn') {
+  console.log(JSON.stringify({
+    ok: true,
+    action: 'spawned',
+    peer: { id: ${JSON.stringify(childPiId)}, name: 'pi-worker', cwd: process.cwd(), status: 'online', managed: true }
+  }));
+} else if (args[0] === 'pi' && args[1] === 'status') {
+  console.log(JSON.stringify({ ok: true, brokerOnline: true, peers: [] }));
+} else {
+  console.log(JSON.stringify({ ok: false, error: { code: 'INVALID_INPUT', message: 'unexpected: ' + args.join(' ') } }));
+  process.exit(1);
+}
+`,
+    'utf8',
+  );
+  const prevCli = process.env.PI_COMMS_AGY_CLI_OVERRIDE;
+  process.env.PI_COMMS_AGY_CLI_OVERRIDE = fakeCliPath;
+
+  const childPiClient = new IntercomClient();
+  await connect(
+    childPiId,
+    {
+      name: 'pi-worker',
+      cwd: sessionWorkDir,
+      model: 'pi',
+      pid: process.pid,
+      startedAt: Date.now(),
+      lastActivity: Date.now(),
+      runtimeId: randomUUID(),
+      pairConsentV1: true,
+      durableMailboxV1: true,
+    },
+    childPiClient,
+    brokerUrl,
+  );
+  t.after(async () => {
+    if (prevCli === undefined) delete process.env.PI_COMMS_AGY_CLI_OVERRIDE;
+    else process.env.PI_COMMS_AGY_CLI_OVERRIDE = prevCli;
+    await childPiClient.disconnect().catch(() => {});
+  });
+
+  const fauxPeer = fauxProvider({ provider: 'comms-peer-pi-fixture' });
+  fauxPeer.setResponses([async () => fauxAssistantMessage('ok')]);
+  const modelsPeer = await ModelRuntime.create({ authPath: join(root, 'auth-peer.json'), modelsPath: null, refreshOnCreate: false });
+  modelsPeer.registerNativeProvider(fauxPeer.provider);
+
+  const managerPeer = SessionManager.create(sessionWorkDir, join(root, 'sessions-peer'));
+  const factoryPeer = async ({ cwd, agentDir, sessionManager, sessionStartEvent }: any) => {
+    const services = await createAgentSessionServices({
+      cwd,
+      agentDir,
+      modelRuntime: modelsPeer,
+      settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
+      resourceLoaderOptions: {
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+        additionalExtensionPaths: [extensionPath],
+      },
+    });
+    const created = await createAgentSessionFromServices({
+      services,
+      sessionManager,
+      sessionStartEvent,
+      model: fauxPeer.getModel(),
+      noTools: 'builtin',
+    });
+    return { ...created, services, diagnostics: [] };
+  };
+
+  const runtime = await createAgentSessionRuntime(factoryPeer, {
+    cwd: sessionWorkDir,
+    agentDir: root,
+    sessionManager: managerPeer,
+  });
+  await runtime.session.bindExtensions({ mode: 'print' });
+  try {
+    const runner = runtime.session.extensionRunner!;
+    const tool = runner.getToolDefinition('comms_peer');
+    assert.ok(tool, 'comms_peer tool must be registered on Pi');
+
+    const res: any = await tool.execute(randomUUID(), { runtime: 'pi', action: 'spawn', name: 'pi-worker' }, undefined, undefined, runner.createToolContext(randomUUID()));
+    assert.equal(res.details.ok, true, JSON.stringify(res.details));
+    assert.equal(res.details.data.runtime, 'pi');
+    assert.equal(res.details.data.action, 'spawned');
+    assert.equal(res.details.data.autoApproved, true);
+    assert.equal(res.details.data.peer.id, childPiId);
+
+    const listRes: any = await tool.execute(randomUUID(), { runtime: 'pi', action: 'list' }, undefined, undefined, runner.createToolContext(randomUUID()));
+    assert.equal(listRes.details.ok, true);
+    assert.equal(listRes.details.data.runtime, 'pi');
+
+    const calls = readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(calls[0].args[0], 'pi');
+    assert.equal(calls[0].args[1], 'spawn');
+    assert.deepEqual(calls[1].args, ['pi', 'status', '--json']);
+  } finally {
+    await runtime.session.abort();
+    await runtime.dispose();
+  }
+});

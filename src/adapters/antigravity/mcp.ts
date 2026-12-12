@@ -408,6 +408,32 @@ function sendRpc(obj: unknown) {
   process.stdout.write(JSON.stringify(obj) + '\n');
 }
 
+const PeerManageInputSchema = {
+  type: 'object',
+  properties: {
+    runtime: {
+      type: 'string',
+      enum: ['pi', 'agy'],
+      description: 'Target peer runtime: "pi" for a visible Pi terminal window, or "agy" for a visible Antigravity terminal window.',
+    },
+    action: {
+      type: 'string',
+      enum: ['spawn', 'wake', 'list', 'stop'],
+      description: 'Lifecycle action: spawn, wake, list, or stop.',
+    },
+    name: { type: 'string', minLength: 1, description: 'Friendly peer name for spawn.' },
+    target: { type: 'string', minLength: 1, description: 'Saved peer name or exact UUID for wake or stop.' },
+    all: { type: 'boolean', description: 'For stop: stop all currently managed windows for the chosen runtime.' },
+    cwd: { type: 'string', minLength: 1, description: 'Workspace folder for spawn.' },
+    model: { type: 'string', minLength: 1, description: 'Optional model override for spawn or wake.' },
+    fresh: { type: 'boolean', description: 'For spawn: always create a fresh session.' },
+    askPermissions: { type: 'boolean', description: 'Antigravity only: disable --dangerously-skip-permissions.' },
+    timeoutSeconds: { type: 'integer', minimum: 5, maximum: 180, description: 'Max seconds to wait for peer online.' },
+  },
+  required: ['runtime', 'action'],
+  additionalProperties: false,
+};
+
 const TOOL_DEFINITIONS = [
   {
     name: 'comms_peers',
@@ -438,6 +464,12 @@ const TOOL_DEFINITIONS = [
     description:
       'Inspect current Antigravity pi-comms connection status, bound conversationId, and bootstrap command.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'comms_peer',
+    description:
+      'Spawn, wake, list, or stop visible Pi or Antigravity peer windows sharing the active pi-comms broker: {runtime:"pi"|"agy", action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, askPermissions?, timeoutSeconds?}. Spawning a brand-new peer automatically creates a remembered pair approval between this Antigravity session and that child peer; waking or finding an already-online peer never auto-approves.',
+    inputSchema: PeerManageInputSchema,
   },
   {
     name: 'comms_pi',
@@ -498,6 +530,7 @@ async function handleRpc(msg: {
     else if (toolName === 'comms_ask') result = await adapter.toolAsk(args);
     else if (toolName === 'comms_inspect') result = await adapter.toolInspect(args);
     else if (toolName === 'comms_status') result = await adapter.toolStatus();
+    else if (toolName === 'comms_peer') result = await adapter.toolPeer(args);
     else if (toolName === 'comms_pi') result = await adapter.toolPi(args);
     else {
       if (id !== undefined) {
@@ -507,11 +540,15 @@ async function handleRpc(msg: {
     }
 
     if (id !== undefined) {
+      const structuredContent = result.ok
+        ? { ok: true, data: result.data ?? null, observedAt: result.observedAt }
+        : { ok: false, error: result.error ?? null, observedAt: result.observedAt };
       sendRpc({
         jsonrpc: '2.0',
         id,
         result: {
           content: [{ type: 'text', text: result.text }],
+          structuredContent,
           isError: !result.ok,
         },
       });
