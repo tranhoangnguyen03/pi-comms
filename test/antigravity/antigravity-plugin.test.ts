@@ -2556,8 +2556,8 @@ test('AgyCommsAdapter toolPi list/stop works offline after opt-in without spawni
   const adapter = new AgyCommsAdapter({
     stateDir: isoState,
     brokerUrl,
-    getConversationMetadata: async () => ({ title: 'offline-test', runState: 'RUN_STATE_IDLE' }),
-    waitUntilConversationIdle: async () => true,
+    getConvMeta: async () => ({ title: 'offline-test', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => true,
   });
   t.after(async () => {
     await adapter.stop();

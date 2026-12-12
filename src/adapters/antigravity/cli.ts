@@ -26,7 +26,6 @@ import {
   getEnvPath,
   getHomeDir,
   isDirectChildOfRealDir,
-  isWithinDir,
   pathsEqual,
   resolveAgyBin,
   resolveAgyStateDir,
@@ -827,8 +826,8 @@ function cleanupTrackedInstanceFiles(
   launchId?: string,
 ): void {
   if (instanceFile) {
-    rmSync(instanceFile, { force: true });
-    rmSync(`${instanceFile}.lock`, { force: true });
+    rmSync(instanceFile, { force: true, maxRetries: 5, retryDelay: 20 });
+    rmSync(`${instanceFile}.lock`, { force: true, maxRetries: 5, retryDelay: 20 });
   }
   const stateDir = resolveAgyStateDir();
   const launchersRoot = join(stateDir, 'launchers');
@@ -843,8 +842,8 @@ function cleanupTrackedInstanceFiles(
   if (launchId && UUID_RE.test(launchId)) {
     const claimsRoot = join(stateDir, 'launch-claims');
     const claimPath = join(claimsRoot, `${launchId}.json`);
-    if (isWithinDir(claimsRoot, claimPath)) {
-      rmSync(resolve(claimPath), { force: true });
+    if (isDirectChildOfRealDir(claimsRoot, claimPath)) {
+      rmSync(resolve(claimPath), { force: true, maxRetries: 5, retryDelay: 20 });
     }
   }
 }
@@ -1052,72 +1051,6 @@ async function main() {
     throw err;
   }
 
-  if (isLaunchCancelled()) {
-    await killCancelledChild(child);
-    cleanupTrackedInstanceFiles(
-      instanceFile,
-      trackedScriptPath,
-      trackedSettingsFilePath,
-      tempSettingsFilePath,
-      trackedOrEnvLaunchId,
-    );
-    return;
-  }
-
-  if (instanceFile && child.pid) {
-    const childPid = child.pid;
-    try {
-      await updateInstanceFileLocked(instanceFile, (latest) => {
-        if (isLaunchCancelled()) return null;
-        return {
-          ...latest,
-          launcherPid: process.pid,
-          ...(launcherStartMarker ? { launcherStartMarker } : {}),
-          agyPid: childPid,
-          pgid: process.pid,
-          updatedAt: new Date().toISOString(),
-        };
-      });
-      if (isLaunchCancelled()) {
-        await killCancelledChild(child);
-        cleanupTrackedInstanceFiles(
-          instanceFile,
-          trackedScriptPath,
-          trackedSettingsFilePath,
-          tempSettingsFilePath,
-          trackedOrEnvLaunchId,
-        );
-        return;
-      }
-      const agyStartMarker = inspectProcess(childPid).startMarker ?? undefined;
-      if (agyStartMarker && !isLaunchCancelled()) {
-        await updateInstanceFileLocked(instanceFile, (latestAfter) => {
-          if (isLaunchCancelled()) return null;
-          return {
-            ...latestAfter,
-            launcherPid: process.pid,
-            ...(launcherStartMarker ? { launcherStartMarker } : {}),
-            agyPid: childPid,
-            agyStartMarker,
-            pgid: process.pid,
-            updatedAt: new Date().toISOString(),
-          };
-        });
-      }
-      if (isLaunchCancelled()) {
-        await killCancelledChild(child);
-        cleanupTrackedInstanceFiles(
-          instanceFile,
-          trackedScriptPath,
-          trackedSettingsFilePath,
-          tempSettingsFilePath,
-          trackedOrEnvLaunchId,
-        );
-        return;
-      }
-    } catch {}
-  }
-
   const signals: NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP'];
   const signalHandlers = new Map<NodeJS.Signals, () => void>();
   for (const sig of signals) {
@@ -1138,35 +1071,106 @@ async function main() {
     signalHandlers.clear();
   };
 
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    child.on('error', (err) => {
-      detachSignals();
-      cleanupTrackedInstanceFiles(
-        instanceFile,
-        trackedScriptPath,
-        trackedSettingsFilePath,
-        tempSettingsFilePath,
-        trackedOrEnvLaunchId,
-      );
-      rejectPromise(err);
+  let childSettled = false;
+  const childDone = new Promise<
+    { kind: 'error'; err: Error } | { kind: 'exit'; code: number | null; signal: NodeJS.Signals | null }
+  >((resolveDone) => {
+    child.once('error', (err) => {
+      childSettled = true;
+      resolveDone({ kind: 'error', err });
     });
-    child.on('exit', (code, signal) => {
-      detachSignals();
-      cleanupTrackedInstanceFiles(
-        instanceFile,
-        trackedScriptPath,
-        trackedSettingsFilePath,
-        tempSettingsFilePath,
-        trackedOrEnvLaunchId,
-      );
-      if (signal && process.platform !== 'win32') {
-        process.kill(process.pid, signal);
-        return;
-      }
-      process.exitCode = signal ? 1 : (code ?? 0);
-      resolvePromise();
+    child.once('exit', (code, signal) => {
+      childSettled = true;
+      resolveDone({ kind: 'exit', code, signal });
     });
   });
+
+  if (isLaunchCancelled()) {
+    detachSignals();
+    await killCancelledChild(child);
+    cleanupTrackedInstanceFiles(
+      instanceFile,
+      trackedScriptPath,
+      trackedSettingsFilePath,
+      tempSettingsFilePath,
+      trackedOrEnvLaunchId,
+    );
+    return;
+  }
+
+  if (instanceFile && child.pid && !childSettled) {
+    const childPid = child.pid;
+    try {
+      await updateInstanceFileLocked(instanceFile, (latest) => {
+        if (isLaunchCancelled() || childSettled) return null;
+        return {
+          ...latest,
+          launcherPid: process.pid,
+          ...(launcherStartMarker ? { launcherStartMarker } : {}),
+          agyPid: childPid,
+          pgid: process.pid,
+          updatedAt: new Date().toISOString(),
+        };
+      });
+      if (isLaunchCancelled()) {
+        detachSignals();
+        await killCancelledChild(child);
+        cleanupTrackedInstanceFiles(
+          instanceFile,
+          trackedScriptPath,
+          trackedSettingsFilePath,
+          tempSettingsFilePath,
+          trackedOrEnvLaunchId,
+        );
+        return;
+      }
+      const agyStartMarker = !childSettled ? inspectProcess(childPid).startMarker ?? undefined : undefined;
+      if (agyStartMarker && !isLaunchCancelled() && !childSettled) {
+        await updateInstanceFileLocked(instanceFile, (latestAfter) => {
+          if (isLaunchCancelled() || childSettled) return null;
+          return {
+            ...latestAfter,
+            launcherPid: process.pid,
+            ...(launcherStartMarker ? { launcherStartMarker } : {}),
+            agyPid: childPid,
+            agyStartMarker,
+            pgid: process.pid,
+            updatedAt: new Date().toISOString(),
+          };
+        });
+      }
+      if (isLaunchCancelled()) {
+        detachSignals();
+        await killCancelledChild(child);
+        cleanupTrackedInstanceFiles(
+          instanceFile,
+          trackedScriptPath,
+          trackedSettingsFilePath,
+          tempSettingsFilePath,
+          trackedOrEnvLaunchId,
+        );
+        return;
+      }
+    } catch {}
+  }
+
+  const outcome = await childDone;
+  detachSignals();
+  cleanupTrackedInstanceFiles(
+    instanceFile,
+    trackedScriptPath,
+    trackedSettingsFilePath,
+    tempSettingsFilePath,
+    trackedOrEnvLaunchId,
+  );
+  if (outcome.kind === 'error') {
+    throw outcome.err;
+  }
+  if (outcome.signal && process.platform !== 'win32') {
+    process.kill(process.pid, outcome.signal);
+    return;
+  }
+  process.exitCode = outcome.signal ? 1 : (outcome.code ?? 0);
 }
 
 void main().catch((err) => {

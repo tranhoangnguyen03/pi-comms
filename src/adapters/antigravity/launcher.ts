@@ -26,7 +26,6 @@ import {
   getEnvPath,
   getHomeDir,
   isDirectChildOfRealDir,
-  isWithinDir,
   pathsEqual,
   psSingleQuote,
   resolveAgyStateDir,
@@ -709,7 +708,7 @@ function readLaunchClaim(stateDir: string, launchId: string): string | null {
   if (!isSafeLaunchId(launchId)) return null;
   const claimsRoot = join(stateDir, 'launch-claims');
   const claimPath = getLaunchClaimPath(stateDir, launchId);
-  if (!isWithinDir(claimsRoot, claimPath) || !existsSync(claimPath)) return null;
+  if (!isDirectChildOfRealDir(claimsRoot, claimPath) || !existsSync(claimPath)) return null;
   const parsed = readJsonSafe<{ launchId?: unknown; conversationId?: unknown }>(claimPath);
   if (
     parsed &&
@@ -750,7 +749,7 @@ export async function reconcileLaunchClaims(stateDir: string, instances: Managed
     const claimedId = readLaunchClaim(stateDir, inst.launchId);
     if (!claimedId) continue;
     const instPath = getInstanceFilePath(stateDir, inst.launchId);
-    if (isWithinDir(instancesRoot, instPath) && existsSync(instPath)) {
+    if (isDirectChildOfRealDir(instancesRoot, instPath) && existsSync(instPath)) {
       const merged = await updateInstanceFileLocked(instPath, (current) => ({
         ...current,
         conversationId: claimedId,
@@ -765,8 +764,8 @@ export async function reconcileLaunchClaims(stateDir: string, instances: Managed
       inst.conversationId = claimedId;
     }
     const claimPath = getLaunchClaimPath(stateDir, inst.launchId);
-    if (isWithinDir(claimsRoot, claimPath)) {
-      rmSync(resolve(claimPath), { force: true });
+    if (isDirectChildOfRealDir(claimsRoot, claimPath)) {
+      rmSync(resolve(claimPath), { force: true, maxRetries: 5, retryDelay: 20 });
     }
   }
 }
@@ -795,22 +794,22 @@ export function cleanupInstanceFiles(
     const instancesRoot = join(stateDir, 'instances');
     const claimsRoot = join(stateDir, 'launch-claims');
     const instanceFile = getInstanceFilePath(stateDir, rec.launchId);
-    if (isWithinDir(instancesRoot, instanceFile)) {
-      rmSync(resolve(instanceFile), { force: true });
+    if (isDirectChildOfRealDir(instancesRoot, instanceFile)) {
+      rmSync(resolve(instanceFile), { force: true, maxRetries: 5, retryDelay: 20 });
       const lockFile = `${instanceFile}.lock`;
-      if (isWithinDir(instancesRoot, lockFile)) {
-        rmSync(resolve(lockFile), { force: true });
+      if (isDirectChildOfRealDir(instancesRoot, lockFile)) {
+        rmSync(resolve(lockFile), { force: true, maxRetries: 5, retryDelay: 20 });
       }
       if (!keepCancel) {
         const cancelFile = `${instanceFile}.cancel`;
-        if (isWithinDir(instancesRoot, cancelFile)) {
-          rmSync(resolve(cancelFile), { force: true });
+        if (isDirectChildOfRealDir(instancesRoot, cancelFile)) {
+          rmSync(resolve(cancelFile), { force: true, maxRetries: 5, retryDelay: 20 });
         }
       }
     }
     const claimPath = getLaunchClaimPath(stateDir, rec.launchId);
-    if (isWithinDir(claimsRoot, claimPath)) {
-      rmSync(resolve(claimPath), { force: true });
+    if (isDirectChildOfRealDir(claimsRoot, claimPath)) {
+      rmSync(resolve(claimPath), { force: true, maxRetries: 5, retryDelay: 20 });
     }
   }
   safeUnlinkLauncherScript(stateDir, rec.launcherScriptPath);
@@ -824,6 +823,12 @@ export function writeManagedInstance(filePath: string, rec: ManagedInstanceRecor
 export function readManagedInstances(stateDir: string): ManagedInstanceRecord[] {
   const dir = join(stateDir, 'instances');
   if (!existsSync(dir)) return [];
+  try {
+    const dirStat = lstatSync(dir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return [];
+  } catch {
+    return [];
+  }
   let files: string[] = [];
   try {
     files = readdirSync(dir);
@@ -834,7 +839,9 @@ export function readManagedInstances(stateDir: string): ManagedInstanceRecord[] 
   for (const file of files) {
     if (!file.endsWith('.json') || file.includes('.tmp.')) continue;
     const expectedLaunchId = file.slice(0, -'.json'.length);
-    const parsed = readJsonSafe<Partial<ManagedInstanceRecord>>(join(dir, file));
+    const fullPath = join(dir, file);
+    if (!isDirectChildOfRealDir(dir, fullPath)) continue;
+    const parsed = readJsonSafe<Partial<ManagedInstanceRecord>>(fullPath);
     if (
       parsed &&
       typeof parsed.launchId === 'string' &&
@@ -880,9 +887,10 @@ export function pruneStaleInstances(stateDir: string, now = Date.now()): Managed
       for (const file of readdirSync(instancesDir)) {
         if (!file.endsWith('.json.cancel')) continue;
         const full = join(instancesDir, file);
+        if (!isDirectChildOfRealDir(instancesDir, full)) continue;
         try {
           if (now - statSync(full).mtimeMs > NEW_INSTANCE_GRACE_MS * 2) {
-            rmSync(full, { force: true });
+            rmSync(full, { force: true, maxRetries: 5, retryDelay: 20 });
           }
         } catch {}
       }
@@ -894,11 +902,13 @@ export function pruneStaleInstances(stateDir: string, now = Date.now()): Managed
       for (const file of readdirSync(claimsDir)) {
         if (!file.endsWith('.json') || file.includes('.tmp.')) continue;
         const launchId = file.slice(0, -'.json'.length);
+        if (!isSafeLaunchId(launchId)) continue;
         if (existsSync(getInstanceFilePath(stateDir, launchId))) continue;
         const full = join(claimsDir, file);
+        if (!isDirectChildOfRealDir(claimsDir, full)) continue;
         try {
           if (now - statSync(full).mtimeMs > NEW_INSTANCE_GRACE_MS * 2) {
-            rmSync(full, { force: true });
+            rmSync(full, { force: true, maxRetries: 5, retryDelay: 20 });
           }
         } catch {}
       }
@@ -1285,7 +1295,7 @@ export async function withLaunchLock<T>(lockPath: string, fn: () => Promise<T>, 
   } finally {
     try {
       const lines = readFileSync(lockPath, 'utf8').trim().split('\n');
-      if (lines[2] === token) rmSync(lockPath, { force: true });
+      if (lines[2] === token) rmSync(lockPath, { force: true, maxRetries: 5, retryDelay: 20 });
     } catch {}
   }
 }
@@ -1316,7 +1326,7 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
 
   const permissionMode: 'autonomous' | 'ask' = opts.extraArgs.includes('--ask-permissions') ? 'ask' : 'autonomous';
   const hasExplicitSettings = opts.extraArgs.some((a) => a === '--settings' || a.startsWith('--settings='));
-  const autoSettingsJson = hasExplicitSettings ? null : buildTrustedWorkspaceSettingsArg(resolvedCwd, opts.env);
+  const autoSettingsJson = hasExplicitSettings ? null : buildTrustedWorkspaceSettingsArg(canonicalCwd, opts.env);
   const useWinSettingsFile = Boolean(
     process.platform === 'win32' && autoSettingsJson && /\.(?:cmd|bat)$/i.test(opts.agyBin),
   );
@@ -1470,14 +1480,23 @@ async function waitForPeerOnline(opts: {
       }
 
       if (match) {
-        await updateInstanceFileLocked(opts.instanceFile, (current) => ({
+        const merged = await updateInstanceFileLocked(opts.instanceFile, (current) => ({
           ...current,
           conversationId: match!.id,
           name: match!.name ?? current.name,
           updatedAt: new Date().toISOString(),
         }));
         if (opts.launchId) {
-          rmSync(getLaunchClaimPath(opts.stateDir, opts.launchId), { force: true });
+          const claimsRoot = join(opts.stateDir, 'launch-claims');
+          const claimPath = getLaunchClaimPath(opts.stateDir, opts.launchId);
+          if (isDirectChildOfRealDir(claimsRoot, claimPath)) {
+            rmSync(resolve(claimPath), { force: true, maxRetries: 5, retryDelay: 20 });
+          }
+        }
+        if (!merged) {
+          throw new Error(
+            'AGY_EXITED_EARLY: Antigravity exited before connecting to pi-comms — check the Antigravity window for sign-in ("agy login") or startup errors.',
+          );
         }
         return { session: match, allOnline: sessions };
       }
@@ -1787,7 +1806,7 @@ async function launchAndAwaitWake(opts: {
       peer: {
         id: opts.targetId,
         ...(opts.name ? { name: opts.name } : {}),
-        cwd: resolvedOrOriginal(opts.cwd),
+        cwd: launched.record.cwd,
         status: 'offline' as const,
         managed: true,
         launchId: launched.launchId,
@@ -1812,10 +1831,6 @@ async function launchAndAwaitWake(opts: {
     permissionMode: latest.permissionMode ?? launchedPermissionMode,
     peer: toPeerItem(session, latest, opts.savedPeer),
   };
-}
-
-function resolvedOrOriginal(dirPath: string): string {
-  return resolve(dirPath);
 }
 
 /**

@@ -343,7 +343,7 @@ export function formatAgyManageResult(
           : ` Sending is blocked until the session recovery hold is resolved${holdReason ? ` (${holdReason})` : ''}.`;
     } else if (obj.action === 'spawned' && obj.autoApproveError) {
       approvalNote = approved
-        ? ` Remembered auto-approval did not complete (${obj.autoApproveError}); contact remains approved for this session only.`
+        ? ` Remembered auto-approval did not confirm (${obj.autoApproveError}); contact is currently approved, though restart persistence could not be verified.`
         : !hasUI
           ? ` Auto-approval did not complete (${obj.autoApproveError}). Before messaging from this headless Pi session, run /pi-comms:comms-approve ${selfHint} in the Antigravity peer window (${peerLabel}) — or reopen this exact Pi session interactively and run /comms approve.`
           : ` Auto-approval did not complete (${obj.autoApproveError}). You can contact it with comms_message or comms_ask (first contact will ask the user to approve).`;

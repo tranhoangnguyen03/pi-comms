@@ -1118,10 +1118,10 @@ async function waitForPiPeerOnline(opts: ManagePiPeerOptions & {
           ? await opts.listOnlineSessions()
           : (await client!.listSessions()).filter((s) => s.id !== probeId);
       } catch {}
-      const match = sessions.find(
-        (s) => s.id === opts.record.sessionId && s.id !== probeId && !isAgySession(s, opts.agyRegistry),
+      const liveAll = sessions.filter((s) => s.id !== probeId && !isControlProbeSession(s));
+      const match = liveAll.find(
+        (s) => s.id === opts.record.sessionId && !isAgySession(s, opts.agyRegistry),
       );
-      const liveAll = sessions.filter((s) => !isControlProbeSession(s));
       if (match) {
         const current = readJsonSafe<ManagedPiInstanceRecord>(opts.instanceFile);
         if (current) {
@@ -1539,7 +1539,7 @@ export function formatPiManageResult(
         ? 'Auto-approved (remembered) — you can message or ask it right away.'
         : res.action === 'spawned' && res.autoApproveError
           ? approved
-            ? `Remembered auto-approval did not complete (${res.autoApproveError}); contact remains approved for this session only.`
+            ? `Remembered auto-approval did not confirm (${res.autoApproveError}); contact is currently approved, though restart persistence could not be verified.`
             : `Auto-approval did not complete (${res.autoApproveError}). Before messaging, ask the user to run /pi-comms:comms-approve ${peer.id} here (or /comms approve in Pi).`
           : approved
             ? 'Already approved — you can message or ask it right away.'

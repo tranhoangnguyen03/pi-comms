@@ -11,6 +11,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   rmdirSync,
   rmSync,
   statSync,
@@ -587,6 +588,9 @@ const convId = resumeIdx >= 0 && args[resumeIdx + 1] ? args[resumeIdx + 1] : ran
 const peerName = process.env.PI_COMMS_AGY_NAME || undefined;
 const launchId = resumeIdx < 0 ? process.env.PI_COMMS_AGY_LAUNCH_ID || undefined : undefined;
 const delayMs = Number(process.env.PC_FAKE_AGY_CONNECT_DELAY_MS || '0');
+if (process.env.PC_FAKE_AGY_EXIT_CODE !== undefined) {
+  process.exit(Number(process.env.PC_FAKE_AGY_EXIT_CODE));
+}
 if (process.env.PC_FAKE_AGY_EXIT_IMMEDIATELY === '1') {
   process.exit(0);
 }
@@ -741,7 +745,7 @@ nohup bash "$1" >/dev/null 2>&1 &
     const firstInv = JSON.parse(readFileSync(invocationsFile, 'utf8').trim().split('\n')[0]);
     const settingsIdx = firstInv.argv.indexOf('--settings');
     assert.ok(settingsIdx >= 0, 'spawn must pass session-only --settings');
-    assert.deepEqual(JSON.parse(firstInv.argv[settingsIdx + 1]).trustedWorkspaces, [resolve(wsDir)]);
+    assert.deepEqual(JSON.parse(firstInv.argv[settingsIdx + 1]).trustedWorkspaces, [realpathSync(wsDir)]);
 
     // Duplicate spawn with same name returns already_online without spawning a 2nd window.
     const duplicate = await runCliJson(['spawn', '--name', 'researcher', '--cwd', wsDir, '--json'], testEnv);
@@ -1342,6 +1346,90 @@ nohup bash "$1" >/dev/null 2>&1 &
         rmSync(agySubLink, { force: true });
       }
       rmSync(agyExtDir, { recursive: true, force: true });
+    }
+
+    // L) Fast child exit during instance lock contention propagates exit code and cleans up instead of hanging.
+    const contendLaunchId = randomUUID();
+    const contendInstPath = join(agyStateDir, 'instances', `${contendLaunchId}.json`);
+    const contendLockPath = `${contendInstPath}.lock`;
+    mkdirSync(join(agyStateDir, 'instances'), { recursive: true });
+    writeFileSync(
+      contendInstPath,
+      JSON.stringify({ launchId: contendLaunchId, cwd: wsDir, startedAt: new Date().toISOString() }),
+      'utf8',
+    );
+    writeFileSync(contendLockPath, `${process.pid}\n${Date.now()}\nheld-token\n`, { mode: 0o600 });
+    const releaseTimer = setTimeout(() => {
+      rmSync(contendLockPath, { force: true });
+    }, 150);
+    try {
+      const contendRes = await runCliJson(['--name', 'fast-exit-contend'], {
+        ...testEnv,
+        PC_FAKE_AGY_EXIT_CODE: '7',
+        PI_COMMS_AGY_INSTANCE_FILE: contendInstPath,
+      });
+      assert.equal(contendRes.code, 7, 'fast exit under lock contention must preserve child exit code');
+      assert.equal(existsSync(contendInstPath), false, 'fast exit under lock contention must still clean instance file');
+    } finally {
+      clearTimeout(releaseTimer);
+      rmSync(contendLockPath, { force: true });
+      rmSync(contendInstPath, { force: true });
+    }
+
+    // M) Symlinked `instances/` and `launch-claims/` directories cannot trick `pruneStaleInstances` into deleting external files.
+    const symStateDir = join(shortRoot, 'sym-state');
+    const extInstDir = join(shortRoot, 'ext-inst-dir');
+    const extClaimDir = join(shortRoot, 'ext-claim-dir');
+    const symInstLaunchId = randomUUID();
+    const symInstTarget = join(extInstDir, `${symInstLaunchId}.json`);
+    const symCancelTarget = join(extInstDir, `${randomUUID()}.json.cancel`);
+    const symClaimLaunchId = randomUUID();
+    const symClaimTarget = join(extClaimDir, `${symClaimLaunchId}.json`);
+    const symInstancesLink = join(symStateDir, 'instances');
+    const symClaimsLink = join(symStateDir, 'launch-claims');
+    mkdirSync(symStateDir, { recursive: true });
+    mkdirSync(extInstDir, { recursive: true });
+    mkdirSync(extClaimDir, { recursive: true });
+    writeFileSync(
+      symInstTarget,
+      JSON.stringify({
+        launchId: symInstLaunchId,
+        cwd: wsDir,
+        startedAt: '2020-01-01T00:00:00.000Z',
+      }),
+      'utf8',
+    );
+    writeFileSync(symCancelTarget, '', 'utf8');
+    writeFileSync(
+      symClaimTarget,
+      JSON.stringify({ launchId: symClaimLaunchId, conversationId: randomUUID(), claimedAt: '2020-01-01T00:00:00.000Z' }),
+      'utf8',
+    );
+    symlinkSync(extInstDir, symInstancesLink, isWin ? 'junction' : 'dir');
+    symlinkSync(extClaimDir, symClaimsLink, isWin ? 'junction' : 'dir');
+    try {
+      const symPruned = pruneStaleInstances(symStateDir, Date.now() + 120_000);
+      assert.equal(symPruned.length, 0);
+      assert.equal(existsSync(symInstTarget), true, 'symlinked instances/ must not unlink external instance JSON');
+      assert.equal(existsSync(symCancelTarget), true, 'symlinked instances/ must not unlink external .cancel file');
+      assert.equal(existsSync(symClaimTarget), true, 'symlinked launch-claims/ must not unlink external claim JSON');
+    } finally {
+      for (const link of [symInstancesLink, symClaimsLink]) {
+        if (isWin) {
+          try {
+            rmSync(link, { force: true });
+          } catch {
+            try {
+              rmdirSync(link);
+            } catch {}
+          }
+        } else {
+          rmSync(link, { force: true });
+        }
+      }
+      rmSync(symStateDir, { recursive: true, force: true });
+      rmSync(extInstDir, { recursive: true, force: true });
+      rmSync(extClaimDir, { recursive: true, force: true });
     }
   } finally {
     await piClient.disconnect();

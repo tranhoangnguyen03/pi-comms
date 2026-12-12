@@ -531,8 +531,9 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
     () => true,
     { hasUI: false, selfId },
   );
-  assert.match(failedUpgradeSessionText, /Remembered auto-approval did not complete \(TIMEOUT\)/);
-  assert.match(failedUpgradeSessionText, /approved for this session only/);
+  assert.match(failedUpgradeSessionText, /Remembered auto-approval did not confirm \(TIMEOUT\)/);
+  assert.match(failedUpgradeSessionText, /restart persistence could not be verified/);
+  assert.doesNotMatch(failedUpgradeSessionText, /this session only/i);
 
   const heldSpawnText = formatAgyManageResult(
     {
