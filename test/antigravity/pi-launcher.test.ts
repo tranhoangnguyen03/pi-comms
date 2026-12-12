@@ -1229,7 +1229,7 @@ nohup bash "$1" >/dev/null 2>&1 &
   }
 });
 
-test('mcp.js exposes comms_pi tool, enforces OPT_IN_REQUIRED before connect, and lists Pi peers after opt-in', async () => {
+test('mcp.js exposes comms_windows tool, enforces OPT_IN_REQUIRED before connect, and lists Pi peers after opt-in', async () => {
   const mcpBrokerDir = join(shortRoot, 'mcp-broker');
   const mcpRunParent = join(shortRoot, 'mcp-run');
   mkdirSync(mcpBrokerDir, { recursive: true, mode: 0o700 });
@@ -1276,12 +1276,16 @@ test('mcp.js exposes comms_pi tool, enforces OPT_IN_REQUIRED before connect, and
     const toolsList = await rpc('tools/list');
     const names = (toolsList.result.tools as Array<{ name: string }>).map((t) => t.name);
     assert.equal(names.length, 6);
-    assert.ok(names.includes('comms_pi'));
+    assert.ok(names.includes('comms_windows'));
+    assert.equal(names.includes('comms_pi'), false);
+    assert.equal(names.includes('comms_peer'), false);
 
-    // Before /comms-connect, comms_pi enforces OPT_IN_REQUIRED.
-    const blocked = await rpc('tools/call', { name: 'comms_pi', arguments: { action: 'list' } });
+    // Before /comms-connect, comms_windows enforces OPT_IN_REQUIRED.
+    const blocked = await rpc('tools/call', { name: 'comms_windows', arguments: { action: 'list', runtime: 'pi' } });
     assert.equal(blocked.result.isError, true);
     assert.match(blocked.result.content[0].text, /OPT_IN_REQUIRED/);
+    assert.equal(blocked.result.structuredContent.ok, false);
+    assert.equal(blocked.result.structuredContent.error.code, 'OPT_IN_REQUIRED');
 
     // Opt in via built hook.js and list Pi peers cleanly.
     execFileSync(process.execPath, [builtHookPath], {
@@ -1329,9 +1333,11 @@ test('mcp.js exposes comms_pi tool, enforces OPT_IN_REQUIRED before connect, and
       return st.connected === true;
     }, 6000, 'mcp connected');
 
-    const listed = await rpc('tools/call', { name: 'comms_pi', arguments: { action: 'list' } });
+    const listed = await rpc('tools/call', { name: 'comms_windows', arguments: { action: 'list', runtime: 'pi' } });
     assert.equal(listed.result.isError, false);
-    assert.match(listed.result.content[0].text, /Pi peers/);
+    assert.match(listed.result.content[0].text, /Pi windows/);
+    assert.equal(listed.result.structuredContent.ok, true);
+    assert.equal(listed.result.structuredContent.data.runtime, 'pi');
 
     assert.ok(getTempRunFiles(resolveTempRunDir(process.pid, mcpEnv)).ipcSockPath);
   } finally {

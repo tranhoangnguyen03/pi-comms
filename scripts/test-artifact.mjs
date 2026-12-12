@@ -49,6 +49,7 @@ try {
     'dist/VERSION',
     'dist/transport/broker/broker.js',
     'dist/antigravity/cli.js',
+    'dist/antigravity/pi-comms.js',
     'plugins/antigravity/plugin.json',
     'plugins/antigravity/mcp_config.json',
     'plugins/antigravity/hooks.json',
@@ -84,8 +85,10 @@ try {
   assert.equal(pluginManifest.version, manifest.version);
   assert.equal(readFileSync(join(installed, 'dist/VERSION'), 'utf8').trim(), manifest.version);
   assert.equal(readFileSync(join(installed, 'plugins/antigravity/dist/VERSION'), 'utf8').trim(), manifest.version);
+  assert.equal(manifest.bin?.['pi-comms'], './dist/antigravity/pi-comms.js');
   assert.equal(manifest.bin?.['pi-comms-agy'], './dist/antigravity/cli.js');
   assert.equal(readFileSync(join(installed, 'dist/antigravity/cli.js'), 'utf8').startsWith('#!/usr/bin/env node\n'), true);
+  assert.equal(readFileSync(join(installed, 'dist/antigravity/pi-comms.js'), 'utf8').startsWith('#!/usr/bin/env node\n'), true);
   assert.deepEqual(manifest.pi.extensions, ['./dist/extension.js']); assert.deepEqual(manifest.pi.skills, ['./skills']);
   assert.equal(manifest.dependencies, undefined, 'no runtime dependencies bundled; host supplies Pi/typebox/TUI');
   assert.equal(existsSync(join(prefix, 'node_modules/@earendil-works')), false, 'optional peerDependencies must not auto-install');
@@ -116,6 +119,13 @@ try {
   assert.equal(statusOut.ok, true);
   assert.equal(statusOut.brokerOnline, false);
   assert.deepEqual(statusOut.peers, []);
+  const unifiedBinExe = join(prefix, 'node_modules/.bin', process.platform === 'win32' ? 'pi-comms.cmd' : 'pi-comms');
+  const helpOut = runBin(unifiedBinExe, [], { env: env1, encoding: 'utf8' });
+  assert.match(helpOut, /pi-comms windows list/);
+  const winListOut = JSON.parse(runBin(unifiedBinExe, ['windows', 'list', '--json'], { env: env1, encoding: 'utf8' }));
+  assert.equal(winListOut.ok, true);
+  assert.equal(winListOut.action, 'listed');
+  assert.deepEqual(winListOut.peers, []);
   runBin(binExe, ['uninstall'], { env: env1, stdio: 'inherit' });
   assert.equal(existsSync(join(home1, '.gemini/config/plugins/pi-comms')), false);
   assert.equal(existsSync(localBinPath), false, 'managed uninstall must remove shortcut binary');
@@ -183,7 +193,8 @@ try {
             mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n');
           } else if (msg.id === 2) {
             assert.equal(msg.result.tools.length, 6);
-            assert.ok(msg.result.tools.some((t) => t.name === 'comms_pi'));
+            assert.ok(msg.result.tools.some((t) => t.name === 'comms_windows'));
+            assert.equal(msg.result.tools.some((t) => t.name === 'comms_pi' || t.name === 'comms_peer'), false);
             mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
           } else if (msg.id === 3) {
             assert.equal(msg.result.isError, false);

@@ -51,6 +51,8 @@ export interface SessionInfo {
   /** Broker-owned lifetime of this live endpoint. */
   endpointEpoch?: string;
   name?: string;
+  /** Optional host runtime tag reported at registration ("pi" or "agy"). */
+  runtime?: "pi" | "agy";
   /** True only when the extension synthesized name for an unnamed runtime. */
   runtimeFallbackAlias?: boolean;
   cwd: string;

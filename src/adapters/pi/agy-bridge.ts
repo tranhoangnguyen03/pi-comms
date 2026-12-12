@@ -9,98 +9,82 @@ import { getAgentDirPath, getIntercomDirPath } from '../../transport/broker/path
 
 const NonEmptyText = Type.String({ minLength: 1, pattern: '\\S' });
 
-export const PeerManageInput = Type.Object(
+export const WindowManageInput = Type.Object(
   {
-    runtime: Type.Union([Type.Literal('pi'), Type.Literal('agy')], {
-      description: 'Target peer runtime: "pi" for a visible Pi terminal window, or "agy" for a visible Antigravity terminal window.',
-    }),
     action: Type.Union(
       [Type.Literal('spawn'), Type.Literal('wake'), Type.Literal('list'), Type.Literal('stop')],
       {
         description:
-          'Lifecycle action: spawn opens a clean new visible peer window in the target workspace (or returns already_online if one with that name is already running in that workspace), wake reopens an offline saved peer in its saved workspace, list shows online/offline peers for the chosen runtime, stop closes live managed window(s).',
+          'Window lifecycle action: spawn opens a new visible window (or returns already_online if one with that name is already running in that workspace), list shows open and saved-offline windows across both Pi and Antigravity, wake reopens a saved offline window in its saved workspace, stop closes live managed window(s).',
       },
     ),
-    name: Type.Optional(Type.String({ ...NonEmptyText, description: 'Friendly peer name for spawn.' })),
-    target: Type.Optional(Type.String({ ...NonEmptyText, description: 'Saved peer name or session/conversation UUID for wake or stop.' })),
-    all: Type.Optional(Type.Boolean({ description: 'For stop: stop all currently managed windows for the chosen runtime.' })),
-    cwd: Type.Optional(Type.String({ ...NonEmptyText, description: 'Workspace folder for spawn (defaults to current workspace).' })),
-    model: Type.Optional(Type.String({ ...NonEmptyText, description: 'Optional model override for spawn or wake.' })),
-    fresh: Type.Optional(Type.Boolean({ description: 'For spawn: always create a fresh session even if a same-named peer already exists.' })),
-    askPermissions: Type.Optional(Type.Boolean({ description: 'Antigravity only: disable autonomous --dangerously-skip-permissions mode so tool calls prompt interactively.' })),
-    timeoutSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 180, description: 'Max seconds to wait for the peer to come online.' })),
-  },
-  { additionalProperties: false },
-);
-
-export type PeerManageInput = Static<typeof PeerManageInput>;
-
-export const AgyManageInput = Type.Object(
-  {
-    action: Type.Union(
-      [Type.Literal('spawn'), Type.Literal('wake'), Type.Literal('list'), Type.Literal('stop')],
-      {
+    runtime: Type.Optional(
+      Type.Union([Type.Literal('pi'), Type.Literal('agy')], {
         description:
-          'Lifecycle action: spawn opens a clean new visible Antigravity window in the target workspace (or returns already_online if one with that name is already running in that workspace), wake reopens an offline saved peer in its saved workspace, list shows online/offline Antigravity peers, stop closes live managed window(s).',
-      },
+          'Optional runtime ("pi" or "agy"). On spawn: defaults to "pi" when omitted from Pi (pass "agy" to open an Antigravity window). On list/wake/stop: omit to view or resolve across both Pi and Antigravity automatically, or specify to filter/disambiguate.',
+      }),
     ),
     name: Type.Optional(
       Type.String({
         ...NonEmptyText,
-        description: 'Friendly peer name for spawn (auto-generates agy-1, agy-2, ... if omitted).',
+        description: 'Friendly window/peer name for spawn.',
       }),
     ),
     target: Type.Optional(
       Type.String({
         ...NonEmptyText,
-        description: 'Saved peer name or conversation UUID for wake or stop.',
+        description: 'Saved window name or exact session/conversation UUID for wake or stop.',
       }),
     ),
     all: Type.Optional(
       Type.Boolean({
-        description: 'For stop: stop all currently managed Antigravity peer windows.',
+        description:
+          'For stop: stop all currently managed windows (across both runtimes, or only the chosen runtime if specified).',
       }),
     ),
     cwd: Type.Optional(
       Type.String({
         ...NonEmptyText,
-        description: 'Workspace folder for spawn (defaults to this Pi session workspace); omit on wake (wake always reopens in the saved workspace).',
+        description: 'Workspace folder for spawn (defaults to this Pi session workspace); omit on wake.',
       }),
     ),
     model: Type.Optional(
       Type.String({
         ...NonEmptyText,
-        description: 'Optional Antigravity model ID override for spawn or wake.',
+        description: 'Optional model override for spawn or wake.',
       }),
     ),
     fresh: Type.Optional(
       Type.Boolean({
-        description: 'For spawn: open a brand-new Antigravity window even if one with that name is already online in this workspace.',
+        description: 'For spawn: open a brand-new window even if one with that name is already online in this workspace.',
       }),
     ),
     askPermissions: Type.Optional(
       Type.Boolean({
         description:
-          'For spawn or wake: pass --ask-permissions so the spawned Antigravity window prompts before tool actions instead of running autonomously with --dangerously-skip-permissions (default false).',
+          'Antigravity only: pass --ask-permissions so the spawned Antigravity window prompts before tool actions instead of running autonomously (default false).',
       }),
     ),
     timeoutSeconds: Type.Optional(
       Type.Number({
         minimum: 5,
         maximum: 180,
-        description: 'Seconds to wait for the spawned or woken peer to join pi-comms (default 60).',
+        description: 'Seconds to wait for the spawned or woken window to join pi-comms.',
       }),
     ),
   },
   { additionalProperties: false },
 );
 
-export type AgyManageInput = Static<typeof AgyManageInput>;
+export type WindowManageInput = Static<typeof WindowManageInput>;
 
-export function validateAgyManageInput(input: AgyManageInput): void {
-  validate(AgyManageInput, input);
+export function validateWindowManageInput(input: WindowManageInput): void {
+  if (input.runtime !== undefined && input.runtime !== 'pi' && input.runtime !== 'agy') {
+    throw new Error('INVALID_INPUT: runtime must be "pi" or "agy"');
+  }
+  validate(WindowManageInput, input);
   if (input.action === 'wake' && !input.target) {
-    throw new Error('INVALID_INPUT: action "wake" requires "target" (peer name or conversation UUID).');
+    throw new Error('INVALID_INPUT: action "wake" requires "target" (window name or exact UUID).');
   }
   if (input.action === 'stop' && !input.target && !input.all) {
     throw new Error('INVALID_INPUT: action "stop" requires "target" or all: true.');
@@ -126,7 +110,7 @@ export function resolveAgyCliPath(env: NodeJS.ProcessEnv = process.env): string 
     }
   }
   throw new Error(
-    'AGY_CLI_UNAVAILABLE: built Antigravity CLI (dist/antigravity/cli.js) was not found. Run "npm run build" or reinstall pi-comms.',
+    'AGY_CLI_UNAVAILABLE: built pi-comms window CLI (dist/antigravity/cli.js) was not found. Run "npm run build" or reinstall pi-comms.',
   );
 }
 
@@ -192,11 +176,15 @@ function resolveBridgeNodeBin(env: NodeJS.ProcessEnv): string {
   return 'node';
 }
 
-export function buildAgyCliArgs(input: AgyManageInput, defaultCwd: string): string[] {
+export function buildWindowCliArgs(input: WindowManageInput, defaultCwd: string): string[] {
+  const runtimeFlag = input.runtime ? [`--runtime=${input.runtime}`] : [];
   switch (input.action) {
     case 'spawn':
       return [
+        'windows',
         'spawn',
+        '--default-runtime=pi',
+        ...runtimeFlag,
         ...(input.name ? [`--name=${input.name}`] : []),
         `--cwd=${input.cwd ?? defaultCwd}`,
         ...(input.model ? [`--model=${input.model}`] : []),
@@ -207,7 +195,9 @@ export function buildAgyCliArgs(input: AgyManageInput, defaultCwd: string): stri
       ];
     case 'wake':
       return [
+        'windows',
         'wake',
+        ...runtimeFlag,
         `--target=${input.target!}`,
         ...(input.cwd ? [`--cwd=${input.cwd}`] : []),
         ...(input.model ? [`--model=${input.model}`] : []),
@@ -216,65 +206,16 @@ export function buildAgyCliArgs(input: AgyManageInput, defaultCwd: string): stri
         '--json',
       ];
     case 'list':
-      return ['status', '--json'];
+      return ['windows', 'list', ...runtimeFlag, '--json'];
     case 'stop':
-      return ['stop', ...(input.all ? ['--all'] : [`--target=${input.target!}`]), '--json'];
-  }
-}
-
-export function buildPiCliArgs(input: Omit<AgyManageInput, 'askPermissions'>, defaultCwd: string): string[] {
-  switch (input.action) {
-    case 'spawn':
       return [
-        'pi',
-        'spawn',
-        ...(input.name ? [`--name=${input.name}`] : []),
-        `--cwd=${input.cwd ?? defaultCwd}`,
-        ...(input.model ? [`--model=${input.model}`] : []),
-        ...(input.fresh ? ['--fresh'] : []),
-        ...(input.timeoutSeconds !== undefined ? [`--timeout=${input.timeoutSeconds}`] : []),
+        'windows',
+        'stop',
+        ...runtimeFlag,
+        ...(input.all ? ['--all'] : [`--target=${input.target!}`]),
         '--json',
       ];
-    case 'wake':
-      return [
-        'pi',
-        'wake',
-        `--target=${input.target!}`,
-        ...(input.model ? [`--model=${input.model}`] : []),
-        ...(input.timeoutSeconds !== undefined ? [`--timeout=${input.timeoutSeconds}`] : []),
-        '--json',
-      ];
-    case 'list':
-      return ['pi', 'status', '--json'];
-    case 'stop':
-      return ['pi', 'stop', ...(input.all ? ['--all'] : [`--target=${input.target!}`]), '--json'];
   }
-}
-
-export async function runPeerManage(
-  input: PeerManageInput,
-  options: { defaultCwd?: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv } = {},
-): Promise<Record<string, unknown>> {
-  if (input.runtime !== 'pi' && input.runtime !== 'agy') {
-    throw new Error('INVALID_INPUT: runtime must be "pi" or "agy"');
-  }
-  const { runtime, ...rest } = input;
-  if (runtime === 'agy') {
-    const res = await runAgyManage(rest, options);
-    return { ...res, runtime: 'agy' };
-  }
-  validateAgyManageInput({ ...rest, askPermissions: undefined });
-  if (options.signal?.aborted) {
-    throw new Error('CONTACT_CANCELLED: Pi peer operation was cancelled.');
-  }
-  const env = options.env ?? process.env;
-  const defaultCwd = options.defaultCwd || process.cwd();
-  const cliPath = resolveAgyCliPath(env);
-  const nodeBin = resolveBridgeNodeBin(env);
-  const intercomDir = getIntercomDirPath(getAgentDirPath(env), env);
-  const args = buildPiCliArgs(rest, defaultCwd);
-  const parsed = await execBridgeCli(nodeBin, cliPath, args, defaultCwd, intercomDir, env, options.signal, 'Pi');
-  return { ...parsed, runtime: 'pi' };
 }
 
 async function execBridgeCli(
@@ -285,7 +226,6 @@ async function execBridgeCli(
   intercomDir: string,
   env: NodeJS.ProcessEnv,
   signal: AbortSignal | undefined,
-  label: string,
 ): Promise<Record<string, unknown>> {
   return new Promise((resolvePromise, rejectPromise) => {
     let tsxImport = 'tsx';
@@ -326,7 +266,7 @@ async function execBridgeCli(
     child.on('close', (code, sig) => {
       finish(() => {
         if (aborted) {
-          rejectPromise(new Error(`CONTACT_CANCELLED: ${label} peer operation was cancelled.`));
+          rejectPromise(new Error('CONTACT_CANCELLED: Window operation was cancelled.'));
           return;
         }
         let parsed: Record<string, unknown> | null = null;
@@ -345,12 +285,12 @@ async function execBridgeCli(
             rejectPromise(new Error(msg.startsWith(`${errCode}:`) ? msg : `${errCode}: ${msg}`));
             return;
           }
-          const fallback = (stderr || stdout || `pi-comms-agy exited with ${sig ?? code}`).trim();
+          const fallback = (stderr || stdout || `pi-comms exited with ${sig ?? code}`).trim();
           rejectPromise(new Error(fallback));
           return;
         }
         if (!parsed || typeof parsed !== 'object') {
-          rejectPromise(new Error(`TARGET_UNAVAILABLE: invalid output from pi-comms-agy (${stdout.trim()})`));
+          rejectPromise(new Error(`TARGET_UNAVAILABLE: invalid output from pi-comms (${stdout.trim()})`));
           return;
         }
         resolvePromise(parsed);
@@ -359,24 +299,30 @@ async function execBridgeCli(
   });
 }
 
-export async function runAgyManage(
-  input: AgyManageInput,
+export async function runWindowManage(
+  input: WindowManageInput,
   options: { defaultCwd?: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv } = {},
 ): Promise<Record<string, unknown>> {
-  validateAgyManageInput(input);
+  validateWindowManageInput(input);
   if (options.signal?.aborted) {
-    throw new Error('CONTACT_CANCELLED: Antigravity peer operation was cancelled.');
+    throw new Error('CONTACT_CANCELLED: Window operation was cancelled.');
   }
   const env = options.env ?? process.env;
   const defaultCwd = options.defaultCwd || process.cwd();
   const cliPath = resolveAgyCliPath(env);
   const nodeBin = resolveBridgeNodeBin(env);
   const intercomDir = getIntercomDirPath(getAgentDirPath(env), env);
-  const args = buildAgyCliArgs(input, defaultCwd);
-  return execBridgeCli(nodeBin, cliPath, args, defaultCwd, intercomDir, env, options.signal, 'Antigravity');
+  const args = buildWindowCliArgs(input, defaultCwd);
+  return execBridgeCli(nodeBin, cliPath, args, defaultCwd, intercomDir, env, options.signal);
 }
 
-export function formatAgyManageResult(
+function runtimeDisplayLabel(rt?: string): string {
+  if (rt === 'pi') return 'Pi';
+  if (rt === 'agy') return 'Antigravity';
+  return 'peer';
+}
+
+export function formatWindowManageResult(
   data: unknown,
   isApprovedPeer?: (id: string) => boolean,
   opts?: { hasUI?: boolean; holdReason?: string | null; selfId?: string | null },
@@ -384,14 +330,16 @@ export function formatAgyManageResult(
   if (!data || typeof data !== 'object') return String(data);
   const obj = data as {
     action?: string;
+    runtime?: 'pi' | 'agy';
     pluginState?: string;
     permissionMode?: string;
     autoApproved?: boolean;
     autoApproveError?: string;
     duplicateOnlineName?: boolean;
-    peer?: { id?: string; name?: string; cwd?: string; status?: string };
-    peers?: Array<{ id: string; name?: string; cwd?: string; status: string; managed: boolean }>;
-    stopped?: Array<{ launchId?: string; id?: string; name?: string; forcedKill?: boolean }>;
+    resumedTranscript?: boolean;
+    peer?: { id?: string; name?: string; runtime?: 'pi' | 'agy'; cwd?: string; status?: string; resumedTranscript?: boolean };
+    peers?: Array<{ id: string; name?: string; runtime?: 'pi' | 'agy'; cwd?: string; status: string; managed: boolean }>;
+    stopped?: Array<{ launchId?: string; id?: string; name?: string; runtime?: 'pi' | 'agy'; forcedKill?: boolean }>;
     brokerOnline?: boolean;
   };
   const hasUI = opts?.hasUI ?? true;
@@ -399,24 +347,35 @@ export function formatAgyManageResult(
 
   if (obj.action === 'spawned' || obj.action === 'woken' || obj.action === 'already_online') {
     const peer = obj.peer ?? {};
-    const label = peer.name ? `${peer.name} (${peer.id ?? ''})` : peer.id ?? 'Antigravity peer';
+    const rt = peer.runtime ?? obj.runtime;
+    const rtName = runtimeDisplayLabel(rt);
+    const label = peer.name ? `${peer.name} (${peer.id ?? ''})` : peer.id ?? `${rtName} window`;
     const verb =
       obj.action === 'spawned'
-        ? 'Opened visible Antigravity peer window'
+        ? `Opened visible ${rtName} window`
         : obj.action === 'woken'
-          ? 'Woke visible Antigravity peer window'
-          : 'Antigravity peer is already online';
-    const pluginNote = obj.pluginState === 'installed' ? ' Installed Antigravity pi-comms plugin automatically.' : '';
+          ? `Woke visible ${rtName} window`
+          : `${rtName} window is already online`;
+    const pluginNote =
+      rt === 'agy' && obj.pluginState === 'installed'
+        ? ' Installed Antigravity pi-comms plugin automatically.'
+        : '';
     const permNote =
-      obj.action !== 'already_online'
+      rt === 'agy' && obj.action !== 'already_online'
         ? obj.permissionMode === 'ask'
           ? ' Tool permissions: interactive (--ask-permissions).'
           : ' Tool permissions: autonomous (--dangerously-skip-permissions).'
         : '';
+    const transcriptNote =
+      rt === 'pi' && obj.action === 'woken'
+        ? (obj.resumedTranscript ?? peer.resumedTranscript)
+          ? ' Resumed saved session transcript.'
+          : ' Started fresh transcript with the same session ID.'
+        : '';
     const approved = Boolean(obj.autoApproved || (peer.id && isApprovedPeer?.(peer.id)));
     const isHeld = Boolean(holdReason || obj.autoApproveError?.startsWith('RECOVERY_BLOCKED'));
     const selfHint = opts?.selfId || '<this-pi-session-id>';
-    const peerLabel = peer.name || peer.id || 'the Antigravity peer';
+    const peerLabel = peer.name || peer.id || `the ${rtName} window`;
     let approvalNote: string;
     if (obj.action === 'spawned' && obj.autoApproved === true) {
       approvalNote = ' Auto-approved (remembered) — you can message or ask it directly with comms_message or comms_ask.';
@@ -429,12 +388,17 @@ export function formatAgyManageResult(
       approvalNote = approved
         ? ` Remembered auto-approval did not confirm (${obj.autoApproveError}); contact is currently approved, though restart persistence could not be verified.`
         : !hasUI
-          ? ` Auto-approval did not complete (${obj.autoApproveError}). Before messaging from this headless Pi session, run /pi-comms:comms-approve ${selfHint} in the Antigravity peer window (${peerLabel}) — or reopen this exact Pi session interactively and run /comms approve.`
+          ? rt === 'agy'
+            ? ` Auto-approval did not complete (${obj.autoApproveError}). Before messaging from this headless Pi session, run /pi-comms:comms-approve ${selfHint} in the Antigravity window (${peerLabel}) — or reopen this exact Pi session interactively and run /comms approve.`
+            : ` Auto-approval did not complete (${obj.autoApproveError}). Approve ${selfHint} via /comms approve in the child Pi window or reopen this Pi session interactively.`
           : ` Auto-approval did not complete (${obj.autoApproveError}). You can contact it with comms_message or comms_ask (first contact will ask the user to approve).`;
     } else if (approved) {
       approvalNote = ' Already approved — you can message or ask it directly with comms_message or comms_ask.';
     } else if (!hasUI) {
-      approvalNote = ` Before messaging from this headless Pi session, run /pi-comms:comms-approve ${selfHint} in the Antigravity peer window (${peerLabel}) — or reopen this exact Pi session interactively and run /comms approve.`;
+      approvalNote =
+        rt === 'agy'
+          ? ` Before messaging from this headless Pi session, run /pi-comms:comms-approve ${selfHint} in the Antigravity window (${peerLabel}) — or reopen this exact Pi session interactively and run /comms approve.`
+          : ` Before messaging from this headless Pi session, approve ${selfHint} via /comms approve in the child Pi window or reopen this Pi session interactively.`;
     } else {
       approvalNote = ' You can contact it with comms_message or comms_ask (first contact will ask the user to approve).';
     }
@@ -442,31 +406,41 @@ export function formatAgyManageResult(
       obj.action === 'spawned' && obj.duplicateOnlineName && peer.name && peer.id
         ? ` Note: another online peer also uses "${peer.name}"; address this peer by UUID (${peer.id}).`
         : '';
-    return `${verb}: ${label}${peer.cwd ? ` [${peer.cwd}]` : ''}.${pluginNote}${permNote}${approvalNote}${duplicateNote}`;
+    return `${verb}: ${label}${peer.cwd ? ` [${peer.cwd}]` : ''}.${pluginNote}${permNote}${transcriptNote}${approvalNote}${duplicateNote}`;
   }
 
   if (obj.action === 'stopped') {
     const list = obj.stopped ?? [];
-    if (list.length === 0) return 'No running managed Antigravity peers.';
+    if (list.length === 0) {
+      return obj.runtime
+        ? `No running managed ${runtimeDisplayLabel(obj.runtime)} windows.`
+        : 'No running managed windows.';
+    }
     return list
-      .map((item) => `Stopped ${item.name || item.id || item.launchId}${item.forcedKill ? ' (forced)' : ''}.`)
+      .map((item) => {
+        const badge = item.runtime ? `[${runtimeDisplayLabel(item.runtime)}] ` : '';
+        return `Stopped ${badge}${item.name || item.id || item.launchId}${item.forcedKill ? ' (forced)' : ''}.`;
+      })
       .join('\n');
   }
 
   if (Array.isArray(obj.peers)) {
+    const scopeTitle = obj.runtime ? `${runtimeDisplayLabel(obj.runtime)} windows` : 'Windows';
     if (obj.peers.length === 0) {
-      return `Antigravity peers (broker ${obj.brokerOnline ? 'online' : 'offline'}): none online or saved.`;
+      return `${scopeTitle} (broker ${obj.brokerOnline ? 'online' : 'offline'}): none online or saved.`;
     }
     const lines = obj.peers.map((p) => {
+      const rt = p.runtime ?? obj.runtime;
+      const badge = rt ? `[${runtimeDisplayLabel(rt)}] ` : '';
       const label = p.name ? `${p.name} (${p.id})` : p.id;
       const scope = p.managed ? 'managed' : p.status === 'online' ? 'external window' : 'saved offline';
-      return `- ${label} · ${p.status} · ${scope}${p.cwd ? ` · ${p.cwd}` : ''}`;
+      return `- ${badge}${label} · ${p.status} · ${scope}${p.cwd ? ` · ${p.cwd}` : ''}`;
     });
     const hasOffline = obj.peers.some((p) => p.status === 'offline');
     if (hasOffline) {
-      lines.push('Tip: use comms_agy({ action: "wake", target: "<name|uuid>" }) to wake an offline Antigravity peer before asking for a live reply.');
+      lines.push('Tip: use comms_windows({ action: "wake", target: "<name|uuid>" }) to wake a saved offline window before asking for a live reply.');
     }
-    return `Antigravity peers (${obj.peers.length}):\n${lines.join('\n')}`;
+    return `${scopeTitle} (${obj.peers.length}):\n${lines.join('\n')}`;
   }
 
   return JSON.stringify(obj);

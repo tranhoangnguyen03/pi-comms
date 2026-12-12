@@ -5,7 +5,7 @@ description: Use when coordinating existing Pi or Antigravity sessions, choosing
 
 # Communicate with colleagues
 
-Use this skill for multi-step collaboration, not every message. pi-comms connects **existing** Pi and Antigravity (`agy`) sessions on the shared broker. Find peers with `comms_peers`, send requests with `comms_message`, wait for a first reply with `comms_ask`, and inspect available evidence with `comms_inspect`. The owner approves a new contact at first send from Pi (or via `/pi-comms:comms-approve` from Antigravity), choosing session-only or remembered consent (brand-new child peers spawned via `comms_agy` auto-approve as remembered).
+Use this skill for multi-step collaboration, not every message. pi-comms connects **existing** Pi and Antigravity (`agy`) sessions on the shared broker. Find peers with `comms_peers`, manage visible Pi and Antigravity windows with `comms_windows`, send requests with `comms_message`, wait for a first reply with `comms_ask`, and inspect available evidence with `comms_inspect`. The owner approves a new contact at first send from Pi (or via `/pi-comms:comms-approve` from Antigravity), choosing session-only or remembered consent (brand-new child windows spawned via `comms_windows` auto-approve as remembered).
 
 ## Choose the least disruptive call
 
@@ -66,21 +66,23 @@ Inspect uncertain outgoing operations before retrying. For **uncertain incoming 
 
 Saved Pi sessions restore prior messages, linked work, return handles, historical access, and Pause before broker registration (Antigravity sessions similarly restore conversation records and return handles under `agy-state/`). The broker owns **one unordered A–B approval**, valid in both directions: **Allow this session** (`--session` in Antigravity) survives a brief socket drop while both original runtimes stay alive, but ends on runtime reload/replacement, normal unregister or broker restart; **Allow & remember** (default for `/pi-comms:comms-approve` in Antigravity) survives restarts until either peer revokes it (`/comms revoke` in Pi, `/pi-comms:comms-revoke` in Antigravity). A decline stores no refusal. Old F10 contact decisions are historical records, not new broker permission. Forked, `/clear`-ed, or replaced sessions inherit no approval. Users control consent; the agent cannot approve for them. `/comms approve` Cancel/Esc leaves consent unchanged. Fresh/ephemeral sessions may work live, but cannot claim saved receipts until saved to disk. Old local `comms_ask` waiters never resume.
 
-## Managing Antigravity peers from Pi
+## Managing visible Pi & Antigravity windows (`comms_windows`)
 
-When Pi has `comms_agy`, you can launch and control visible Antigravity (`agy`) peer windows on Windows, macOS, and Linux directly for the user:
+Use `comms_windows` to open, list, wake, or close visible Pi and Antigravity (`agy`) peer windows on Windows, macOS, and Linux:
 
 ```js
-comms_agy({action: "spawn", name: "researcher"})             // opens a visible Antigravity window & waits until online
-comms_agy({action: "list"})                                  // lists online and saved offline Antigravity peers
-comms_agy({action: "wake", target: "researcher"})            // reopens a saved offline peer (keeps memory & approvals)
-comms_agy({action: "stop", target: "researcher"})            // closes a Pi-spawned window (or {action: "stop", all: true})
+comms_windows({action: "spawn", name: "worker-1"})                   // opens a visible Pi window (defaults to Pi from Pi)
+comms_windows({action: "spawn", runtime: "agy", name: "researcher"}) // opens a visible Antigravity window
+comms_windows({action: "list"})                                      // lists online and saved offline Pi & Antigravity windows together
+comms_windows({action: "wake", target: "researcher"})                // reopens a saved offline window (auto-detects Pi vs Antigravity)
+comms_windows({action: "stop", target: "researcher"})                // closes a managed window (or {action: "stop", all: true})
 ```
 
-- **First-time plugin install, trust & permissions:** `spawn` and `wake` automatically install the `pi-comms` Antigravity plugin if missing and pass session-only workspace trust (`--settings`) without editing `~/.gemini/antigravity-cli/settings.json`. Spawned Antigravity windows run autonomously (`--dangerously-skip-permissions`) by default unless `askPermissions: true` is passed to prompt before tool actions. The user must have `agy` CLI installed and signed in (`agy login`).
-- **Auto-approval boundary:** Spawning a brand-new Antigravity peer automatically creates a remembered pair approval between this Pi session and that child peer so you can message/ask it directly. Waking a saved offline peer (`wake`) or matching an already-online pre-existing peer never auto-approves — normal human consent still applies if unapproved.
-- **Explicit wake for offline peers:** When an offline Antigravity peer needs a live reply via `comms_ask` (or shows offline in discovery), call `comms_agy({action: "list"})` and wake saved offline peers with `comms_agy({action: "wake", target})` before asking. Note: an async `comms_message` returning `delivery: "queued"` is already stored by the broker — wake optionally so the peer processes it, do **not** resend.
-- **Spawn vs wake:** Calling `spawn` always opens a clean new Antigravity window in the target workspace (unless a peer with that name is already online in that exact workspace, in which case `spawn` returns `already_online` unless `fresh: true` is passed). Use `wake` explicitly when you want to resume a saved offline peer in its saved workspace. If another online peer elsewhere shares the chosen name, address the new peer by its returned UUID.
+- **First-time plugin install, trust & permissions (Antigravity):** Spawning or waking an Antigravity window automatically installs the `pi-comms` Antigravity plugin if missing and passes session-only workspace trust (`--settings`) without editing `~/.gemini/antigravity-cli/settings.json`. Spawned Antigravity windows run autonomously (`--dangerously-skip-permissions`) by default unless `askPermissions: true` is passed.
+- **Auto-approval boundary:** Spawning a brand-new window (`action: "spawned"`) attempts to automatically create a remembered pair approval between this Pi session and that child window so you can message/ask it directly (skipped if this session is on a recovery hold; inspect the tool output if auto-approval did not confirm). Waking a saved offline window (`wake`) or matching an already-online pre-existing window never auto-approves — normal human consent still applies if unapproved.
+- **No need to remember runtime on list/wake/stop:** Omit `runtime` on `list`, `wake`, and `stop` to view or resolve across both Pi and Antigravity automatically (pass `runtime: "pi" | "agy"` only when filtering or disambiguating). On `spawn`, omitting `runtime` opens a Pi window from Pi.
+- **Explicit wake for offline windows:** When a saved offline window needs a live reply via `comms_ask`, call `comms_windows({action: "list"})` and wake it with `comms_windows({action: "wake", target})` before asking. Note: an async `comms_message` returning `delivery: "queued"` is already stored by the broker — wake optionally so the peer processes it, do **not** resend.
+- **Human controls:** Humans can also run `/comms windows` in Pi to view, wake, or close managed windows directly without prompting the model.
 
 ## Explicit handover without changing identities
 

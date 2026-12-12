@@ -432,7 +432,7 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
 
   // 1. Strict 6-tool surface & pre-opt-in guard.
   const toolsA = await nodeA.listTools();
-  assert.deepEqual(toolsA, ['comms_peers', 'comms_message', 'comms_ask', 'comms_inspect', 'comms_status', 'comms_pi']);
+  assert.deepEqual(toolsA, ['comms_peers', 'comms_message', 'comms_ask', 'comms_inspect', 'comms_status', 'comms_windows']);
 
   await nodeA.runHook({ hookEventName: 'SessionStart', conversationId: convA, cwd: repoRoot });
   const preOptInApprove = await nodeA.runHook({
@@ -820,7 +820,7 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   nodeB = null;
   await waitFor(async () => {
     const peersOut = await nodeA.callTool('comms_peers', {});
-    return peersOut.text.includes(`AGY Peer B · ${convB} · offline`);
+    return peersOut.text.includes(`AGY Peer B · ${convB} · [Antigravity] · offline`);
   }, 5000, 'AGY B goes offline');
 
   const revokeOffline = await nodeA.runHook({

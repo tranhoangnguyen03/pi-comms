@@ -35,6 +35,7 @@
     ]
   },
   "bin": {
+    "pi-comms": "./dist/antigravity/pi-comms.js",
     "pi-comms-agy": "./dist/antigravity/cli.js"
   },
   "files": [

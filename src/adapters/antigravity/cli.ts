@@ -32,6 +32,7 @@ import {
   updateInstanceFileLocked,
 } from './launcher.ts';
 import { formatPiManageResult, managePiPeer, validatePiManageInput } from './pi-launcher.ts';
+import { formatWindowManageResult, manageWindows, type WindowRuntime } from './windows.ts';
 import { getAgentDirPath, getIntercomDirPath } from '../../transport/broker/paths.ts';
 import {
   getEnvPath,
@@ -792,21 +793,24 @@ function parseLaunchArgs(argv: string[]) {
 }
 
 function printHelp() {
-  console.log(`pi-comms-agy — Antigravity TUI + pi-comms plugin manager & shortcut
+  console.log(`pi-comms — Visible Pi & Antigravity peer window manager (and pi-comms-agy shortcut)
 
-Usage:
+Unified window commands (Pi & Antigravity):
+  pi-comms windows list [--runtime pi|agy] [--json]
+      List open and saved offline Pi and Antigravity peer windows
+  pi-comms windows spawn [--runtime pi|agy] [--name <label>] [--cwd <dir>] [--model <model>] [--fresh] [--ask-permissions] [--timeout <sec>] [--json]
+      Open a new visible Pi or Antigravity window in the workspace
+  pi-comms windows wake <name|uuid> [--runtime pi|agy] [--model <model>] [--ask-permissions] [--timeout <sec>] [--json]
+      Reopen a saved offline window (auto-detects Pi vs Antigravity when --runtime is omitted)
+  pi-comms windows stop <name|uuid> | --all [--runtime pi|agy] [--json]
+      Close managed window(s) (auto-detects Pi vs Antigravity when --runtime is omitted)
+
+Antigravity setup & direct launch (pi-comms-agy):
   pi-comms-agy install [--copy] [--link-bin] [--force]
       Install ~/.gemini/config/plugins/pi-comms (symlink by default; --copy copies standalone).
       Add --link-bin to also symlink ~/.local/bin/pi-comms-agy (ensure ~/.local/bin is in PATH).
   pi-comms-agy uninstall [--force]       Remove installed plugin and shortcut symlink
   pi-comms-agy list [--all]              List registered pi-comms Antigravity peers
-  pi-comms-agy spawn [--name <label>] [--cwd <dir>] [--model <model>] [--fresh] [--ask-permissions] [--timeout <sec>] [--no-wait] [--json]
-      Open a clean new visible Antigravity terminal window in the workspace (or return if already online there)
-  pi-comms-agy wake <name|uuid> [--cwd <dir>] [--model <model>] [--ask-permissions] [--timeout <sec>] [--no-wait] [--json]
-      Reopen a saved offline Antigravity peer in its saved workspace in a visible terminal window
-  pi-comms-agy stop <name|uuid> | --all [--json]
-      Stop managed Antigravity peer window(s)
-  pi-comms-agy status [--json]           Show online and offline saved Antigravity peers
   pi-comms-agy [--name <label>] [--ask-permissions] [agy...]
       Launch new agy session with /pi-comms:comms-connect
   pi-comms-agy --resume | -r [name|uuid] Resume registered peer (or pick interactively)
@@ -824,8 +828,7 @@ In Antigravity TUI:
   /pi-comms:comms-revoke [peer]                     List approved peers or revoke in both directions
 
 Notes:
-  - Passes --dangerously-skip-permissions to agy by default so peers run unattended; pass --ask-permissions to keep interactive permission prompts.
-  - Extra flags (e.g. --model <model>, --mode auto) forward to agy.
+  - Spawned Antigravity windows pass --dangerously-skip-permissions by default; pass --ask-permissions to keep interactive permission prompts.
   - Default broker & state directory is ~/.pi/agent/comms (even without Pi installed); export the same
     absolute PI_COMMS_BROKER_DIR across Pi and agy shells to isolate or override.`);
 }
@@ -944,7 +947,9 @@ function parsePiSubcommandArgs(argv: string[]): { rawInput: Record<string, unkno
     const readVal = () => {
       if (inline !== undefined) return inline;
       const next = rest[i + 1];
-      if (next === undefined) throw new Error(`INVALID_INPUT: missing value for ${flag}`);
+      if (next === undefined || next.startsWith('-')) {
+        throw new Error(`INVALID_INPUT: missing value for ${flag} (use ${flag}=<value> for values starting with "-")`);
+      }
       i += 1;
       return next;
     };
@@ -989,12 +994,122 @@ async function cmdPiManage(argv: string[]): Promise<void> {
   }
 }
 
-async function main() {
-  const argv = process.argv.slice(2);
-  const first = argv[0];
+function parseWindowsSubcommandArgs(argv: string[]): {
+  rawInput: Record<string, unknown>;
+  defaultRuntime: WindowRuntime;
+  json: boolean;
+} {
+  const [sub, ...rest] = argv;
+  if (!sub || (sub !== 'spawn' && sub !== 'wake' && sub !== 'status' && sub !== 'list' && sub !== 'stop')) {
+    throw new Error('INVALID_INPUT: usage: pi-comms windows <list|spawn|wake|stop> [flags] [--json]');
+  }
+  const action = sub === 'status' ? 'list' : sub;
+  const rawInput: Record<string, unknown> = { action };
+  let defaultRuntime: WindowRuntime = 'pi';
+  let json = false;
+  const positionals: string[] = [];
 
-  if (first === '-h' || first === '--help') {
+  for (let i = 0; i < rest.length; i += 1) {
+    const raw = rest[i];
+    if (raw === '--json') {
+      json = true;
+      continue;
+    }
+    if (raw === '--fresh') {
+      rawInput.fresh = true;
+      continue;
+    }
+    if (raw === '--all') {
+      rawInput.all = true;
+      continue;
+    }
+    if (raw === '--ask-permissions') {
+      rawInput.askPermissions = true;
+      continue;
+    }
+    let flag = raw;
+    let inline: string | undefined;
+    if (raw.startsWith('--') && raw.includes('=')) {
+      const idx = raw.indexOf('=');
+      flag = raw.slice(0, idx);
+      inline = raw.slice(idx + 1);
+    }
+    const readVal = () => {
+      if (inline !== undefined) return inline;
+      const next = rest[i + 1];
+      if (next === undefined || next.startsWith('-')) {
+        throw new Error(`INVALID_INPUT: missing value for ${flag} (use ${flag}=<value> for values starting with "-")`);
+      }
+      i += 1;
+      return next;
+    };
+    if (flag === '--runtime') rawInput.runtime = readVal();
+    else if (flag === '--default-runtime') {
+      const v = readVal();
+      if (v !== 'pi' && v !== 'agy') throw new Error('INVALID_INPUT: --default-runtime must be "pi" or "agy"');
+      defaultRuntime = v;
+    } else if (flag === '--name') rawInput.name = readVal();
+    else if (flag === '--target') rawInput.target = readVal();
+    else if (flag === '--cwd') rawInput.cwd = readVal();
+    else if (flag === '--model') rawInput.model = readVal();
+    else if (flag === '--timeout') {
+      const n = Number(readVal());
+      if (!Number.isFinite(n)) throw new Error('INVALID_INPUT: --timeout must be a number');
+      rawInput.timeoutSeconds = n;
+    } else if (raw.startsWith('-')) {
+      throw new Error(`INVALID_INPUT: unknown flag ${raw}`);
+    } else {
+      positionals.push(raw);
+    }
+  }
+  if ((action === 'wake' || action === 'stop') && !rawInput.target && positionals[0]) {
+    rawInput.target = positionals[0];
+  } else if (action === 'spawn' && !rawInput.name && positionals[0]) {
+    rawInput.name = positionals[0];
+  }
+  return { rawInput, defaultRuntime, json };
+}
+
+async function cmdWindows(argv: string[]): Promise<void> {
+  const { rawInput, defaultRuntime, json } = parseWindowsSubcommandArgs(argv);
+  const stateDir = resolveAgyStateDir(process.env);
+  const intercomDir = getIntercomDirPath(getAgentDirPath(process.env), process.env);
+  const brokerUrl = resolveBrokerEntryUrl(import.meta.url);
+  const res = await manageWindows(rawInput, {
+    defaultRuntime,
+    stateDir,
+    intercomDir,
+    brokerUrl,
+    defaultCwd: process.cwd(),
+    env: process.env,
+    agyRegistry: new PeerRegistry(stateDir),
+    agyDeps: {
+      cliPath: fileURLToPath(import.meta.url),
+      ensurePluginInstalled,
+    },
+  });
+  if (json) {
+    process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+  } else {
+    process.stdout.write(formatWindowManageResult(res, () => false, { host: defaultRuntime }) + '\n');
+  }
+}
+
+declare const __PI_COMMS_UNIFIED_CLI__: boolean | undefined;
+
+export async function runCli(argv: string[] = process.argv.slice(2), opts: { unified?: boolean } = {}) {
+  const first = argv[0];
+  const invokedAsUnified =
+    opts.unified === true ||
+    (typeof __PI_COMMS_UNIFIED_CLI__ !== 'undefined' && __PI_COMMS_UNIFIED_CLI__ === true) ||
+    /^pi-comms(?:\.js|\.cmd|\.exe)?$/i.test((process.argv[1] || '').split(/[\\/]/).pop() || '');
+
+  if (first === '-h' || first === '--help' || (!first && invokedAsUnified)) {
     printHelp();
+    return;
+  }
+  if (first === 'windows') {
+    await cmdWindows(argv.slice(1));
     return;
   }
   if (first === 'install') {
@@ -1271,7 +1386,7 @@ async function main() {
   process.exitCode = outcome.signal ? 1 : (outcome.code ?? 0);
 }
 
-void main().catch((err) => {
+void runCli().catch((err) => {
   const message = err instanceof Error ? err.message : String(err);
   if (process.argv.slice(2).includes('--json')) {
     const code = message.split(':')[0]?.trim() || 'INTERNAL_ERROR';

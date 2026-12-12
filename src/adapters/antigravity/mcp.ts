@@ -29,7 +29,7 @@ import {
   resolveNodeBin,
   resolveTempRunDir,
 } from './paths.ts';
-import { PiManageInput } from './pi-launcher.ts';
+import { WindowManageInput } from './windows.ts';
 import { writeAtomicPrivateJson } from './store.ts';
 
 const runDir = resolveTempRunDir(process.ppid);
@@ -408,32 +408,6 @@ function sendRpc(obj: unknown) {
   process.stdout.write(JSON.stringify(obj) + '\n');
 }
 
-const PeerManageInputSchema = {
-  type: 'object',
-  properties: {
-    runtime: {
-      type: 'string',
-      enum: ['pi', 'agy'],
-      description: 'Target peer runtime: "pi" for a visible Pi terminal window, or "agy" for a visible Antigravity terminal window.',
-    },
-    action: {
-      type: 'string',
-      enum: ['spawn', 'wake', 'list', 'stop'],
-      description: 'Lifecycle action: spawn, wake, list, or stop.',
-    },
-    name: { type: 'string', minLength: 1, description: 'Friendly peer name for spawn.' },
-    target: { type: 'string', minLength: 1, description: 'Saved peer name or exact UUID for wake or stop.' },
-    all: { type: 'boolean', description: 'For stop: stop all currently managed windows for the chosen runtime.' },
-    cwd: { type: 'string', minLength: 1, description: 'Workspace folder for spawn.' },
-    model: { type: 'string', minLength: 1, description: 'Optional model override for spawn or wake.' },
-    fresh: { type: 'boolean', description: 'For spawn: always create a fresh session.' },
-    askPermissions: { type: 'boolean', description: 'Antigravity only: disable --dangerously-skip-permissions.' },
-    timeoutSeconds: { type: 'integer', minimum: 5, maximum: 180, description: 'Max seconds to wait for peer online.' },
-  },
-  required: ['runtime', 'action'],
-  additionalProperties: false,
-};
-
 const TOOL_DEFINITIONS = [
   {
     name: 'comms_peers',
@@ -466,16 +440,10 @@ const TOOL_DEFINITIONS = [
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
-    name: 'comms_peer',
+    name: 'comms_windows',
     description:
-      'Spawn, wake, list, or stop visible Pi or Antigravity peer windows sharing the active pi-comms broker: {runtime:"pi"|"agy", action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, askPermissions?, timeoutSeconds?}. Spawning a brand-new peer automatically creates a remembered pair approval between this Antigravity session and that child peer; waking or finding an already-online peer never auto-approves.',
-    inputSchema: PeerManageInputSchema,
-  },
-  {
-    name: 'comms_pi',
-    description:
-      'Spawn, wake, list, or stop visible Pi terminal windows sharing the active pi-comms broker: {action:"spawn"|"wake"|"list"|"stop", name?, target?, all?, cwd?, model?, fresh?, timeoutSeconds?}. Spawn opens a clean new visible Pi window in the target workspace (or returns already_online if a Pi peer with that name is already online in that same workspace unless fresh:true) and waits until online. Spawning a brand-new Pi peer automatically creates a remembered pair approval between this Antigravity session and that child peer; waking or connecting to a pre-existing peer never auto-approves (ask the user to run /pi-comms:comms-approve <uuid> or /comms approve in Pi if unapproved). Wake explicitly reopens a saved offline Pi peer in its saved workspace (resuming its saved transcript on disk when present). Stop closes live managed Pi window(s). When a saved offline Pi peer needs a live reply via comms_ask, check comms_pi({action:"list"}) and wake it before asking (async comms_message returning queued is already saved by the broker).',
-    inputSchema: PiManageInput,
+      'Open, list, wake, or close visible Pi and Antigravity peer windows sharing the active pi-comms broker: {action:"spawn"|"list"|"wake"|"stop", runtime?:"pi"|"agy", name?, target?, all?, cwd?, model?, fresh?, askPermissions?, timeoutSeconds?}. On spawn, runtime defaults to "agy" when omitted (pass runtime:"pi" for a Pi window). On list, wake, and stop, omit runtime to view or resolve across both Pi and Antigravity automatically. Spawning a brand-new window automatically creates a remembered pair approval; waking or matching an already-online window never auto-approves.',
+    inputSchema: WindowManageInput,
   },
 ];
 
@@ -530,8 +498,7 @@ async function handleRpc(msg: {
     else if (toolName === 'comms_ask') result = await adapter.toolAsk(args);
     else if (toolName === 'comms_inspect') result = await adapter.toolInspect(args);
     else if (toolName === 'comms_status') result = await adapter.toolStatus();
-    else if (toolName === 'comms_peer') result = await adapter.toolPeer(args);
-    else if (toolName === 'comms_pi') result = await adapter.toolPi(args);
+    else if (toolName === 'comms_windows') result = await adapter.toolWindows(args);
     else {
       if (id !== undefined) {
         sendRpc({ jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${rawName}` } });
