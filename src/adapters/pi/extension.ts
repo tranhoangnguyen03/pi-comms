@@ -10,6 +10,7 @@ import { sendExactSession } from '../../transport/send.ts';
 import { connect } from '../../transport/start.ts';
 import { IntercomClient } from '../../transport/broker/client.ts';
 import { randomUUID } from 'node:crypto';
+import { closeSync, openSync, readSync } from 'node:fs';
 import { PAIR_APPROVAL_FEATURE, DURABLE_MAILBOX_FEATURE, type BrokerRuntimeInfo, type SessionInfo, type PairStatus, type Message as WireMessage } from '../../transport/types.ts';
 import { registerInlineCards, type CardMessage } from './inline-card.ts';
 import {
@@ -29,6 +30,30 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const HELP = 'Stop ends the current run; later peers may wake it. Pause holds peer admission/wakes, not current work or already-posted content. /comms windows | approve | revoke | pause | resume | status | inspect | requests';
 const errorCode = (error: unknown, fallback = 'TARGET_UNAVAILABLE') =>
   (error instanceof Error ? error.message : String(error)).split(':')[0]?.trim() || fallback;
+
+const LAST_SESSION_SYM = Symbol.for('pi-comms:last-pi-session-id');
+
+function readSessionIdFromFile(filePath?: string): string | undefined {
+  if (!filePath || typeof filePath !== 'string') return undefined;
+  try {
+    const fd = openSync(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(4096);
+      const n = readSync(fd, buf, 0, buf.length, 0);
+      if (n <= 0) return undefined;
+      const firstLine = buf.subarray(0, n).toString('utf8').split(/\r?\n/, 1)[0]?.trim();
+      if (!firstLine) return undefined;
+      const header = JSON.parse(firstLine) as { type?: unknown; id?: unknown };
+      return header?.type === 'session' && typeof header.id === 'string' && UUID_RE.test(header.id)
+        ? header.id
+        : undefined;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
 
 export function formatBrokerOutdatedError(
   info: BrokerRuntimeInfo | undefined,
@@ -447,7 +472,10 @@ export default function comms(pi: ExtensionAPI) {
   }
   let lastSessionId: string | undefined;
   async function stopRuntime() {
-    if (runtime?.self) lastSessionId = runtime.self;
+    if (runtime?.self) {
+      lastSessionId = runtime.self;
+      (globalThis as Record<symbol, unknown>)[LAST_SESSION_SYM] = runtime.self;
+    }
     stopped = true; endAsks('context-lost'); lifetime.abort(); records?.close();
     if (timer) clearInterval(timer); timer = undefined;
     const old = client; client = undefined; runtime = undefined; records = undefined; asks = undefined; ctx = undefined; connecting = undefined;
@@ -457,11 +485,20 @@ export default function comms(pi: ExtensionAPI) {
     lastWidget = null; lastStatus = undefined; connectionError = undefined; connectionErrorDetail = undefined; nextReconnect = 0; reconnectDelay = 1000;
     await old?.disconnect();
   }
-  pi.on('session_start', async (_event, context) => {
-    const previousSessionId = runtime?.self ?? lastSessionId;
+  pi.on('session_start', async (event, context) => {
+    const isNewSession = event?.reason === 'new';
+    const previousSessionId = isNewSession
+      ? (readSessionIdFromFile(event?.previousSessionFile) ??
+        runtime?.self ??
+        lastSessionId ??
+        (typeof (globalThis as Record<symbol, unknown>)[LAST_SESSION_SYM] === 'string'
+          ? ((globalThis as Record<symbol, unknown>)[LAST_SESSION_SYM] as string)
+          : undefined))
+      : undefined;
     await stopRuntime();
     ctx = context; stopped = false; lifetime = new AbortController();
     const self = context.sessionManager.getSessionId();
+    (globalThis as Record<symbol, unknown>)[LAST_SESSION_SYM] = self;
     runtimeId = randomUUID();
     const log = new NativeSessionRecords(self, getAgentDirPath(), {
       getSessionId: () => context.sessionManager.getSessionId(), getSessionFile: () => context.sessionManager.getSessionFile(),
@@ -484,33 +521,37 @@ export default function comms(pi: ExtensionAPI) {
     context.ui.notify(`pi-comms ready. ${note}\n${RESET}\nStop ends a run; /comms pause holds peer messages. /comms shows status.`, current.holdReason() ? 'warning' : 'info');
     if (!current.holdReason()) try { await ensureConnection(); } catch { /* Tools/status expose the connection failure. */ }
     if (stopped || ctx !== context) return;
-    // Seamlessly carry over direct children across /new or session switches in the same Pi window (no nagging prompts).
-    if (previousSessionId && previousSessionId !== self) {
+    // Seamlessly carry over direct children across /new in the same Pi window (no nagging prompts).
+    if (isNewSession && previousSessionId && previousSessionId !== self) {
       const carrySignal = lifetime.signal;
-      void transferWindowLineage(previousSessionId, self, {
-        defaultCwd: context.cwd || process.cwd(),
-        callerName: pi.getSessionName() ?? undefined,
-      }).then(async (transferred) => {
-        if (stopped || runtime !== current || carrySignal.aborted || current.holdReason()) return;
-        for (const item of transferred) {
-          if (item.revoked || current.approval(item.sessionId)?.remembered) continue;
-          try {
-            const pairState = await submitPairDecision(
-              item.sessionId,
-              'remembered',
-              'Auto-approved carried-over child after /new',
-              current,
-              carrySignal,
-            );
-            if (stopped || runtime !== current || carrySignal.aborted) return;
-            current.syncPairStatus(pairState, item.name ?? name(item.sessionId));
-          } catch {
-            // Peer may be offline right now; skip silently.
+      try {
+        const transferred = await transferWindowLineage(previousSessionId, self, {
+          defaultCwd: context.cwd || process.cwd(),
+          callerName: pi.getSessionName() ?? undefined,
+        });
+        if (!stopped && runtime === current && !carrySignal.aborted && !current.holdReason()) {
+          for (const item of transferred) {
+            if (item.revoked || current.approval(item.sessionId)?.remembered) continue;
+            try {
+              const pairState = await submitPairDecision(
+                item.sessionId,
+                'remembered',
+                'Auto-approved carried-over child after /new',
+                current,
+                carrySignal,
+              );
+              if (stopped || runtime !== current || carrySignal.aborted) break;
+              current.syncPairStatus(pairState, item.name ?? name(item.sessionId));
+            } catch {
+              // Peer may be offline right now; skip silently.
+            }
           }
+          admitAsks();
+          status();
         }
-        admitAsks();
-        status();
-      }).catch(() => undefined);
+      } catch {
+        // Best-effort carry-over on /new.
+      }
     }
     timer = setInterval(() => {
       if (runtime !== current || stopped) return;

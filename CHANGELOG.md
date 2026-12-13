@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.6.1] - 2026-12-13
+
+- **Lineage-based window authority & multi-squad isolation:**
+  - Persist window parent/child lineage, saved `askPermissions` mode, and explicit revocations in `<stateDir>/lineage.json` across both Pi and Antigravity.
+  - Scope routine agent `comms_windows` actions (`list` default `scope: "mine"`, same-name reuse on `spawn`, `wake`, `stop`, and `stop all: true`) strictly to the caller's own descendants so parallel squads never collide or close each other's windows.
+- **Ownership implies chat approval (except explicit revoke):**
+  - Opening a child window, taking over a teammate/squad, or carrying children across `/new` or `/clear` automatically grants remembered chat approval — while always honoring explicit revocations (including child-initiated revocations).
+- **Frictionless `/new` and `/clear` carry-over & Antigravity subagent fix:**
+  - Clearing a Main chat clears Main's conversation memory and fences old messages while silently carrying direct children and non-revoked approvals forward (in Pi, reading `event.previousSessionFile` across extension reloads on `/new`).
+  - Ignore Antigravity subagent hooks where `rootConversationId && rootConversationId !== conversationId` so launching background subagents never hijacks or locks out the root chat.
+- **Plain-English Take over & Clean up leftovers (host-enforced human confirmation):**
+  - Add `comms_windows({ action: "takeover", target | targets | fromOwner })` and `comms_windows({ action: "cleanup", mode: "scan" | "close_orphans" | "takeover_orphans" | "prune_only" })`, plus `pi-comms cleanup` and `/comms windows` takeover/cleanup flows.
+  - Enforce native human final approval before crossing lineage boundaries (Cancel-first `ctx.ui.select` in Pi; `PreToolUse` `force_ask` in Antigravity), while keeping `list scope: "all"` and `cleanup mode: "scan"` strictly read-only.
+
+## [0.6.0] - 2026-12-12
+
+- Unify visible window lifecycle management under `comms_windows` (`spawn`, `list`, `wake`, `stop`) and the `pi-comms` CLI across Pi and Antigravity, with typed MCP `structuredContent` outputs and symmetric Pi ↔ Antigravity spawning.
+
 ## [0.5.0] - 2026-12-11
 
 - Add bidirectional visible peer window management across Windows, macOS, and Linux sharing the active `PI_COMMS_BROKER_DIR`:

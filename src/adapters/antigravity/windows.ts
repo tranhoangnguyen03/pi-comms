@@ -453,11 +453,11 @@ async function listBothRuntimes(
   }
   for (const s of brokerSessions) {
     onlineIds.add(s.id);
-    if (s.name) namesById.set(s.id, s.name);
+    if (s.name && s.name !== s.id) namesById.set(s.id, s.name);
   }
   for (const p of [...rawAgy, ...rawPi]) {
     if (p.status === 'online') onlineIds.add(p.id);
-    if (p.name) namesById.set(p.id, p.name);
+    if (p.name && p.name !== p.id) namesById.set(p.id, p.name);
   }
 
   const enrich = (p: UnifiedWindowPeerItem): UnifiedWindowPeerItem => {

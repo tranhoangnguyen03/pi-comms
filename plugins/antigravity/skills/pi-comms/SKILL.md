@@ -28,11 +28,12 @@ In Antigravity CLI, `pi-comms` MCP tools are normally lazy MCP tools under `Serv
 - **Spawn a window:** `comms_windows({ action: "spawn", name: "researcher" })` opens a new visible Antigravity window by default (pass `runtime: "pi"` for Pi). Reusing an already-online window only happens inside your own lineage; a same-named window in another squad opens a fresh child instead.
 - **Ownership implies approval (except explicit revoke):** Spawning a child, taking over a teammate/squad, or carrying children across `/clear` grants remembered chat approval automatically — unless the user explicitly revoked that pair (revoked stays revoked while close control remains). Waking a saved window preserves its original permission mode (`askPermissions`) and never steals another chat's window.
 - **Seamless `/clear` carry-over & subagent safety:** `/clear` fences old pre-`/clear` messages while carrying your owned windows forward to the fresh chat. Spawning helper subagents inside Antigravity never hijacks or locks out the root chat's `pi-comms` connection.
-- **Take over & Clean up (always human-approved):**
+- **Take over & Clean up (always human-approved, never ask twice):**
   - When the user asks to take over a leftover squad, switch a teammate from Chat A to Chat B, or clean up leftover windows:
     1. Inspect read-only first: `comms_windows({ action: "list", scope: "all" })` or `comms_windows({ action: "cleanup", mode: "scan" })`.
-    2. Explain what you found in plain English (no raw IDs needed from the user).
-    3. Call `takeover` (with `target`, `targets`, or `fromOwner`) or `cleanup` (`close_orphans` | `takeover_orphans` | `prune_only`) — Antigravity's `PreToolUse` hook automatically pops a native human final-approval prompt before ownership changes or leftovers close. Active teams and saved chat transcripts are never touched by cleanup.
+    2. Preview in **one plain-English sentence** what will move or close (no raw IDs needed from the user).
+    3. Call `takeover` (with `target`, `targets`, or `fromOwner`) or `cleanup` (`close_orphans` | `takeover_orphans` | `prune_only`) directly — Antigravity's `PreToolUse` hook pops the single native human final-approval prompt. Do **not** ask for separate chat consent first and then trigger approval again. Active teams and saved chat transcripts are never touched by cleanup.
+- **Turn-end mail delivery timing (important on Antigravity):** Incoming peer messages are queued and delivered when your current turn ends (Stop hook), not mid-turn. After dispatching async work via `comms_message`, finish your turn (and let the user know replies will arrive once the turn finishes) instead of polling or resending because a teammate looks quiet.
 - **Wake & stop your lineage:** Omit `runtime` on `list`, `wake`, and `stop` to resolve across both Pi and Antigravity automatically. Wake a saved offline window before `comms_ask` when you need a live reply; do **not** resend an already `queued` async `comms_message`.
 
 ## Operational Rules

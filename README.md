@@ -70,7 +70,7 @@ Once `pi-comms` is installed in Pi (with `agy` logged in via `agy login`), you c
      - **Pi sends first (unapproved pre-existing peer):** Pi opens its first-contact dialog (`Allow this session` default, or `Allow & remember`) and immediately sends upon approval.
      - **Antigravity sends first (unapproved pre-existing peer):** Run `/pi-comms:comms-approve <peer-uuid>` in Antigravity (remembered by default; `--session` optional) — or `/comms approve <agy-conv-id>` in Pi — then send.
 4. **Revoke from either side:** Run `/comms revoke` in Pi or `/pi-comms:comms-revoke` in Antigravity to end the pair in both directions, cancel active asks, and drop undelivered broker mail. *(If a remembered Pi peer is currently offline after an Antigravity restart without a cached name, run `/pi-comms:comms-revoke` in Antigravity to see its UUID and revoke by exact UUID.)*
-5. **Restart & upgrade:** Remembered pairs, Pi saved sessions, `pi-comms-agy --resume`, `comms_windows({ action: "wake", target })`, and F12 offline durable mail all survive restarts. To upgrade, run `pi update` and restart open `agy`/Pi sessions (note `/clear` in Antigravity creates a new conversation ID that must run `/pi-comms:comms-connect` and be re-approved).
+5. **Restart, `/clear`, & upgrade:** Remembered pairs, Pi saved sessions, `pi-comms-agy --resume`, `comms_windows({ action: "wake", target })`, and F12 offline durable mail all survive restarts. Running `/new` in Pi or `/clear` in Antigravity clears Main's own conversation memory and fences old messages while silently carrying your owned windows and non-revoked approvals forward with zero permission prompts (in a manually opened Antigravity chat that hasn't opted in yet, run `/pi-comms:comms-connect` once). To upgrade, run `pi update` (or `pi-comms install` for Antigravity) and restart open `agy`/Pi sessions.
 
 ### 2. Pi only
 
@@ -144,7 +144,8 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on Windows, macOS, and 
 | **Pause / Resume & Windows UI** | `/comms windows`, `/comms pause`, `/comms resume`, `/comms requests`, `/comms inspect` | `pi-comms windows` CLI (model uses `comms_windows` / `comms_inspect`) |
 | **Agent MCP / Pi tools** | 5 tools (`comms_peers`, `comms_message`, `comms_ask`, `comms_inspect`, `comms_windows`) | 6 tools (`comms_peers`, `comms_message`, `comms_ask`, `comms_inspect`, `comms_status`, `comms_windows` — all with MCP `structuredContent`) |
 | **History & F12 offline mail** | Saved Pi session records + broker mailbox | `<brokerDir>/agy-state/conversations/<uuid>.jsonl` + broker mailbox |
-| **`/clear` or `/new`** | Clears chat memory and silently carries your owned windows + approvals forward (zero prompts) | Fences old pre-`/clear` messages (`E_CONVERSATION_FENCED`), silently carries owned windows forward, and ignores helper subagent hooks |
+| **Delivery timing while busy** | Can deliver / steer promptly mid-turn | Queues incoming peer mail until the current turn finishes (finish your turn so replies arrive) |
+| **`/clear` or `/new`** | Clears Main's conversation memory and silently carries your owned windows + non-revoked approvals forward (zero prompts) | Clears Main's conversation memory, fences old messages (`E_CONVERSATION_FENCED`), silently carries owned windows + non-revoked approvals forward, and ignores helper subagent hooks |
 | **Max message payload** | `900,000` serialized bytes | `900,000` outgoing / `96 KiB` CLI injection inline (`24 KiB` on Windows; larger bodies fetched via `comms_inspect`) |
 | **Platform** | Node `>=22.19.0` (Windows, Linux, macOS) | Node `>=22.19.0` (Windows, macOS, Linux) |
 
