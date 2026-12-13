@@ -2263,12 +2263,17 @@ export async function cmdWake(argv: string[], deps: LauncherDeps, env: NodeJS.Pr
 export async function runAgyStatus(
   argv: string[],
   env: NodeJS.ProcessEnv = process.env,
+  statusOpts: { skipPrune?: boolean } = {},
 ): Promise<{ payload: { ok: true; brokerOnline: boolean; peers: AgyPeerStatusItem[] }; json: boolean }> {
   const opts = parseStatusArgs(argv);
   const stateDir = resolveAgyStateDir(env);
   const brokerEntryUrl = resolveBrokerEntryUrl(import.meta.url);
-  const managedInstances = pruneStaleInstances(stateDir);
-  await reconcileLaunchClaims(stateDir, managedInstances);
+  const managedInstances = statusOpts.skipPrune
+    ? readManagedInstances(stateDir).filter((inst) => isManagedInstanceLive(inst))
+    : pruneStaleInstances(stateDir);
+  if (!statusOpts.skipPrune) {
+    await reconcileLaunchClaims(stateDir, managedInstances);
+  }
   const { brokerOnline, sessions: onlineSessions } = await queryOnlineSessions(brokerEntryUrl, env, {
     startBrokerIfMissing: false,
   });

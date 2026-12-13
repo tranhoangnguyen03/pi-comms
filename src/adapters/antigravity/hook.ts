@@ -39,6 +39,62 @@ interface HookInput {
   transcriptPath?: string;
   cwd?: string;
   terminationReason?: string;
+  toolCall?: {
+    id?: string;
+    name?: string;
+    args?: Record<string, unknown>;
+  };
+}
+
+function buildPreToolUseDecision(toolCall?: HookInput['toolCall']): { decision: 'allow' | 'force_ask'; reason?: string } | null {
+  if (!toolCall || typeof toolCall.name !== 'string') return null;
+  const toolName = toolCall.name;
+  const rawArgs = toolCall.args && typeof toolCall.args === 'object' ? toolCall.args : {};
+  let winArgs: Record<string, unknown> | null = null;
+  if (toolName === 'call_mcp_tool') {
+    if (rawArgs.ToolName !== 'comms_windows') return null;
+    winArgs =
+      rawArgs.Arguments && typeof rawArgs.Arguments === 'object'
+        ? (rawArgs.Arguments as Record<string, unknown>)
+        : {};
+  } else if (toolName === 'comms_windows' || toolName.endsWith('/comms_windows') || toolName.endsWith('__comms_windows')) {
+    winArgs = rawArgs;
+  } else {
+    return null;
+  }
+
+  const action = typeof winArgs.action === 'string' ? winArgs.action : '';
+  if (action === 'takeover') {
+    const targetDesc =
+      typeof winArgs.fromOwner === 'string'
+        ? `all teammates from "${winArgs.fromOwner}"`
+        : Array.isArray(winArgs.targets) && winArgs.targets.length > 0
+          ? `${winArgs.targets.length} teammate(s)`
+          : typeof winArgs.target === 'string'
+            ? `"${winArgs.target}"`
+            : 'the selected teammate(s)';
+    return {
+      decision: 'force_ask',
+      reason: `Allow this chat to take over ownership of ${targetDesc} (and automatically approve chat with them unless previously revoked)?`,
+    };
+  }
+  if (action === 'cleanup') {
+    const mode = typeof winArgs.mode === 'string' ? winArgs.mode : 'scan';
+    if (mode === 'scan') {
+      return { decision: 'allow' };
+    }
+    const modeDesc =
+      mode === 'close_orphans'
+        ? 'close leftover windows with no active boss and clear dead crash records (active teams and saved chat history will NOT be touched)'
+        : mode === 'takeover_orphans'
+          ? 'take over all leftover windows with no active boss into this chat (and approve chat with them)'
+          : 'clear dead crash records and repair broken ownership links (no live windows will be closed)';
+    return {
+      decision: 'force_ask',
+      reason: `Allow cleanup to ${modeDesc}?`,
+    };
+  }
+  return { decision: 'allow' };
 }
 
 type NoticeTone = 'success' | 'info' | 'error';
@@ -365,6 +421,12 @@ async function main() {
   }
 
   const hookEventName = input.hookEventName?.trim() || '';
+  if (hookEventName === 'PreToolUse') {
+    const decision = buildPreToolUseDecision(input.toolCall);
+    process.stdout.write(JSON.stringify(decision ?? { decision: 'allow' }) + '\n');
+    return;
+  }
+
   const rawConvId = input.conversationId?.trim() || '';
   let conversationId: string | null = null;
   if (rawConvId) {

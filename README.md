@@ -7,7 +7,7 @@
 ### Why `pi-comms`?
 
 - **One local crew across harnesses (`pi ↔ pi`, `agy ↔ agy`, `pi ↔ agy`):** Zero cloud relay and zero runtime dependencies — Pi extensions, terminal `agy` sessions, and standalone `agy` teams collaborate over a local Unix socket (`broker.sock`) or Windows named pipe.
-- **Symmetric visible window management (`comms_windows` & `pi-comms windows`):** From either Pi or Antigravity, spawn, list, wake, or close visible Pi and Antigravity terminal windows (`wt.exe` / PowerShell on Windows, `Terminal.app` on macOS, desktop terminals on Linux) without remembering which runtime owns a saved window on `list`/`wake`/`stop`.
+- **Lineage-scoped window management (`comms_windows`, `pi-comms windows`, `pi-comms cleanup`):** From either Pi or Antigravity, open, list, wake, close, take over, or clean up visible Pi and Antigravity terminal windows (`wt.exe` / PowerShell on Windows, `Terminal.app` on macOS, desktop terminals on Linux). Each Main chat owns only its own descendants so separate squads never collide or close each other's windows, while global cleanup and ownership takeovers always ask your final approval once.
 - **Keep chatting while your crew works asynchronously:** Dispatch tasks with `comms_message` and return immediately; workers run in their own windows and push results back on reusable `respondTo` handles automatically — or ask up to 30 peers in parallel with a single `comms_ask` batch.
 - **Survives restarts, `/resume`, and offline gaps:** Remembered approvals, saved Pi/AGY histories, return handles, and F12 offline mail persist across restarts. Offline Antigravity peers and managed offline Pi peers wake back up with their exact conversation/session ID and history intact.
 - **You always stay at the helm:** Exact session addressing (zero unapproved blind broadcasts), one-click consent in Pi or zero-LLM `/pi-comms:comms-approve` in Antigravity, instant two-way revocation, `/comms windows`, `/comms pause`/`resume`, and human-input priority — plus you can click straight into any spawned window at any time to observe or steer manually.
@@ -135,7 +135,7 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on Windows, macOS, and 
 | Capability | Pi | Antigravity (`agy`) |
 | --- | --- | --- |
 | **Opt-in** | Automatic when loaded | Explicit per conversation (`pi-comms-agy` or `/pi-comms:comms-connect`) |
-| **Spawn / wake peer windows** | `comms_windows` (`spawn`, `list`, `wake`, `stop`) for Pi & AGY; `/comms windows` human menu | `comms_windows` (`spawn`, `list`, `wake`, `stop`) for Pi & AGY; `pi-comms windows` CLI |
+| **Spawn / wake / takeover / cleanup** | `comms_windows` (`spawn`, `list`, `wake`, `stop`, `takeover`, `cleanup`); `/comms windows` human menu | `comms_windows` (same 6 actions, native `PreToolUse` approval on takeover/cleanup); `pi-comms windows` / `pi-comms cleanup` CLI |
 | **Friendly name** | `pi --name <label>` or `/name` | `pi-comms-agy --name <label>` or `/rename` |
 | **Approve command** | Inline dialog on send, or `/comms approve [id]` | Human-only `/pi-comms:comms-approve [peer] [--session] [topic]` |
 | **Default approval lifetime** | **Session-only** (`Allow this session`) | **Remembered** across restarts (`--session` for session-only) |
@@ -144,7 +144,7 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on Windows, macOS, and 
 | **Pause / Resume & Windows UI** | `/comms windows`, `/comms pause`, `/comms resume`, `/comms requests`, `/comms inspect` | `pi-comms windows` CLI (model uses `comms_windows` / `comms_inspect`) |
 | **Agent MCP / Pi tools** | 5 tools (`comms_peers`, `comms_message`, `comms_ask`, `comms_inspect`, `comms_windows`) | 6 tools (`comms_peers`, `comms_message`, `comms_ask`, `comms_inspect`, `comms_status`, `comms_windows` — all with MCP `structuredContent`) |
 | **History & F12 offline mail** | Saved Pi session records + broker mailbox | `<brokerDir>/agy-state/conversations/<uuid>.jsonl` + broker mailbox |
-| **`/clear` or fork** | New ID needs its own approval | `/clear` fences old handles (`E_CONVERSATION_FENCED`); run `/pi-comms:comms-connect` + approve again |
+| **`/clear` or `/new`** | Clears chat memory and silently carries your owned windows + approvals forward (zero prompts) | Fences old pre-`/clear` messages (`E_CONVERSATION_FENCED`), silently carries owned windows forward, and ignores helper subagent hooks |
 | **Max message payload** | `900,000` serialized bytes | `900,000` outgoing / `96 KiB` CLI injection inline (`24 KiB` on Windows; larger bodies fetched via `comms_inspect`) |
 | **Platform** | Node `>=22.19.0` (Windows, Linux, macOS) | Node `>=22.19.0` (Windows, macOS, Linux) |
 
@@ -156,9 +156,14 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on Windows, macOS, and 
 comms_windows({action: "spawn", name: "worker-1"})                   // open visible window (defaults to caller's runtime)
 comms_windows({action: "spawn", runtime: "agy", name: "researcher"}) // open visible Antigravity window explicitly
 comms_windows({action: "spawn", runtime: "pi", name: "backend"})     // open visible Pi window explicitly
-comms_windows({action: "list"})                                      // list online & saved offline Pi + AGY windows
-comms_windows({action: "wake", target: "researcher"})                // reopen saved offline window (auto-detects runtime)
-comms_windows({action: "stop", target: "researcher"})                // close managed window (auto-detects runtime)
+comms_windows({action: "list"})                                      // list windows in your lineage (default scope:"mine")
+comms_windows({action: "list", scope: "all"})                        // inspect all windows + owners/leftovers (read-only)
+comms_windows({action: "wake", target: "researcher"})                // reopen your saved offline window (auto-detects runtime)
+comms_windows({action: "stop", target: "researcher"})                // close your managed window (or {action: "stop", all: true} for your subtree)
+comms_windows({action: "takeover", target: "old-helper"})            // move a leftover or another chat's teammate here (asks human approval)
+comms_windows({action: "takeover", fromOwner: "yesterday-main"})     // move an entire old Main's squad here (asks human approval)
+comms_windows({action: "cleanup"})                                   // dry-run scan of leftover windows & dead records
+comms_windows({action: "cleanup", mode: "close_orphans"})            // close leftovers & tidy dead records (asks human approval)
 comms_peers({})
 comms_message({to: "Reviewer", subject: "Risk review", text: "Review the current diff."})
 comms_message({respondTo: "<return handle>", text: "The retry can duplicate a write."})
@@ -177,6 +182,19 @@ comms_status({}) // Antigravity only: conversationId, enabled, connected, hasLiv
 Send is asynchronous; ask waits for the first linked reply to each independent request. **A reply is not task completion.** Common outputs are plain text alongside matching typed structured payloads (`details` in Pi; MCP `structuredContent` in Antigravity). A send reports acceptance without promising a reply. An ask reports `Reviewer — Reply received`, the full answer and a reusable return handle. Timeout says the wait ended and a late reply can still arrive. Sent means transport accepted, not read or completed.
 
 **Do not send courtesy, formality, acknowledgement-only or closing messages. No “thanks”, “you’re welcome”, “understood”, or “standing by” messages. Send only requested information, necessary questions, corrections or material updates. Once the task is satisfied, stop messaging.** This is guidance, not filtering: substantive polite messages, corrections and late useful answers remain allowed.
+
+---
+
+## Lineage ownership, Take over & Clean up
+
+When you run multiple squads or helpers on the same machine, `pi-comms` tracks **who opened each window** so separate teams never clash:
+
+- **One simple rule for AI chats:** Each Main chat owns only the windows it opened (plus any helpers its children opened). Routine `list` (default `scope: "mine"`), same-name reuse on `spawn`, `wake`, `stop`, and `stop all` stay strictly inside that chat's own lineage — Main A can never accidentally close or wake Main B's windows.
+- **Ownership implies approval (except explicit revoke):** Opening a child window, taking over a teammate/squad, or carrying children across `/clear` / `/new` grants remembered chat approval automatically. If you explicitly revoked chat with a teammate (`/comms revoke` or `/pi-comms:comms-revoke`), chat stays revoked until you re-approve (while close control remains).
+- **Frictionless `/clear` and `/new`:** Clearing a Main window clears its chat memory (old messages stay fenced) and silently carries your owned windows and approvals over to the fresh chat with zero permission prompts.
+- **Take over (guided by Main, or 1 click in `/comms windows` / `/squads`):** Ask any Main in plain English (*"Take over yesterday's checkout squad"* or *"Take over old-helper from Chat A"*). Main inspects read-only (`list scope: "all"`), summarizes the change, and triggers **one native human final-approval prompt** (in Pi or Antigravity `PreToolUse`) before switching ownership and granting chat approval.
+- **Clean up leftovers (guided by Main, `/comms windows`, `/squads` → Windows → `c`, or `pi-comms cleanup`):** Scans for open windows whose boss is gone, crashed/dead tracking records, and broken links. Agent tool calls and UI menus always preview first and require your final confirmation before acting; the terminal CLI (`pi-comms cleanup`) defaults to read-only `scan` preview and executes directly only when you explicitly pass `--mode close_orphans|takeover_orphans|prune_only`. Cleanup never touches active teams, never closes manually opened windows, and never deletes saved chat transcripts.
+- **Honest scope:** Lineage is a guardrail against accidental cross-squad interference across cooperating agents on one machine; for strict adversarial isolation between separate teams, give each team its own `PI_COMMS_BROKER_DIR`.
 
 ---
 

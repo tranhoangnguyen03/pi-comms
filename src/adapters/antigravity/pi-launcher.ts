@@ -156,6 +156,7 @@ export interface ManagePiPeerOptions {
   env?: NodeJS.ProcessEnv;
   agyRegistry?: PeerRegistry;
   listOnlineSessions?: () => Promise<SessionInfo[]>;
+  skipPrune?: boolean;
 }
 
 const DEFAULT_PI_WAIT_TIMEOUT_MS = 30_000;
@@ -745,7 +746,7 @@ async function syncSavedPeersFromOnline(
 
 async function queryPiState(
   opts: ManagePiPeerOptions,
-  options: { requireBroker?: boolean; env?: NodeJS.ProcessEnv } = {},
+  options: { requireBroker?: boolean; skipPrune?: boolean; env?: NodeJS.ProcessEnv } = {},
 ): Promise<{
   brokerOnline: boolean;
   allOnlineSessions: SessionInfo[];
@@ -754,7 +755,9 @@ async function queryPiState(
   liveInstances: ManagedPiInstanceRecord[];
 }> {
   const env = options.env ?? opts.env ?? process.env;
-  let liveInstances = pruneStalePiInstances(opts.stateDir);
+  let liveInstances = options.skipPrune
+    ? readManagedPiInstances(opts.stateDir).filter((inst) => isManagedPiInstanceLive(inst))
+    : pruneStalePiInstances(opts.stateDir);
   let savedPeers = readManagedPiPeers(opts.stateDir);
 
   if (opts.listOnlineSessions) {
@@ -1460,7 +1463,7 @@ export async function managePiPeer(
   const timeoutMs = (rawInput.timeoutSeconds ?? DEFAULT_PI_WAIT_TIMEOUT_MS / 1000) * 1000;
 
   if (rawInput.action === 'list') {
-    const state = await queryPiState(opts, { env });
+    const state = await queryPiState(opts, { env, skipPrune: opts.skipPrune });
     return {
       ok: true,
       action: 'listed',

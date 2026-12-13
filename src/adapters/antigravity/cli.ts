@@ -32,7 +32,14 @@ import {
   updateInstanceFileLocked,
 } from './launcher.ts';
 import { formatPiManageResult, managePiPeer, validatePiManageInput } from './pi-launcher.ts';
-import { formatWindowManageResult, manageWindows, type WindowRuntime } from './windows.ts';
+import { setParentRevocation } from './lineage.ts';
+import {
+  formatWindowManageResult,
+  manageWindows,
+  transferLineageOnSessionSwitch,
+  type WindowAuthority,
+  type WindowRuntime,
+} from './windows.ts';
 import { getAgentDirPath, getIntercomDirPath } from '../../transport/broker/paths.ts';
 import {
   getEnvPath,
@@ -796,14 +803,19 @@ function printHelp() {
   console.log(`pi-comms — Visible Pi & Antigravity peer window manager (and pi-comms-agy shortcut)
 
 Unified window commands (Pi & Antigravity):
-  pi-comms windows list [--runtime pi|agy] [--json]
-      List open and saved offline Pi and Antigravity peer windows
+  pi-comms windows list [--runtime pi|agy] [--scope mine|all] [--json]
+      List open and saved offline Pi and Antigravity windows with ownership status
   pi-comms windows spawn [--runtime pi|agy] [--name <label>] [--cwd <dir>] [--model <model>] [--fresh] [--ask-permissions] [--timeout <sec>] [--json]
       Open a new visible Pi or Antigravity window in the workspace
   pi-comms windows wake <name|uuid> [--runtime pi|agy] [--model <model>] [--ask-permissions] [--timeout <sec>] [--json]
       Reopen a saved offline window (auto-detects Pi vs Antigravity when --runtime is omitted)
   pi-comms windows stop <name|uuid> | --all [--runtime pi|agy] [--json]
       Close managed window(s) (auto-detects Pi vs Antigravity when --runtime is omitted)
+  pi-comms windows takeover <name|uuid> | --from-owner <name|uuid> --to <session-uuid> [--runtime pi|agy] [--json]
+      Switch ownership of a teammate or leftover squad to a target Main chat
+  pi-comms windows cleanup [--mode scan|close_orphans|takeover_orphans|prune_only] [--to <session-uuid>] [--runtime pi|agy] [--json]
+  pi-comms cleanup [same flags]
+      Preview (default: scan) or clean up leftover windows with no active boss and dead crash records
 
 Antigravity setup & direct launch (pi-comms-agy):
   pi-comms-agy install [--copy] [--link-bin] [--force]
@@ -997,17 +1009,35 @@ async function cmdPiManage(argv: string[]): Promise<void> {
 function parseWindowsSubcommandArgs(argv: string[]): {
   rawInput: Record<string, unknown>;
   defaultRuntime: WindowRuntime;
+  callerId?: string;
+  callerName?: string;
+  authority: WindowAuthority;
+  toOwnerId?: string;
   json: boolean;
 } {
   const [sub, ...rest] = argv;
-  if (!sub || (sub !== 'spawn' && sub !== 'wake' && sub !== 'status' && sub !== 'list' && sub !== 'stop')) {
-    throw new Error('INVALID_INPUT: usage: pi-comms windows <list|spawn|wake|stop> [flags] [--json]');
+  if (
+    !sub ||
+    (sub !== 'spawn' &&
+      sub !== 'wake' &&
+      sub !== 'status' &&
+      sub !== 'list' &&
+      sub !== 'stop' &&
+      sub !== 'takeover' &&
+      sub !== 'cleanup')
+  ) {
+    throw new Error('INVALID_INPUT: usage: pi-comms windows <list|spawn|wake|stop|takeover|cleanup> [flags] [--json]');
   }
   const action = sub === 'status' ? 'list' : sub;
   const rawInput: Record<string, unknown> = { action };
   let defaultRuntime: WindowRuntime = 'pi';
+  let callerId: string | undefined;
+  let callerName: string | undefined;
+  let authority: WindowAuthority = 'global';
+  let toOwnerId: string | undefined;
   let json = false;
   const positionals: string[] = [];
+  const targetsList: string[] = [];
 
   for (let i = 0; i < rest.length; i += 1) {
     const raw = rest[i];
@@ -1048,9 +1078,29 @@ function parseWindowsSubcommandArgs(argv: string[]): {
       const v = readVal();
       if (v !== 'pi' && v !== 'agy') throw new Error('INVALID_INPUT: --default-runtime must be "pi" or "agy"');
       defaultRuntime = v;
-    } else if (flag === '--name') rawInput.name = readVal();
-    else if (flag === '--target') rawInput.target = readVal();
-    else if (flag === '--cwd') rawInput.cwd = readVal();
+    } else if (flag === '--scope') {
+      const v = readVal();
+      if (v !== 'mine' && v !== 'all') throw new Error('INVALID_INPUT: --scope must be "mine" or "all"');
+      rawInput.scope = v;
+    } else if (flag === '--authority') {
+      const v = readVal();
+      if (v !== 'agent' && v !== 'global') throw new Error('INVALID_INPUT: --authority must be "agent" or "global"');
+      authority = v;
+    } else if (flag === '--caller-id') callerId = readVal();
+    else if (flag === '--caller-name') callerName = readVal();
+    else if (flag === '--to') toOwnerId = readVal();
+    else if (flag === '--from-owner') rawInput.fromOwner = readVal();
+    else if (flag === '--mode') rawInput.mode = readVal();
+    else if (flag === '--name') rawInput.name = readVal();
+    else if (flag === '--target') {
+      const v = readVal();
+      if (action === 'takeover') targetsList.push(v);
+      else rawInput.target = v;
+    } else if (flag === '--targets') {
+      for (const item of readVal().split(',').map((s) => s.trim()).filter(Boolean)) {
+        targetsList.push(item);
+      }
+    } else if (flag === '--cwd') rawInput.cwd = readVal();
     else if (flag === '--model') rawInput.model = readVal();
     else if (flag === '--timeout') {
       const n = Number(readVal());
@@ -1062,17 +1112,69 @@ function parseWindowsSubcommandArgs(argv: string[]): {
       positionals.push(raw);
     }
   }
-  if ((action === 'wake' || action === 'stop') && !rawInput.target && positionals[0]) {
+  if (action === 'takeover') {
+    if (targetsList.length === 1 && positionals.length === 0) {
+      rawInput.target = targetsList[0];
+    } else if (targetsList.length > 0 || positionals.length > 0) {
+      const allTargets = [...targetsList, ...positionals];
+      if (allTargets.length === 1) rawInput.target = allTargets[0];
+      else rawInput.targets = allTargets;
+    }
+  } else if ((action === 'wake' || action === 'stop') && !rawInput.target && positionals[0]) {
     rawInput.target = positionals[0];
   } else if (action === 'spawn' && !rawInput.name && positionals[0]) {
     rawInput.name = positionals[0];
   }
-  return { rawInput, defaultRuntime, json };
+  return { rawInput, defaultRuntime, callerId, callerName, authority, toOwnerId, json };
 }
 
 async function cmdWindows(argv: string[]): Promise<void> {
-  const { rawInput, defaultRuntime, json } = parseWindowsSubcommandArgs(argv);
+  const sub = argv[0];
   const stateDir = resolveAgyStateDir(process.env);
+
+  if (sub === 'transfer') {
+    let fromId = '';
+    let toId = '';
+    let newName: string | undefined;
+    let rt: WindowRuntime | undefined;
+    for (let i = 1; i < argv.length; i += 1) {
+      const raw = argv[i];
+      const eq = raw.indexOf('=');
+      const flag = eq >= 0 ? raw.slice(0, eq) : raw;
+      const val = eq >= 0 ? raw.slice(eq + 1) : argv[++i] || '';
+      if (flag === '--from') fromId = val;
+      else if (flag === '--to') toId = val;
+      else if (flag === '--caller-name') newName = val;
+      else if (flag === '--runtime' && (val === 'pi' || val === 'agy')) rt = val;
+    }
+    const res = await transferLineageOnSessionSwitch(stateDir, fromId, toId, {
+      ...(newName ? { newParentName: newName } : {}),
+      ...(rt ? { newParentRuntime: rt } : {}),
+    });
+    process.stdout.write(JSON.stringify({ ok: true, action: 'transferred', ...res }) + '\n');
+    return;
+  }
+
+  if (sub === 'revoke-mark') {
+    let parentId = '';
+    let childId = '';
+    let revoked = false;
+    for (let i = 1; i < argv.length; i += 1) {
+      const raw = argv[i];
+      const eq = raw.indexOf('=');
+      const flag = eq >= 0 ? raw.slice(0, eq) : raw;
+      const val = eq >= 0 ? raw.slice(eq + 1) : argv[++i] || '';
+      if (flag === '--parent') parentId = val;
+      else if (flag === '--child') childId = val;
+      else if (flag === '--revoked') revoked = val === 'true' || val === '1';
+    }
+    await setParentRevocation(stateDir, parentId, childId, revoked);
+    process.stdout.write(JSON.stringify({ ok: true, action: 'revoke_marked', revoked }) + '\n');
+    return;
+  }
+
+  const { rawInput, defaultRuntime, callerId, callerName, authority, toOwnerId, json } =
+    parseWindowsSubcommandArgs(argv);
   const intercomDir = getIntercomDirPath(getAgentDirPath(process.env), process.env);
   const brokerUrl = resolveBrokerEntryUrl(import.meta.url);
   const selfPath = fileURLToPath(import.meta.url);
@@ -1086,6 +1188,10 @@ async function cmdWindows(argv: string[]): Promise<void> {
     defaultCwd: process.cwd(),
     env: process.env,
     agyRegistry: new PeerRegistry(stateDir),
+    ...(callerId ? { callerId } : {}),
+    ...(callerName ? { callerName } : {}),
+    authority,
+    ...(toOwnerId ? { toOwnerId } : {}),
     agyDeps: {
       cliPath: agyCliPath,
       ensurePluginInstalled,
@@ -1113,6 +1219,10 @@ export async function runCli(argv: string[] = process.argv.slice(2), opts: { uni
   }
   if (first === 'windows') {
     await cmdWindows(argv.slice(1));
+    return;
+  }
+  if (first === 'cleanup') {
+    await cmdWindows(['cleanup', ...argv.slice(1)]);
     return;
   }
   if (first === 'install') {

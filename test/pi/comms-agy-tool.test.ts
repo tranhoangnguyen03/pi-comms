@@ -251,13 +251,14 @@ if (cmd === 'wake' && args.some((a) => a === '--target=slow')) {
       .split('\n')
       .map((l) => JSON.parse(l));
     assert.equal(calls.length, callsBeforePreAbort, 'pre-aborted signal must not spawn CLI');
-    assert.deepEqual(calls[0].args, ['windows', 'spawn', '--default-runtime=pi', '--runtime=agy', '--name=researcher', `--cwd=${sessionWorkDir}`, '--json']);
+    const selfId = runtime.session.sessionManager.getSessionId();
+    assert.deepEqual(calls[0].args, ['windows', 'spawn', '--default-runtime=pi', '--runtime=agy', `--caller-id=${selfId}`, '--authority=agent', '--name=researcher', `--cwd=${sessionWorkDir}`, '--json']);
     assert.equal(calls[0].cwd, realpathSync(sessionWorkDir));
     assert.equal(calls[0].brokerDir, join(root, 'comms'));
-    assert.deepEqual(calls[1].args, ['windows', 'list', '--json']);
-    assert.deepEqual(calls[2].args, ['windows', 'wake', '--target=researcher', '--ask-permissions', '--json']);
-    assert.deepEqual(calls[3].args, ['windows', 'stop', '--target=researcher', '--json']);
-    assert.deepEqual(calls[6].args, ['windows', 'stop', '--target=--all', '--json']);
+    assert.deepEqual(calls[1].args, ['windows', 'list', `--caller-id=${selfId}`, '--authority=agent', '--json']);
+    assert.deepEqual(calls[2].args, ['windows', 'wake', `--caller-id=${selfId}`, '--authority=agent', '--target=researcher', '--ask-permissions', '--json']);
+    assert.deepEqual(calls[3].args, ['windows', 'stop', `--caller-id=${selfId}`, '--authority=agent', '--target=researcher', '--json']);
+    assert.deepEqual(calls[6].args, ['windows', 'stop', `--caller-id=${selfId}`, '--authority=agent', '--target=--all', '--json']);
   } finally {
     await runtime.session.abort();
     await runtime.dispose();
@@ -920,10 +921,11 @@ if (args[0] === 'windows' && args[1] === 'spawn') {
     assert.match(peersRes.content[0].text, /\[Pi\]/);
 
     const calls = readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const selfId = runtime.session.sessionManager.getSessionId();
     assert.equal(calls[0].args[0], 'windows');
     assert.equal(calls[0].args[1], 'spawn');
     assert.ok(calls[0].args.includes('--default-runtime=pi'));
-    assert.deepEqual(calls[1].args, ['windows', 'list', '--runtime=pi', '--json']);
+    assert.deepEqual(calls[1].args, ['windows', 'list', '--runtime=pi', `--caller-id=${selfId}`, '--authority=agent', '--json']);
 
     // Verify /comms exposes subcommand completions and /comms window opens interactive selection.
     const commsCmd = runner.getCommand('comms');
