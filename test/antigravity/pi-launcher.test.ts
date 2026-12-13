@@ -1601,7 +1601,15 @@ nohup bash "$1" >/dev/null 2>&1 &
   });
   assert.equal(sendFresh.ok, true);
 
-  // 2. Pre-existing online peer (`already_online`) NEVER auto-approves.
+  // 2. Lineage isolation on spawn & wake:
+  //    - Re-spawning own live child returns already_online (never auto-approves again).
+  //    - Spawning the same name as an unrelated pre-existing peer opens a fresh child instead of hijacking it.
+  //    - Another session (`adapter2`) cannot wake `adapter1`'s parked child without takeover.
+  const ownAgain = await adapter1.toolPi({ action: 'spawn', name: 'fresh-pi' });
+  assert.equal(ownAgain.ok, true);
+  assert.equal((ownAgain.data as any).action, 'already_online');
+  assert.equal((ownAgain.data as any).peer.id, freshPiId);
+
   await connect(
     preExistingId,
     {
@@ -1618,39 +1626,45 @@ nohup bash "$1" >/dev/null 2>&1 &
     preExistingPi,
     brokerUrl,
   );
-  const alreadyRes = await adapter1.toolPi({ action: 'spawn', name: 'other-pi' });
-  assert.equal(alreadyRes.ok, true);
-  assert.equal((alreadyRes.data as any).action, 'already_online');
-  assert.equal((alreadyRes.data as any).autoApproved, undefined);
-  assert.match(alreadyRes.text, /\/pi-comms:comms-approve/);
+  const isolatedRes = await adapter1.toolPi({ action: 'spawn', name: 'other-pi' });
+  assert.equal(isolatedRes.ok, true);
+  assert.equal((isolatedRes.data as any).action, 'spawned');
+  assert.notEqual((isolatedRes.data as any).peer.id, preExistingId);
 
-  const sendAlready = await adapter1.toolMessage({
+  const sendUnrelated = await adapter1.toolMessage({
     to: preExistingId,
     subject: 'Should fail',
-    text: 'Pre-existing peer must require consent.',
+    text: 'Unrelated pre-existing peer must still require consent.',
   });
-  assert.equal(sendAlready.ok, false);
-  assert.equal(sendAlready.error?.code, 'CONTACT_NOT_APPROVED');
+  assert.equal(sendUnrelated.ok, false);
+  assert.equal(sendUnrelated.error?.code, 'CONTACT_NOT_APPROVED');
 
-  // 3. `wake` AND `spawn` auto-waking a saved offline peer NEVER auto-approve for another session (`adapter2`).
+  // 3. `adapter2` cannot wake `adapter1`'s stopped child (`NOT_IN_LINEAGE`), while `adapter1` can wake its own child.
   const stopRes = await adapter1.toolPi({ action: 'stop', target: 'fresh-pi' });
   assert.equal(stopRes.ok, true);
 
-  const wakeRes = await adapter2.toolPi({ action: 'wake', target: 'fresh-pi' });
+  const deniedWake = await adapter2.toolPi({ action: 'wake', target: 'fresh-pi' });
+  assert.equal(deniedWake.ok, false);
+  assert.equal(deniedWake.error?.code, 'NOT_IN_LINEAGE');
+
+  const wakeRes = await adapter1.toolPi({ action: 'wake', target: 'fresh-pi' });
   assert.equal(wakeRes.ok, true);
   assert.equal((wakeRes.data as any).action, 'woken');
   assert.notEqual((wakeRes.data as any).autoApproved, true);
-  assert.match(wakeRes.text, /\/pi-comms:comms-approve/);
 
   const wakeSend = await adapter2.toolMessage({
     to: freshPiId,
     subject: 'Blocked wake',
-    text: 'Must fail without human approval.',
+    text: 'Must fail without ownership or human approval.',
   });
   assert.equal(wakeSend.ok, false);
   assert.equal(wakeSend.error?.code, 'CONTACT_NOT_APPROVED');
 
-  await adapter2.toolPi({ action: 'stop', target: 'fresh-pi' });
+  // adapter2 cannot stop adapter1's fresh-pi, and spawning 'fresh-pi' opens its own fresh child instead of colliding.
+  const deniedStop = await adapter2.toolPi({ action: 'stop', target: freshPiId });
+  assert.equal(deniedStop.ok, false);
+  assert.equal(deniedStop.error?.code, 'NOT_IN_LINEAGE');
+
   const freshAgainRes = await adapter2.toolPi({ action: 'spawn', name: 'fresh-pi' });
   assert.equal(freshAgainRes.ok, true);
   assert.equal((freshAgainRes.data as any).action, 'spawned');
@@ -1659,18 +1673,16 @@ nohup bash "$1" >/dev/null 2>&1 &
   assert.notEqual(freshAgainId, freshPiId);
   assert.match(freshAgainRes.text, /Auto-approved \(remembered\)/);
 
-  // Old stopped freshPiId stays unapproved for adapter2 even after waking it explicitly by UUID.
-  const wakeOldByUuid = await adapter2.toolPi({ action: 'wake', target: freshPiId });
-  assert.equal(wakeOldByUuid.ok, true);
-  assert.equal((wakeOldByUuid.data as any).action, 'woken');
-  assert.notEqual((wakeOldByUuid.data as any).autoApproved, true);
-  const blockedOldSend = await adapter2.toolMessage({
+  // Explicit takeover switches ownership of freshPiId to adapter2 and auto-approves chat (ownership implies approval).
+  const takeoverRes = await adapter2.toolWindows({ action: 'takeover', target: freshPiId });
+  assert.equal(takeoverRes.ok, true, takeoverRes.text);
+  assert.equal((takeoverRes.data as any).action, 'taken_over');
+  const sendAfterTakeover = await adapter2.toolMessage({
     to: freshPiId,
-    subject: 'Still unapproved',
-    text: 'Spawning a same-name peer must never approve an older peer.',
+    subject: 'Now owned',
+    text: 'Takeover grants ownership and approval.',
   });
-  assert.equal(blockedOldSend.ok, false);
-  assert.equal(blockedOldSend.error?.code, 'CONTACT_NOT_APPROVED');
+  assert.equal(sendAfterTakeover.ok, true);
 
   // 4. Auto-approval failure (peer lacks pairConsentV1 -> PEER_OUTDATED) still reports spawned + fallback hint.
   const failRes = await adapter1.toolPi({ action: 'spawn', name: 'old-pi' });

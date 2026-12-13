@@ -12,16 +12,29 @@ const NonEmptyText = Type.String({ minLength: 1, pattern: '\\S' });
 export const WindowManageInput = Type.Object(
   {
     action: Type.Union(
-      [Type.Literal('spawn'), Type.Literal('wake'), Type.Literal('list'), Type.Literal('stop')],
+      [
+        Type.Literal('spawn'),
+        Type.Literal('wake'),
+        Type.Literal('list'),
+        Type.Literal('stop'),
+        Type.Literal('takeover'),
+        Type.Literal('cleanup'),
+      ],
       {
         description:
-          'Window lifecycle action: spawn opens a new visible window (or returns already_online if one with that name is already running in that workspace), list shows open and saved-offline windows across both Pi and Antigravity, wake reopens a saved offline window in its saved workspace, stop closes live managed window(s).',
+          'Window lifecycle action: spawn opens a new visible window owned by this chat, list shows windows (defaults to your own descendants; pass scope:"all" to inspect all windows and owners read-only), wake reopens your saved offline descendant window, stop closes your live managed descendant window(s), takeover moves ownership of an orphaned or another chat\'s teammate/subtree to this chat (triggers a human final-approval prompt), cleanup scans (default mode:"scan") or sweeps orphaned windows and stale/broken records (mutating modes trigger a human final-approval prompt).',
       },
     ),
     runtime: Type.Optional(
       Type.Union([Type.Literal('pi'), Type.Literal('agy')], {
         description:
-          'Optional runtime ("pi" or "agy"). On spawn: defaults to "pi" when omitted from Pi (pass "agy" to open an Antigravity window). On list/wake/stop: omit to view or resolve across both Pi and Antigravity automatically, or specify to filter/disambiguate.',
+          'Optional runtime ("pi" or "agy"). On spawn: defaults to "pi" when omitted from Pi (pass "agy" to open an Antigravity window). On list/wake/stop/takeover: omit to view or resolve across both Pi and Antigravity automatically, or specify to filter/disambiguate.',
+      }),
+    ),
+    scope: Type.Optional(
+      Type.Union([Type.Literal('mine'), Type.Literal('all')], {
+        description:
+          'For list: "mine" (default for agents) shows only windows in your lineage; "all" shows every window on this machine with ownership/orphan status (read-only, useful before takeover or cleanup).',
       }),
     ),
     name: Type.Optional(
@@ -33,13 +46,40 @@ export const WindowManageInput = Type.Object(
     target: Type.Optional(
       Type.String({
         ...NonEmptyText,
-        description: 'Saved window name or exact session/conversation UUID for wake or stop.',
+        description: 'Window name or exact session/conversation UUID for wake, stop, or takeover.',
       }),
+    ),
+    targets: Type.Optional(
+      Type.Array(NonEmptyText, {
+        minItems: 1,
+        maxItems: 50,
+        description: 'For takeover: list of window names or exact UUIDs to take over together (for example, all seats of a squad).',
+      }),
+    ),
+    fromOwner: Type.Optional(
+      Type.String({
+        ...NonEmptyText,
+        description: 'For takeover: friendly name or exact UUID of the previous/current owner whose children should move to this chat.',
+      }),
+    ),
+    mode: Type.Optional(
+      Type.Union(
+        [
+          Type.Literal('scan'),
+          Type.Literal('close_orphans'),
+          Type.Literal('takeover_orphans'),
+          Type.Literal('prune_only'),
+        ],
+        {
+          description:
+            'For cleanup: "scan" (default, read-only preview), "close_orphans" (close live orphaned windows & tidy dead records), "takeover_orphans" (take over live orphans into this chat & tidy dead records), or "prune_only" (only remove crashed dead records and repair broken links).',
+        },
+      ),
     ),
     all: Type.Optional(
       Type.Boolean({
         description:
-          'For stop: stop all currently managed windows (across both runtimes, or only the chosen runtime if specified).',
+          'For stop: close all live managed windows in your lineage (or all live managed windows globally when invoked from a human surface).',
       }),
     ),
     cwd: Type.Optional(
@@ -56,7 +96,7 @@ export const WindowManageInput = Type.Object(
     ),
     fresh: Type.Optional(
       Type.Boolean({
-        description: 'For spawn: open a brand-new window even if one with that name is already online in this workspace.',
+        description: 'For spawn: open a brand-new window even if a same-named descendant is already online in this workspace.',
       }),
     ),
     askPermissions: Type.Optional(
@@ -78,6 +118,16 @@ export const WindowManageInput = Type.Object(
 
 export type WindowManageInput = Static<typeof WindowManageInput>;
 
+export interface WindowBridgeOptions {
+  defaultCwd?: string;
+  signal?: AbortSignal;
+  env?: NodeJS.ProcessEnv;
+  callerId?: string | null;
+  callerName?: string | null;
+  authority?: 'agent' | 'global';
+  toOwnerId?: string | null;
+}
+
 export function validateWindowManageInput(input: WindowManageInput): void {
   if (input.runtime !== undefined && input.runtime !== 'pi' && input.runtime !== 'agy') {
     throw new Error('INVALID_INPUT: runtime must be "pi" or "agy"');
@@ -91,6 +141,11 @@ export function validateWindowManageInput(input: WindowManageInput): void {
   }
   if (input.action === 'stop' && input.target && input.all) {
     throw new Error('INVALID_INPUT: action "stop" accepts either "target" or all: true, not both.');
+  }
+  if (input.action === 'takeover' && !input.target && !input.targets?.length && !input.fromOwner) {
+    throw new Error(
+      'INVALID_INPUT: action "takeover" requires "target", "targets", or "fromOwner" (window or previous owner name/UUID).',
+    );
   }
 }
 
@@ -176,8 +231,18 @@ function resolveBridgeNodeBin(env: NodeJS.ProcessEnv): string {
   return 'node';
 }
 
-export function buildWindowCliArgs(input: WindowManageInput, defaultCwd: string): string[] {
+export function buildWindowCliArgs(
+  input: WindowManageInput,
+  defaultCwd: string,
+  options?: Pick<WindowBridgeOptions, 'callerId' | 'callerName' | 'authority' | 'toOwnerId'>,
+): string[] {
   const runtimeFlag = input.runtime ? [`--runtime=${input.runtime}`] : [];
+  const contextFlags = [
+    ...(options?.callerId ? [`--caller-id=${options.callerId}`] : []),
+    ...(options?.callerName ? [`--caller-name=${options.callerName}`] : []),
+    ...(options?.authority ? [`--authority=${options.authority}`] : []),
+    ...(options?.toOwnerId ? [`--to=${options.toOwnerId}`] : []),
+  ];
   switch (input.action) {
     case 'spawn':
       return [
@@ -185,6 +250,7 @@ export function buildWindowCliArgs(input: WindowManageInput, defaultCwd: string)
         'spawn',
         '--default-runtime=pi',
         ...runtimeFlag,
+        ...contextFlags,
         ...(input.name ? [`--name=${input.name}`] : []),
         `--cwd=${input.cwd ?? defaultCwd}`,
         ...(input.model ? [`--model=${input.model}`] : []),
@@ -198,6 +264,7 @@ export function buildWindowCliArgs(input: WindowManageInput, defaultCwd: string)
         'windows',
         'wake',
         ...runtimeFlag,
+        ...contextFlags,
         `--target=${input.target!}`,
         ...(input.cwd ? [`--cwd=${input.cwd}`] : []),
         ...(input.model ? [`--model=${input.model}`] : []),
@@ -206,13 +273,41 @@ export function buildWindowCliArgs(input: WindowManageInput, defaultCwd: string)
         '--json',
       ];
     case 'list':
-      return ['windows', 'list', ...runtimeFlag, '--json'];
+      return [
+        'windows',
+        'list',
+        ...runtimeFlag,
+        ...contextFlags,
+        ...(input.scope ? [`--scope=${input.scope}`] : []),
+        '--json',
+      ];
     case 'stop':
       return [
         'windows',
         'stop',
         ...runtimeFlag,
+        ...contextFlags,
         ...(input.all ? ['--all'] : [`--target=${input.target!}`]),
+        '--json',
+      ];
+    case 'takeover':
+      return [
+        'windows',
+        'takeover',
+        ...runtimeFlag,
+        ...contextFlags,
+        ...(input.target ? [`--target=${input.target}`] : []),
+        ...(input.targets?.length ? input.targets.map((t) => `--target=${t}`) : []),
+        ...(input.fromOwner ? [`--from-owner=${input.fromOwner}`] : []),
+        '--json',
+      ];
+    case 'cleanup':
+      return [
+        'windows',
+        'cleanup',
+        ...runtimeFlag,
+        ...contextFlags,
+        ...(input.mode ? [`--mode=${input.mode}`] : []),
         '--json',
       ];
   }
@@ -301,7 +396,7 @@ async function execBridgeCli(
 
 export async function runWindowManage(
   input: WindowManageInput,
-  options: { defaultCwd?: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv } = {},
+  options: WindowBridgeOptions = {},
 ): Promise<Record<string, unknown>> {
   validateWindowManageInput(input);
   if (options.signal?.aborted) {
@@ -312,14 +407,79 @@ export async function runWindowManage(
   const cliPath = resolveAgyCliPath(env);
   const nodeBin = resolveBridgeNodeBin(env);
   const intercomDir = getIntercomDirPath(getAgentDirPath(env), env);
-  const args = buildWindowCliArgs(input, defaultCwd);
+  const args = buildWindowCliArgs(input, defaultCwd, options);
   return execBridgeCli(nodeBin, cliPath, args, defaultCwd, intercomDir, env, options.signal);
+}
+
+export async function transferWindowLineage(
+  fromId: string,
+  toId: string,
+  options: { defaultCwd?: string; callerName?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<Array<{ sessionId: string; name?: string; revoked: boolean }>> {
+  try {
+    const env = options.env ?? process.env;
+    const defaultCwd = options.defaultCwd || process.cwd();
+    const cliPath = resolveAgyCliPath(env);
+    const nodeBin = resolveBridgeNodeBin(env);
+    const intercomDir = getIntercomDirPath(getAgentDirPath(env), env);
+    const args = [
+      'windows',
+      'transfer',
+      `--from=${fromId}`,
+      `--to=${toId}`,
+      '--runtime=pi',
+      ...(options.callerName ? [`--caller-name=${options.callerName}`] : []),
+    ];
+    const res = await execBridgeCli(nodeBin, cliPath, args, defaultCwd, intercomDir, env, undefined);
+    return Array.isArray(res.transferred)
+      ? (res.transferred as Array<{ sessionId: string; name?: string; revoked: boolean }>)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function markWindowParentRevocation(
+  parentId: string,
+  childId: string,
+  revoked: boolean,
+  options: { defaultCwd?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<void> {
+  try {
+    const env = options.env ?? process.env;
+    const defaultCwd = options.defaultCwd || process.cwd();
+    const cliPath = resolveAgyCliPath(env);
+    const nodeBin = resolveBridgeNodeBin(env);
+    const intercomDir = getIntercomDirPath(getAgentDirPath(env), env);
+    const args = [
+      'windows',
+      'revoke-mark',
+      `--parent=${parentId}`,
+      `--child=${childId}`,
+      `--revoked=${revoked ? 'true' : 'false'}`,
+    ];
+    await execBridgeCli(nodeBin, cliPath, args, defaultCwd, intercomDir, env, undefined);
+  } catch {
+    // Best-effort lineage revocation sync
+  }
 }
 
 function runtimeDisplayLabel(rt?: string): string {
   if (rt === 'pi') return 'Pi';
   if (rt === 'agy') return 'Antigravity';
   return 'peer';
+}
+
+function formatOwnerPhrase(p: { ownership?: string; ownerName?: string | null; ownerId?: string | null }): string {
+  if (p.ownership === 'mine') return 'this chat';
+  if (p.ownership === 'other') {
+    return p.ownerName ? `owned by ${p.ownerName}` : p.ownerId ? `owned by ${p.ownerId.slice(0, 8)}` : 'owned by another active chat';
+  }
+  if (p.ownership === 'orphan') {
+    return p.ownerName ? `no active boss (previously ${p.ownerName})` : 'no active boss (leftover)';
+  }
+  if (p.ownership === 'unassigned') return 'opened manually';
+  return '';
 }
 
 export function formatWindowManageResult(
@@ -331,6 +491,8 @@ export function formatWindowManageResult(
   const obj = data as {
     action?: string;
     runtime?: 'pi' | 'agy';
+    scope?: 'mine' | 'all' | 'global';
+    mode?: string;
     pluginState?: string;
     permissionMode?: string;
     autoApproved?: boolean;
@@ -338,8 +500,27 @@ export function formatWindowManageResult(
     duplicateOnlineName?: boolean;
     resumedTranscript?: boolean;
     peer?: { id?: string; name?: string; runtime?: 'pi' | 'agy'; cwd?: string; status?: string; resumedTranscript?: boolean };
-    peers?: Array<{ id: string; name?: string; runtime?: 'pi' | 'agy'; cwd?: string; status: string; managed: boolean }>;
+    peers?: Array<{
+      id: string;
+      name?: string;
+      runtime?: 'pi' | 'agy';
+      cwd?: string;
+      status: string;
+      managed: boolean;
+      ownership?: string;
+      ownerId?: string | null;
+      ownerName?: string | null;
+    }>;
     stopped?: Array<{ launchId?: string; id?: string; name?: string; runtime?: 'pi' | 'agy'; forcedKill?: boolean }>;
+    takenOver?: Array<{ id: string; name?: string; runtime?: 'pi' | 'agy'; autoApproved?: boolean; revoked?: boolean }>;
+    orphanedLive?: Array<{ id: string; name?: string; runtime?: 'pi' | 'agy'; previousOwnerName?: string | null }>;
+    staleDead?: Array<{ launchId: string; name?: string; runtime?: 'pi' | 'agy' }>;
+    brokenLinks?: Array<{ sessionId: string; name?: string; reason: string }>;
+    closed?: Array<{ id?: string; name?: string; runtime?: 'pi' | 'agy' }>;
+    prunedCount?: number;
+    repairedCount?: number;
+    activeProtectedCount?: number;
+    leftoverSummary?: { orphanedLiveCount?: number; staleDeadCount?: number; brokenLinkCount?: number };
     brokerOnline?: boolean;
   };
   const hasUI = opts?.hasUI ?? true;
@@ -412,6 +593,11 @@ export function formatWindowManageResult(
   if (obj.action === 'stopped') {
     const list = obj.stopped ?? [];
     if (list.length === 0) {
+      if (obj.scope === 'mine') {
+        return obj.runtime
+          ? `No running managed ${runtimeDisplayLabel(obj.runtime)} windows in your lineage.`
+          : 'No running managed windows in your lineage.';
+      }
       return obj.runtime
         ? `No running managed ${runtimeDisplayLabel(obj.runtime)} windows.`
         : 'No running managed windows.';
@@ -424,18 +610,89 @@ export function formatWindowManageResult(
       .join('\n');
   }
 
+  if (obj.action === 'taken_over') {
+    const list = obj.takenOver ?? [];
+    if (list.length === 0) return 'No teammates were moved.';
+    const lines = list.map((item) => {
+      const badge = item.runtime ? `[${runtimeDisplayLabel(item.runtime)}] ` : '';
+      const chatNote = item.revoked
+        ? ' (chat stays revoked until re-approved)'
+        : item.autoApproved
+          ? ' (chat approved)'
+          : '';
+      return `- Took over ${badge}${item.name || item.id}${chatNote}`;
+    });
+    return `Ownership updated (${list.length}):\n${lines.join('\n')}`;
+  }
+
+  if (obj.action === 'cleanup') {
+    if (obj.mode === 'scan') {
+      const orphans = obj.orphanedLive ?? [];
+      const stale = obj.staleDead ?? [];
+      const broken = obj.brokenLinks ?? [];
+      const total = orphans.length + stale.length + broken.length;
+      if (total === 0) {
+        return `Everything looks clean — no leftover windows, crashed records, or broken links (${obj.activeProtectedCount ?? 0} active window(s) untouched).`;
+      }
+      const lines = ['Cleanup scan found:'];
+      if (orphans.length > 0) {
+        lines.push(`• ${orphans.length} open window(s) with no active boss:`);
+        for (const o of orphans) {
+          const prev = o.previousOwnerName ? ` (previously ${o.previousOwnerName})` : '';
+          lines.push(`    - [${runtimeDisplayLabel(o.runtime)}] ${o.name || o.id}${prev}`);
+        }
+      }
+      if (stale.length > 0) lines.push(`• ${stale.length} crashed/dead window tracking record(s)`);
+      if (broken.length > 0) lines.push(`• ${broken.length} broken ownership link(s)`);
+      lines.push(
+        `Active teams (${obj.activeProtectedCount ?? 0} window(s)) will NOT be touched, and saved chat history will NOT be deleted.`,
+      );
+      return lines.join('\n');
+    }
+
+    const parts: string[] = [];
+    if (obj.closed?.length) parts.push(`closed ${obj.closed.length} leftover window(s)`);
+    if (obj.takenOver?.length) parts.push(`took over ${obj.takenOver.length} leftover window(s)`);
+    if (obj.prunedCount) parts.push(`cleared ${obj.prunedCount} dead record(s)`);
+    if (obj.repairedCount) parts.push(`repaired ${obj.repairedCount} broken link(s)`);
+    return parts.length > 0
+      ? `Cleanup complete: ${parts.join(', ')}. Active teams and saved chat history were untouched.`
+      : 'Cleanup complete: nothing needed changing.';
+  }
+
   if (Array.isArray(obj.peers)) {
-    const scopeTitle = obj.runtime ? `${runtimeDisplayLabel(obj.runtime)} windows` : 'Windows';
+    const scopeTitle =
+      obj.scope === 'mine'
+        ? obj.runtime
+          ? `Your ${runtimeDisplayLabel(obj.runtime)} windows`
+          : 'Your windows'
+        : obj.runtime
+          ? `${runtimeDisplayLabel(obj.runtime)} windows`
+          : 'Windows';
     if (obj.peers.length === 0) {
-      return `${scopeTitle} (broker ${obj.brokerOnline ? 'online' : 'offline'}): none online or saved.`;
+      const extra =
+        obj.scope === 'mine'
+          ? ' (Pass scope:"all" to inspect windows owned by other chats or leftovers.)'
+          : '';
+      return `${scopeTitle} (broker ${obj.brokerOnline ? 'online' : 'offline'}): none online or saved.${extra}`;
     }
     const lines = obj.peers.map((p) => {
       const rt = p.runtime ?? obj.runtime;
       const badge = rt ? `[${runtimeDisplayLabel(rt)}] ` : '';
       const label = p.name ? `${p.name} (${p.id})` : p.id;
       const scope = p.managed ? 'managed' : p.status === 'online' ? 'external window' : 'saved offline';
-      return `- ${badge}${label} · ${p.status} · ${scope}${p.cwd ? ` · ${p.cwd}` : ''}`;
+      const ownerTag = formatOwnerPhrase(p);
+      return `- ${badge}${label} · ${p.status} · ${scope}${ownerTag ? ` · ${ownerTag}` : ''}${p.cwd ? ` · ${p.cwd}` : ''}`;
     });
+    const leftoverCount =
+      (obj.leftoverSummary?.orphanedLiveCount ?? 0) +
+      (obj.leftoverSummary?.staleDeadCount ?? 0) +
+      (obj.leftoverSummary?.brokenLinkCount ?? 0);
+    if (leftoverCount > 0) {
+      lines.push(
+        `Leftovers detected: ${obj.leftoverSummary?.orphanedLiveCount ?? 0} open without a boss, ${obj.leftoverSummary?.staleDeadCount ?? 0} dead record(s), ${obj.leftoverSummary?.brokenLinkCount ?? 0} broken link(s).`,
+      );
+    }
     const hasOffline = obj.peers.some((p) => p.status === 'offline');
     if (hasOffline) {
       lines.push('Tip: use comms_windows({ action: "wake", target: "<name|uuid>" }) to wake a saved offline window before asking for a live reply.');

@@ -53,12 +53,19 @@ import {
   resolveAgyStateDir,
   resolveBrokerEntryUrl,
 } from './paths.ts';
-import { formatWindowManageResult, manageWindows, validateWindowManageInput } from './windows.ts';
+import { setParentRevocation } from './lineage.ts';
+import {
+  formatWindowManageResult,
+  manageWindows,
+  transferLineageOnSessionSwitch,
+  validateWindowManageInput,
+} from './windows.ts';
 import { AgySessionStore, PeerRegistry, assertConversationId, writeAtomicPrivateJson } from './store.ts';
 
 export type HookNotification = {
   hookEventName: string;
   conversationId?: string | null;
+  rootConversationId?: string | null;
   cwd?: string | null;
   terminationReason?: string | null;
   explicitConnect?: boolean;
@@ -183,6 +190,8 @@ function nextActionFor(code: string, convId: string | null): string {
       return 'Ensure the colleague is connected to the same pi-comms broker directory or use its exact session ID.';
     case 'RECOVERY_BLOCKED':
       return 'Inspect the local pi-comms Antigravity store for corruption before resuming communication.';
+    case 'NOT_IN_LINEAGE':
+      return 'This window belongs to another chat or has no active boss. Inspect with comms_windows({ action: "list", scope: "all" }) and ask the user to approve comms_windows({ action: "takeover", ... }) or cleanup.';
     default:
       return 'Inspect communication status via comms_inspect before retrying.';
   }
@@ -236,6 +245,7 @@ export class AgyCommsAdapter {
 
   private readonly runtimeIdByConv = new Map<string, string>();
   private readonly peerNames = new Map<string, string>();
+  private readonly pendingCarryOverApproveByConv = new Map<string, Array<{ sessionId: string; name?: string }>>();
 
   constructor(options: AdapterOptions = {}) {
     this.stateDir = options.stateDir ?? resolveAgyStateDir();
@@ -307,6 +317,10 @@ export class AgyCommsAdapter {
       }
     }
     if (!convId) {
+      return true;
+    }
+    const rawRootConvId = ev.rootConversationId?.trim() || '';
+    if (rawRootConvId && rawRootConvId !== convId) {
       return true;
     }
     if (this.fencedConvIds.has(convId)) {
@@ -527,10 +541,61 @@ export class AgyCommsAdapter {
 
     await oldClient?.disconnect().catch(() => undefined);
 
+    // Seamlessly carry over direct children from oldConvId -> newConvId across /clear (no nagging prompts).
+    try {
+      const { transferred } = await transferLineageOnSessionSwitch(this.stateDir, oldConvId, newConvId, {
+        newParentRuntime: 'agy',
+      });
+      const approvable = transferred.filter((c) => !c.revoked).map((c) => ({ sessionId: c.sessionId, name: c.name }));
+      if (approvable.length > 0) {
+        this.pendingCarryOverApproveByConv.set(newConvId, approvable);
+      }
+    } catch {
+      // Non-fatal; lineage transfer will not block /clear fencing.
+    }
+
     if (!this.stopped && this.boundConvId === newConvId && this.registry.isEnabled(newConvId)) {
       void this.ensureConnection().catch(() => undefined);
     }
     this.emitState();
+  }
+
+  private async flushCarryOverApprovals(
+    convId: string,
+    owner: Runtime,
+    client: IntercomClient,
+    startGen: number,
+  ): Promise<void> {
+    const items = this.pendingCarryOverApproveByConv.get(convId);
+    if (!items || items.length === 0) return;
+    this.pendingCarryOverApproveByConv.delete(convId);
+    let approvedAny = false;
+    for (const item of items) {
+      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+        return;
+      }
+      if (!client.isConnected() || client.sessionId !== convId) return;
+      if (owner.approval(item.sessionId)?.remembered) continue;
+      try {
+        const pairStatus = await this.dispatchPairDecision(
+          client,
+          item.sessionId,
+          'remembered',
+          'Auto-approved carried-over child after /clear',
+        );
+        if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+          return;
+        }
+        owner.syncPairStatus(pairStatus, item.name ?? this.displayName(item.sessionId));
+        approvedAny = true;
+      } catch {
+        // Peer may be offline or unavailable right now; skip silently.
+      }
+    }
+    if (approvedAny) {
+      this.asks?.admit();
+      this.emitState();
+    }
   }
 
   private quarantineHeldConnection(owner: Runtime, candidate = this.client): void {
@@ -669,6 +734,7 @@ export class AgyCommsAdapter {
           snapshotApplied = true;
           if (this.client === candidate) {
             this.pairSnapshotReady = true;
+            void this.flushCarryOverApprovals(convId, currentRuntime, candidate, startGen);
           }
           const pending = bufferedEvents.splice(0);
           for (const ev of pending) {
@@ -759,6 +825,10 @@ export class AgyCommsAdapter {
         });
         this.lastPresenceAt = Date.now();
         this.startMaintenanceTimer();
+
+        if (snapshotApplied) {
+          void this.flushCarryOverApprovals(convId, currentRuntime, candidate, startGen);
+        }
 
         if (snapshotApplied && bufferedEvents.length) {
           const pending = bufferedEvents.splice(0);
@@ -1838,6 +1908,8 @@ export class AgyCommsAdapter {
       throw error;
     }
 
+    await setParentRevocation(this.stateDir, convId, peerId, false).catch(() => undefined);
+
     this.asks?.admit();
     if (!this.busy && owner.eligible().length) {
       this.scheduleFlush(150, 'immediate');
@@ -1923,6 +1995,8 @@ export class AgyCommsAdapter {
       this.emitState();
       throw error;
     }
+
+    await setParentRevocation(this.stateDir, convId, peerId, true).catch(() => undefined);
 
     this.asks?.end('revoked', undefined, peerId);
     this.emitState();
@@ -2019,6 +2093,9 @@ export class AgyCommsAdapter {
         defaultCwd: this.defaultCwd,
         env: process.env,
         agyRegistry: this.registry,
+        callerId: convId,
+        callerName: this.currentName ?? this.registry.get(convId)?.name ?? null,
+        authority: 'agent',
         ...(activeClient ? { listOnlineSessions: () => activeClient.listSessions() } : {}),
         agyDeps: {
           cliPath,
@@ -2038,7 +2115,12 @@ export class AgyCommsAdapter {
       if (peerId && peerName && peerName !== peerId) {
         this.peerNames.set(peerId, peerName);
       }
-      if (res.action === 'spawned' && peerId && isValidUuid(peerId) && peerId !== convId) {
+      if (
+        (res.action === 'spawned' || (res.action === 'woken' && res.autoApproveOnWake === true)) &&
+        peerId &&
+        isValidUuid(peerId) &&
+        peerId !== convId
+      ) {
         if (!owner.approval(peerId)?.remembered) {
           try {
             await this.ensureConnection();
@@ -2082,6 +2164,46 @@ export class AgyCommsAdapter {
             };
           }
         }
+      }
+      if (
+        (res.action === 'taken_over' || (res.action === 'cleanup' && res.mode === 'takeover_orphans')) &&
+        Array.isArray(res.takenOver)
+      ) {
+        const updatedItems: Array<Record<string, unknown>> = [];
+        for (const rawItem of res.takenOver as Array<Record<string, unknown>>) {
+          const item = { ...rawItem };
+          const tid = typeof item.id === 'string' ? item.id : '';
+          const tname = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : undefined;
+          if (item.autoApproveEligible === true && tid && isValidUuid(tid) && tid !== convId) {
+            if (owner.approval(tid)?.remembered) {
+              item.autoApproved = true;
+            } else {
+              try {
+                await this.ensureConnection();
+                if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+                  throw new Error('CONTEXT_LOST');
+                }
+                const client = this.client;
+                if (client?.isConnected() && client.sessionId === convId && this.claimedConvIds.has(convId)) {
+                  const pairStatus = await this.dispatchPairDecision(
+                    client,
+                    tid,
+                    'remembered',
+                    'Auto-approved via ownership takeover',
+                  );
+                  owner.syncPairStatus(pairStatus, tname ?? this.displayName(tid));
+                  this.asks?.admit();
+                  item.autoApproved = true;
+                }
+              } catch {
+                item.autoApproved = false;
+              }
+            }
+          }
+          updatedItems.push(item);
+        }
+        res = { ...res, takenOver: updatedItems };
+        this.emitState();
       }
       const text = formatWindowManageResult(res, (id) => owner.isApproved(id), {
         host: 'agy',

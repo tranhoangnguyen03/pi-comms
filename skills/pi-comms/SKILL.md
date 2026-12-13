@@ -64,25 +64,35 @@ An asynchronous `comms_message` to an **exact, previously approved offline sessi
 
 Inspect uncertain outgoing operations before retrying. For **uncertain incoming Pi admission**, do not use tools to replay messages: tell the owner to use read-only `/comms inspect` and choose **Deliver again** (possible duplicate work) or **Dismiss** via `/comms requests`. Normal waiting and uncertain messages have separate counts.
 
-Saved Pi sessions restore prior messages, linked work, return handles, historical access, and Pause before broker registration (Antigravity sessions similarly restore conversation records and return handles under `agy-state/`). The broker owns **one unordered A–B approval**, valid in both directions: **Allow this session** (`--session` in Antigravity) survives a brief socket drop while both original runtimes stay alive, but ends on runtime reload/replacement, normal unregister or broker restart; **Allow & remember** (default for `/pi-comms:comms-approve` in Antigravity) survives restarts until either peer revokes it (`/comms revoke` in Pi, `/pi-comms:comms-revoke` in Antigravity). A decline stores no refusal. Old F10 contact decisions are historical records, not new broker permission. Forked, `/clear`-ed, or replaced sessions inherit no approval. Users control consent; the agent cannot approve for them. `/comms approve` Cancel/Esc leaves consent unchanged. Fresh/ephemeral sessions may work live, but cannot claim saved receipts until saved to disk. Old local `comms_ask` waiters never resume.
+Saved Pi sessions restore prior messages, linked work, return handles, historical access, and Pause before broker registration (Antigravity sessions similarly restore conversation records and return handles under `agy-state/`). The broker owns **one unordered A–B approval**, valid in both directions: **Allow this session** (`--session` in Antigravity) survives a brief socket drop while both original runtimes stay alive, but ends on runtime reload/replacement, normal unregister or broker restart; **Allow & remember** (default for `/pi-comms:comms-approve` in Antigravity) survives restarts until either peer revokes it (`/comms revoke` in Pi, `/pi-comms:comms-revoke` in Antigravity). A decline stores no refusal. Old F10 contact decisions are historical records, not new broker permission. Forked or unrelated sessions inherit no approval; `/new` and `/clear` inside the same Main window fence old messages while carrying owned child window lineage and non-revoked direct-child approvals forward. Users control consent; the agent cannot approve unrelated peers for them. `/comms approve` Cancel/Esc leaves consent unchanged. Fresh/ephemeral sessions may work live, but cannot claim saved receipts until saved to disk. Old local `comms_ask` waiters never resume.
 
 ## Managing visible Pi & Antigravity windows (`comms_windows`)
 
-Use `comms_windows` to open, list, wake, or close visible Pi and Antigravity (`agy`) peer windows on Windows, macOS, and Linux:
+Use `comms_windows` to open, list, wake, close, take over, or clean up visible Pi and Antigravity (`agy`) peer windows on Windows, macOS, and Linux:
 
 ```js
-comms_windows({action: "spawn", name: "worker-1"})                   // opens a visible Pi window (defaults to Pi from Pi)
+comms_windows({action: "spawn", name: "worker-1"})                   // opens a visible Pi window owned by this chat
 comms_windows({action: "spawn", runtime: "agy", name: "researcher"}) // opens a visible Antigravity window
-comms_windows({action: "list"})                                      // lists online and saved offline Pi & Antigravity windows together
-comms_windows({action: "wake", target: "researcher"})                // reopens a saved offline window (auto-detects Pi vs Antigravity)
-comms_windows({action: "stop", target: "researcher"})                // closes a managed window (or {action: "stop", all: true})
+comms_windows({action: "list"})                                      // lists windows in YOUR lineage (default scope:"mine")
+comms_windows({action: "list", scope: "all"})                        // read-only view of all windows + owners/leftovers
+comms_windows({action: "wake", target: "researcher"})                // reopens your saved offline window (auto-detects runtime)
+comms_windows({action: "stop", target: "researcher"})                // closes your managed window (or {action: "stop", all: true} for all your descendants)
+comms_windows({action: "takeover", target: "old-helper"})            // move a leftover or another chat's teammate here (asks human final approval)
+comms_windows({action: "takeover", fromOwner: "yesterday-main"})     // move all direct teammates (+ their helpers) from an old Main here
+comms_windows({action: "cleanup"})                                   // read-only scan (mode:"scan") of leftover windows & dead records
+comms_windows({action: "cleanup", mode: "close_orphans"})            // close leftovers & tidy records (asks human final approval)
 ```
 
+- **Lineage ownership & squad segregation:** Every spawned window records who opened it. Routine `list` (default `scope: "mine"`), same-name reuse on `spawn`, `wake`, `stop`, and `stop all: true` stay strictly inside **your own lineage** (direct children and grandchildren) so two separate squads never collide or close each other's windows.
+- **Ownership implies approval (except explicit revoke):** Spawning a new window, taking over a teammate/squad, or carrying children across `/new` automatically grants remembered chat approval with direct children — unless the user explicitly revoked that pair (revoked stays revoked while close control remains). Waking a saved window preserves its original permission mode (`--ask-permissions` vs autonomous) and never hijacks another chat's window.
+- **Seamless `/new` carry-over:** Switching to a fresh session in the same Pi window clears old chat history while carrying your owned windows and approvals forward silently (zero permission nags).
+- **Take over & Clean up (always human-approved):** When the user asks to take over a leftover squad, switch a teammate from Chat A to Chat B, or run cleanup:
+  1. Inspect read-only first (`comms_windows({action: "list", scope: "all"})` or `comms_windows({action: "cleanup", mode: "scan"})`).
+  2. Explain what you found in plain English (no raw UUIDs required from the user).
+  3. Call `takeover` or `cleanup` (`close_orphans` | `takeover_orphans` | `prune_only`) — Pi automatically pops a native cancel-first human confirmation dialog before changing ownership or closing leftovers. Active teams and saved chat transcripts are never touched by cleanup.
 - **First-time plugin install, trust & permissions (Antigravity):** Spawning or waking an Antigravity window automatically installs the `pi-comms` Antigravity plugin if missing and passes session-only workspace trust (`--settings`) without editing `~/.gemini/antigravity-cli/settings.json`. Spawned Antigravity windows run autonomously (`--dangerously-skip-permissions`) by default unless `askPermissions: true` is passed.
-- **Auto-approval boundary:** Spawning a brand-new window (`action: "spawned"`) attempts to automatically create a remembered pair approval between this Pi session and that child window so you can message/ask it directly (skipped if this session is on a recovery hold; inspect the tool output if auto-approval did not confirm). Waking a saved offline window (`wake`) or matching an already-online pre-existing window never auto-approves — normal human consent still applies if unapproved.
-- **No need to remember runtime on list/wake/stop:** Omit `runtime` on `list`, `wake`, and `stop` to view or resolve across both Pi and Antigravity automatically (pass `runtime: "pi" | "agy"` only when filtering or disambiguating). On `spawn`, omitting `runtime` opens a Pi window from Pi.
-- **Explicit wake for offline windows:** When a saved offline window needs a live reply via `comms_ask`, call `comms_windows({action: "list"})` and wake it with `comms_windows({action: "wake", target})` before asking. Note: an async `comms_message` returning `delivery: "queued"` is already stored by the broker — wake optionally so the peer processes it, do **not** resend.
-- **Human controls:** Humans can also run `/comms windows` in Pi to view, wake, or close managed windows directly without prompting the model.
+- **Explicit wake for offline windows:** When a saved offline window in your lineage needs a live reply via `comms_ask`, wake it with `comms_windows({action: "wake", target})` before asking. An async `comms_message` returning `delivery: "queued"` is already stored by the broker — wake optionally, do **not** resend.
+- **Human controls:** Humans can also run `/comms windows` (or `/squads` → Windows if `pi-squads` is installed) to see all squads with owner/leftover tags, click **Take over here**, press **`c`** for **Clean up**, or globally close all managed windows.
 
 ## Explicit handover without changing identities
 

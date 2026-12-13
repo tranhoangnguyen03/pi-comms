@@ -10,6 +10,16 @@
         "command": "node ./dist/hook.js"
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|.*comms_windows.*",
+        "hooks": [
+          {
+            "command": "node ./dist/hook.js"
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "command": "node ./dist/hook.js"

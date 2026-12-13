@@ -442,7 +442,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'comms_windows',
     description:
-      'Open, list, wake, or close visible Pi and Antigravity peer windows sharing the active pi-comms broker: {action:"spawn"|"list"|"wake"|"stop", runtime?:"pi"|"agy", name?, target?, all?, cwd?, model?, fresh?, askPermissions?, timeoutSeconds?}. On spawn, runtime defaults to "agy" when omitted (pass runtime:"pi" for a Pi window). On list, wake, and stop, omit runtime to view or resolve across both Pi and Antigravity automatically. Spawning a brand-new window automatically creates a remembered pair approval; waking or matching an already-online window never auto-approves.',
+      'Open, list, wake, close, take over, or clean up visible Pi and Antigravity windows: {action:"spawn"|"list"|"wake"|"stop"|"takeover"|"cleanup", runtime?:"pi"|"agy", scope?:"mine"|"all", name?, target?, targets?, fromOwner?, mode?:"scan"|"close_orphans"|"takeover_orphans"|"prune_only", all?, cwd?, model?, fresh?, askPermissions?, timeoutSeconds?}. Routine actions (list default, wake, stop, stop all) stay strictly inside your own lineage; pass list with scope:"all" or cleanup with mode:"scan" to inspect leftovers/other owners read-only. Takeover and mutating cleanup trigger a native human final-approval prompt before changing ownership or closing leftovers.',
     inputSchema: WindowManageInput,
   },
 ];

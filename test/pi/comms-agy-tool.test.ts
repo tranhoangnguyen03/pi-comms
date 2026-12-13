@@ -251,13 +251,14 @@ if (cmd === 'wake' && args.some((a) => a === '--target=slow')) {
       .split('\n')
       .map((l) => JSON.parse(l));
     assert.equal(calls.length, callsBeforePreAbort, 'pre-aborted signal must not spawn CLI');
-    assert.deepEqual(calls[0].args, ['windows', 'spawn', '--default-runtime=pi', '--runtime=agy', '--name=researcher', `--cwd=${sessionWorkDir}`, '--json']);
+    const selfId = runtime.session.sessionManager.getSessionId();
+    assert.deepEqual(calls[0].args, ['windows', 'spawn', '--default-runtime=pi', '--runtime=agy', `--caller-id=${selfId}`, '--authority=agent', '--name=researcher', `--cwd=${sessionWorkDir}`, '--json']);
     assert.equal(calls[0].cwd, realpathSync(sessionWorkDir));
     assert.equal(calls[0].brokerDir, join(root, 'comms'));
-    assert.deepEqual(calls[1].args, ['windows', 'list', '--json']);
-    assert.deepEqual(calls[2].args, ['windows', 'wake', '--target=researcher', '--ask-permissions', '--json']);
-    assert.deepEqual(calls[3].args, ['windows', 'stop', '--target=researcher', '--json']);
-    assert.deepEqual(calls[6].args, ['windows', 'stop', '--target=--all', '--json']);
+    assert.deepEqual(calls[1].args, ['windows', 'list', `--caller-id=${selfId}`, '--authority=agent', '--json']);
+    assert.deepEqual(calls[2].args, ['windows', 'wake', `--caller-id=${selfId}`, '--authority=agent', '--target=researcher', '--ask-permissions', '--json']);
+    assert.deepEqual(calls[3].args, ['windows', 'stop', `--caller-id=${selfId}`, '--authority=agent', '--target=researcher', '--json']);
+    assert.deepEqual(calls[6].args, ['windows', 'stop', `--caller-id=${selfId}`, '--authority=agent', '--target=--all', '--json']);
   } finally {
     await runtime.session.abort();
     await runtime.dispose();
@@ -920,10 +921,11 @@ if (args[0] === 'windows' && args[1] === 'spawn') {
     assert.match(peersRes.content[0].text, /\[Pi\]/);
 
     const calls = readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const selfId = runtime.session.sessionManager.getSessionId();
     assert.equal(calls[0].args[0], 'windows');
     assert.equal(calls[0].args[1], 'spawn');
     assert.ok(calls[0].args.includes('--default-runtime=pi'));
-    assert.deepEqual(calls[1].args, ['windows', 'list', '--runtime=pi', '--json']);
+    assert.deepEqual(calls[1].args, ['windows', 'list', '--runtime=pi', `--caller-id=${selfId}`, '--authority=agent', '--json']);
 
     // Verify /comms exposes subcommand completions and /comms window opens interactive selection.
     const commsCmd = runner.getCommand('comms');
@@ -940,5 +942,113 @@ if (args[0] === 'windows' && args[1] === 'spawn') {
   } finally {
     await runtime.session.abort();
     await runtime.dispose();
+  }
+});
+
+test('Pi /new reloads extension runtime and carries over direct children via previousSessionFile', async () => {
+  const carryRoot = mkdtempSync(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'pc-new-carry-'));
+  const carryWs = join(carryRoot, 'ws');
+  const carrySessions = join(carryRoot, 'sessions');
+  mkdirSync(carryWs, { recursive: true });
+  mkdirSync(carrySessions, { recursive: true });
+
+  const prevAgent = process.env.PI_CODING_AGENT_DIR;
+  const prevCli = process.env.PI_COMMS_AGY_CLI_OVERRIDE;
+  const transferLog = join(carryRoot, 'transfer-calls.jsonl');
+  const fakeTransferCli = join(carryRoot, 'fake-transfer-cli.mjs');
+  const childId = randomUUID();
+  writeFileSync(
+    fakeTransferCli,
+    `import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(transferLog)}, JSON.stringify(args) + '\\n');
+if (args[0] === 'windows' && args[1] === 'transfer') {
+  console.log(JSON.stringify({ ok: true, action: 'transferred', transferred: [{ sessionId: ${JSON.stringify(childId)}, runtime: 'pi', name: 'carried-child', revoked: false }] }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ ok: true }));
+`,
+    'utf8',
+  );
+
+  process.env.PI_CODING_AGENT_DIR = carryRoot;
+  process.env.PI_COMMS_AGY_CLI_OVERRIDE = fakeTransferCli;
+
+  const fauxCarry = fauxProvider({ provider: 'comms-new-carry-fixture' });
+  fauxCarry.setResponses([async () => fauxAssistantMessage('ok')]);
+  const modelsCarry = await ModelRuntime.create({
+    authPath: join(carryRoot, 'auth-carry.json'),
+    modelsPath: null,
+    refreshOnCreate: false,
+  });
+  modelsCarry.registerNativeProvider(fauxCarry.provider);
+  const managerCarry = SessionManager.create(carryWs, carrySessions);
+  const factoryCarry = async ({ cwd, agentDir, sessionManager, sessionStartEvent }: any) => {
+    const services = await createAgentSessionServices({
+      cwd,
+      agentDir,
+      modelRuntime: modelsCarry,
+      settingsManager: SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
+      resourceLoaderOptions: {
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+        additionalExtensionPaths: [extensionPath],
+      },
+    });
+    const created = await createAgentSessionFromServices({
+      services,
+      sessionManager,
+      sessionStartEvent,
+      model: fauxCarry.getModel(),
+      noTools: 'builtin',
+    });
+    return { ...created, services, diagnostics: [] };
+  };
+
+  const runtime = await createAgentSessionRuntime(factoryCarry, {
+    cwd: carryWs,
+    agentDir: carryRoot,
+    sessionManager: managerCarry,
+  });
+  await runtime.session.bindExtensions({ mode: 'print' });
+  try {
+    const firstId = runtime.session.sessionManager.getSessionId();
+    // Persist the first session file so Pi passes previousSessionFile on /new
+    runtime.session.sessionManager.appendMessage({
+      role: 'user',
+      content: 'hi',
+      timestamp: Date.now(),
+    });
+    await runtime.newSession();
+    await runtime.session.bindExtensions({ mode: 'print' });
+    const secondId = runtime.session.sessionManager.getSessionId();
+    assert.notEqual(secondId, firstId);
+
+    const calls = readFileSync(transferLog, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as string[]);
+    assert.ok(
+      calls.some(
+        (args) =>
+          args[0] === 'windows' &&
+          args[1] === 'transfer' &&
+          args.includes(`--from=${firstId}`) &&
+          args.includes(`--to=${secondId}`),
+      ),
+      `Expected windows transfer from ${firstId} to ${secondId}, got: ${JSON.stringify(calls)}`,
+    );
+  } finally {
+    await runtime.session.abort();
+    await runtime.dispose();
+    if (prevAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgent;
+    if (prevCli === undefined) delete process.env.PI_COMMS_AGY_CLI_OVERRIDE;
+    else process.env.PI_COMMS_AGY_CLI_OVERRIDE = prevCli;
+    rmSync(carryRoot, { recursive: true, force: true });
   }
 });

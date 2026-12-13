@@ -10,9 +10,16 @@ import { sendExactSession } from '../../transport/send.ts';
 import { connect } from '../../transport/start.ts';
 import { IntercomClient } from '../../transport/broker/client.ts';
 import { randomUUID } from 'node:crypto';
+import { closeSync, openSync, readSync } from 'node:fs';
 import { PAIR_APPROVAL_FEATURE, DURABLE_MAILBOX_FEATURE, type BrokerRuntimeInfo, type SessionInfo, type PairStatus, type Message as WireMessage } from '../../transport/types.ts';
 import { registerInlineCards, type CardMessage } from './inline-card.ts';
-import { WindowManageInput, formatWindowManageResult, runWindowManage } from './agy-bridge.ts';
+import {
+  WindowManageInput,
+  formatWindowManageResult,
+  markWindowParentRevocation,
+  runWindowManage,
+  transferWindowLineage,
+} from './agy-bridge.ts';
 import { approvalPrompt, contactDecisionTitle, explicitApprovalTitle, CONTACT_SESSION, CONTACT_REMEMBER, CONTACT_CHOICES, CONTACT_GRANT_CHOICES, admissionDecisionStorageNotice, showInspection } from './human-view.ts';
 import { getAgentDirPath, getBrokerConnectTarget, getBrokerPidFilePath, getIntercomDirPath } from '../../transport/broker/paths.ts';
 import { INTERCOM_PACKAGE_VERSION, isBrokerVersionOlder, readBrokerArtifactVersion, readBrokerPidMetadata, verifyBrokerProcess } from '../../transport/broker/runtime-claim.ts';
@@ -23,6 +30,30 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const HELP = 'Stop ends the current run; later peers may wake it. Pause holds peer admission/wakes, not current work or already-posted content. /comms windows | approve | revoke | pause | resume | status | inspect | requests';
 const errorCode = (error: unknown, fallback = 'TARGET_UNAVAILABLE') =>
   (error instanceof Error ? error.message : String(error)).split(':')[0]?.trim() || fallback;
+
+const LAST_SESSION_SYM = Symbol.for('pi-comms:last-pi-session-id');
+
+function readSessionIdFromFile(filePath?: string): string | undefined {
+  if (!filePath || typeof filePath !== 'string') return undefined;
+  try {
+    const fd = openSync(filePath, 'r');
+    try {
+      const buf = Buffer.alloc(4096);
+      const n = readSync(fd, buf, 0, buf.length, 0);
+      if (n <= 0) return undefined;
+      const firstLine = buf.subarray(0, n).toString('utf8').split(/\r?\n/, 1)[0]?.trim();
+      if (!firstLine) return undefined;
+      const header = JSON.parse(firstLine) as { type?: unknown; id?: unknown };
+      return header?.type === 'session' && typeof header.id === 'string' && UUID_RE.test(header.id)
+        ? header.id
+        : undefined;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return undefined;
+  }
+}
 
 export function formatBrokerOutdatedError(
   info: BrokerRuntimeInfo | undefined,
@@ -439,7 +470,12 @@ export default function comms(pi: ExtensionAPI) {
       } catch { /* Same-ID broker reoffer on reconnect remains safe. */ }
     }
   }
+  let lastSessionId: string | undefined;
   async function stopRuntime() {
+    if (runtime?.self) {
+      lastSessionId = runtime.self;
+      (globalThis as Record<symbol, unknown>)[LAST_SESSION_SYM] = runtime.self;
+    }
     stopped = true; endAsks('context-lost'); lifetime.abort(); records?.close();
     if (timer) clearInterval(timer); timer = undefined;
     const old = client; client = undefined; runtime = undefined; records = undefined; asks = undefined; ctx = undefined; connecting = undefined;
@@ -449,10 +485,20 @@ export default function comms(pi: ExtensionAPI) {
     lastWidget = null; lastStatus = undefined; connectionError = undefined; connectionErrorDetail = undefined; nextReconnect = 0; reconnectDelay = 1000;
     await old?.disconnect();
   }
-  pi.on('session_start', async (_event, context) => {
+  pi.on('session_start', async (event, context) => {
+    const isNewSession = event?.reason === 'new';
+    const previousSessionId = isNewSession
+      ? (readSessionIdFromFile(event?.previousSessionFile) ??
+        runtime?.self ??
+        lastSessionId ??
+        (typeof (globalThis as Record<symbol, unknown>)[LAST_SESSION_SYM] === 'string'
+          ? ((globalThis as Record<symbol, unknown>)[LAST_SESSION_SYM] as string)
+          : undefined))
+      : undefined;
     await stopRuntime();
     ctx = context; stopped = false; lifetime = new AbortController();
     const self = context.sessionManager.getSessionId();
+    (globalThis as Record<symbol, unknown>)[LAST_SESSION_SYM] = self;
     runtimeId = randomUUID();
     const log = new NativeSessionRecords(self, getAgentDirPath(), {
       getSessionId: () => context.sessionManager.getSessionId(), getSessionFile: () => context.sessionManager.getSessionFile(),
@@ -475,6 +521,38 @@ export default function comms(pi: ExtensionAPI) {
     context.ui.notify(`pi-comms ready. ${note}\n${RESET}\nStop ends a run; /comms pause holds peer messages. /comms shows status.`, current.holdReason() ? 'warning' : 'info');
     if (!current.holdReason()) try { await ensureConnection(); } catch { /* Tools/status expose the connection failure. */ }
     if (stopped || ctx !== context) return;
+    // Seamlessly carry over direct children across /new in the same Pi window (no nagging prompts).
+    if (isNewSession && previousSessionId && previousSessionId !== self) {
+      const carrySignal = lifetime.signal;
+      try {
+        const transferred = await transferWindowLineage(previousSessionId, self, {
+          defaultCwd: context.cwd || process.cwd(),
+          callerName: pi.getSessionName() ?? undefined,
+        });
+        if (!stopped && runtime === current && !carrySignal.aborted && !current.holdReason()) {
+          for (const item of transferred) {
+            if (item.revoked || current.approval(item.sessionId)?.remembered) continue;
+            try {
+              const pairState = await submitPairDecision(
+                item.sessionId,
+                'remembered',
+                'Auto-approved carried-over child after /new',
+                current,
+                carrySignal,
+              );
+              if (stopped || runtime !== current || carrySignal.aborted) break;
+              current.syncPairStatus(pairState, item.name ?? name(item.sessionId));
+            } catch {
+              // Peer may be offline right now; skip silently.
+            }
+          }
+          admitAsks();
+          status();
+        }
+      } catch {
+        // Best-effort carry-over on /new.
+      }
+    }
     timer = setInterval(() => {
       if (runtime !== current || stopped) return;
       if (current.holdReason()) { quarantineHeldConnection(current); status(); return; }
@@ -490,6 +568,34 @@ export default function comms(pi: ExtensionAPI) {
   pi.on('agent_settled', () => { wakeReserved = false; });
   pi.on('turn_end', event => { if (event.message.role === 'assistant' && event.message.stopReason !== 'aborted' && event.message.stopReason !== 'error') pump(true); });
   pi.on('session_shutdown', stopRuntime);
+  pi.events?.on?.('pi-comms:approve-taken-over', (payload: unknown) => {
+    const owner = runtime;
+    if (!owner || stopped || owner.holdReason()) return;
+    const items =
+      payload && typeof payload === 'object' && Array.isArray((payload as { items?: unknown }).items)
+        ? ((payload as { items: Array<{ id?: unknown; name?: unknown; autoApproveEligible?: unknown }> }).items)
+        : [];
+    const sessionSignal = lifetime.signal;
+    void (async () => {
+      for (const item of items) {
+        if (stopped || runtime !== owner || sessionSignal.aborted) return;
+        const tid = typeof item.id === 'string' ? item.id : '';
+        const tname = typeof item.name === 'string' ? item.name : undefined;
+        if (item.autoApproveEligible !== true || !tid || !UUID_RE.test(tid) || tid === owner.self) continue;
+        if (owner.approval(tid)?.remembered) continue;
+        try {
+          const pairState = await submitPairDecision(tid, 'remembered', 'Auto-approved via ownership takeover', owner, sessionSignal);
+          if (stopped || runtime !== owner || sessionSignal.aborted) return;
+          owner.syncPairStatus(pairState, tname ?? name(tid));
+          declined.delete(tid);
+        } catch {
+          // Best-effort sync; peer may be offline.
+        }
+      }
+      admitAsks();
+      status();
+    })();
+  });
   async function resolvePeer(target: string) {
     try { validate(Id, target); return target; } catch { /* Otherwise resolve a current exact name. */ }
     await ensureConnection();
@@ -547,39 +653,142 @@ export default function comms(pi: ExtensionAPI) {
       const owner = runtime;
       const sessionSignal = lifetime.signal;
       const stale = () => stopped || runtime !== owner || sessionSignal.aborted;
+      const globalBridgeOpts = {
+        defaultCwd: commandCtx.cwd || process.cwd(),
+        signal: sessionSignal,
+        callerId: owner.self,
+        callerName: pi.getSessionName() ?? undefined,
+        authority: 'global' as const,
+      };
+      const approveTakenOver = async (data: Record<string, unknown>) => {
+        const items = Array.isArray(data.takenOver) ? (data.takenOver as Array<Record<string, unknown>>) : [];
+        for (const item of items) {
+          const tid = typeof item.id === 'string' ? item.id : '';
+          const tname = typeof item.name === 'string' ? item.name : undefined;
+          if (item.autoApproveEligible !== true || !tid || !UUID_RE.test(tid) || tid === owner.self || owner.holdReason()) continue;
+          if (owner.approval(tid)?.remembered) { item.autoApproved = true; continue; }
+          try {
+            const pairState = await submitPairDecision(tid, 'remembered', 'Auto-approved via ownership takeover', owner, sessionSignal);
+            if (stale()) return;
+            owner.syncPairStatus(pairState, tname ?? name(tid));
+            declined.delete(tid);
+            item.autoApproved = true;
+          } catch {
+            item.autoApproved = false;
+          }
+        }
+        admitAsks();
+        status();
+      };
       try {
-        const listed = await runWindowManage({ action: 'list' }, { defaultCwd: commandCtx.cwd || process.cwd(), signal: sessionSignal });
+        const listed = await runWindowManage({ action: 'list', scope: 'all' }, globalBridgeOpts);
         if (stale()) return;
         const peersList = Array.isArray(listed.peers)
-          ? (listed.peers as Array<{ id: string; name?: string; runtime?: 'pi' | 'agy'; cwd?: string; status: string; managed: boolean }>)
+          ? (listed.peers as Array<{
+              id: string;
+              name?: string;
+              runtime?: 'pi' | 'agy';
+              cwd?: string;
+              status: string;
+              managed: boolean;
+              ownership?: string;
+              ownerName?: string | null;
+            }>)
           : [];
-        if (!commandCtx.hasUI || peersList.length === 0) {
+        const leftovers = listed.leftoverSummary as { orphanedLiveCount?: number; staleDeadCount?: number; brokenLinkCount?: number } | undefined;
+        const leftoverTotal = (leftovers?.orphanedLiveCount ?? 0) + (leftovers?.staleDeadCount ?? 0) + (leftovers?.brokenLinkCount ?? 0);
+        if (!commandCtx.hasUI || (peersList.length === 0 && leftoverTotal === 0)) {
           commandCtx.ui.notify(formatWindowManageResult(listed, (peerId) => Boolean(owner?.isApproved(peerId))), 'info');
           return;
         }
+        const CLEANUP_LABEL = `⚠ Clean up leftovers (${leftovers?.orphanedLiveCount ?? 0} open without boss, ${(leftovers?.staleDeadCount ?? 0) + (leftovers?.brokenLinkCount ?? 0)} stale/broken)`;
+        const CLOSE_ALL_LABEL = 'Close all managed windows (global)';
         const rows = peersList.map((p) => {
           const badge = p.runtime === 'pi' ? '[Pi]' : p.runtime === 'agy' ? '[Antigravity]' : '[Peer]';
           const state = p.managed ? `${p.status} (managed)` : p.status === 'online' ? 'online (external)' : 'saved offline';
+          const ownerTag =
+            p.ownership === 'mine'
+              ? 'owned by this chat'
+              : p.ownership === 'orphan'
+                ? 'no boss (leftover)'
+                : p.ownership === 'other'
+                  ? `owned by ${p.ownerName || 'another chat'}`
+                  : '';
           return {
             peer: p,
-            label: `${badge} ${p.name || p.id.slice(0, 8)} · ${state}${p.cwd ? ` · ${p.cwd}` : ''} · ${p.id}`,
+            label: `${badge} ${p.name || p.id.slice(0, 8)} · ${state}${ownerTag ? ` · ${ownerTag}` : ''}${p.cwd ? ` · ${p.cwd}` : ''} · ${p.id}`,
           };
         });
-        const pickedLabel = await commandCtx.ui.select('Managed & saved windows (Pi & Antigravity)', rows.map((r) => r.label));
+        const menuLabels = [
+          ...(leftoverTotal > 0 ? [CLEANUP_LABEL] : []),
+          ...rows.map((r) => r.label),
+          ...(peersList.some((p) => p.managed) ? [CLOSE_ALL_LABEL] : []),
+        ];
+        const pickedLabel = await commandCtx.ui.select('Windows (Pi & Antigravity)', menuLabels);
         if (!pickedLabel || stale()) return;
+        if (pickedLabel === CLEANUP_LABEL) {
+          const scan = await runWindowManage({ action: 'cleanup', mode: 'scan' }, globalBridgeOpts);
+          if (stale()) return;
+          const summary = formatWindowManageResult(scan);
+          const choice = await commandCtx.ui.select(summary, [
+            'Cancel',
+            'Close leftovers & tidy up',
+            'Take them over here',
+            'Tidy dead records only',
+          ]);
+          if (!choice || choice === 'Cancel' || stale()) return;
+          const mode =
+            choice === 'Close leftovers & tidy up'
+              ? 'close_orphans'
+              : choice === 'Take them over here'
+                ? 'takeover_orphans'
+                : 'prune_only';
+          const cleaned = await runWindowManage({ action: 'cleanup', mode }, globalBridgeOpts);
+          if (stale()) return;
+          if (mode === 'takeover_orphans') await approveTakenOver(cleaned);
+          commandCtx.ui.notify(formatWindowManageResult(cleaned), 'info');
+          return;
+        }
+        if (pickedLabel === CLOSE_ALL_LABEL) {
+          const ok = await commandCtx.ui.select(
+            'Close ALL managed Pi & Antigravity windows across all squads? (Saved chat history stays intact.)',
+            ['Cancel', 'Close all managed windows'],
+          );
+          if (ok !== 'Close all managed windows' || stale()) return;
+          const closed = await runWindowManage({ action: 'stop', all: true }, globalBridgeOpts);
+          if (stale()) return;
+          commandCtx.ui.notify(formatWindowManageResult(closed), 'info');
+          return;
+        }
         const picked = rows.find((r) => r.label === pickedLabel)?.peer;
         if (!picked) return;
+        const canTakeOver = picked.ownership !== 'mine' && picked.ownership !== 'self' && picked.id !== owner.self;
         if (picked.status === 'offline') {
-          const actions = picked.managed ? ['Close window', 'Wake window', 'Cancel'] : ['Wake window', 'Cancel'];
+          const actions = [
+            ...(canTakeOver ? ['Take over here'] : []),
+            ...(picked.managed ? ['Close window'] : []),
+            'Wake window',
+            'Cancel',
+          ];
           const choice = await commandCtx.ui.select(
             `${picked.name || picked.id} is ${picked.managed ? 'disconnected / starting (managed)' : 'saved offline'}`,
             actions,
           );
-          if (stale()) return;
+          if (stale() || !choice || choice === 'Cancel') return;
+          if (choice === 'Take over here') {
+            const moved = await runWindowManage(
+              { action: 'takeover', target: picked.id, ...(picked.runtime ? { runtime: picked.runtime } : {}) },
+              globalBridgeOpts,
+            );
+            if (stale()) return;
+            await approveTakenOver(moved);
+            commandCtx.ui.notify(formatWindowManageResult(moved), 'info');
+            return;
+          }
           if (choice === 'Close window') {
             const closed = await runWindowManage(
               { action: 'stop', target: picked.id, ...(picked.runtime ? { runtime: picked.runtime } : {}) },
-              { defaultCwd: commandCtx.cwd || process.cwd(), signal: sessionSignal },
+              globalBridgeOpts,
             );
             if (stale()) return;
             commandCtx.ui.notify(formatWindowManageResult(closed), 'info');
@@ -588,7 +797,7 @@ export default function comms(pi: ExtensionAPI) {
           if (choice !== 'Wake window') return;
           const woke = await runWindowManage(
             { action: 'wake', target: picked.id, ...(picked.runtime ? { runtime: picked.runtime } : {}) },
-            { defaultCwd: commandCtx.cwd || process.cwd(), signal: sessionSignal },
+            globalBridgeOpts,
           );
           if (stale()) return;
           commandCtx.ui.notify(
@@ -601,18 +810,30 @@ export default function comms(pi: ExtensionAPI) {
           );
           return;
         }
-        if (!picked.managed) {
+        if (!picked.managed && !canTakeOver) {
           commandCtx.ui.notify(`${picked.name || picked.id} is an external window not opened by pi-comms (cannot be stopped remotely).`, 'info');
           return;
         }
-        const choice = await commandCtx.ui.select(
-          `${picked.name || picked.id} is running`,
-          ['Close window', 'Cancel'],
-        );
-        if (choice !== 'Close window' || stale()) return;
+        const actions = [
+          ...(canTakeOver ? ['Take over here'] : []),
+          ...(picked.managed ? ['Close window'] : []),
+          'Cancel',
+        ];
+        const choice = await commandCtx.ui.select(`${picked.name || picked.id} is running`, actions);
+        if (!choice || choice === 'Cancel' || stale()) return;
+        if (choice === 'Take over here') {
+          const moved = await runWindowManage(
+            { action: 'takeover', target: picked.id, ...(picked.runtime ? { runtime: picked.runtime } : {}) },
+            globalBridgeOpts,
+          );
+          if (stale()) return;
+          await approveTakenOver(moved);
+          commandCtx.ui.notify(formatWindowManageResult(moved), 'info');
+          return;
+        }
         const closed = await runWindowManage(
           { action: 'stop', target: picked.id, ...(picked.runtime ? { runtime: picked.runtime } : {}) },
-          { defaultCwd: commandCtx.cwd || process.cwd(), signal: sessionSignal },
+          globalBridgeOpts,
         );
         if (stale()) return;
         commandCtx.ui.notify(formatWindowManageResult(closed), 'info');
@@ -729,6 +950,7 @@ export default function comms(pi: ExtensionAPI) {
               if (signal.aborted || runtime !== current) throw new Error('CONTACT_CANCELLED');
               const pair = await submitPairDecision(selected, 'none', '', current);
               current.syncPairStatus(pair, name(selected));
+              void markWindowParentRevocation(current.self, selected, true, { defaultCwd: commandCtx.cwd || process.cwd() });
               endAsks('revoked', selected); cancelContact(selected);
               declined.add(selected); prompted.add(selected); status();
               commandCtx.ui.notify('Contact ended for both sessions.', 'info');
@@ -750,6 +972,7 @@ export default function comms(pi: ExtensionAPI) {
           if (choice !== CONTACT_SESSION && choice !== CONTACT_REMEMBER) return;
           const pair = await submitPairDecision(selected, choice === CONTACT_REMEMBER ? 'remembered' : 'session', collaboration.trim().slice(0, 300), current);
           current.syncPairStatus(pair, peer.name);
+          void markWindowParentRevocation(current.self, selected, false, { defaultCwd: commandCtx.cwd || process.cwd() });
           declined.delete(selected);
           commandCtx.ui.notify(choice === CONTACT_REMEMBER ? 'Contact allowed and remembered for both sessions.' : 'Contact allowed for this session.', 'info');
         });
@@ -950,7 +1173,7 @@ export default function comms(pi: ExtensionAPI) {
   pi.registerTool({ name: 'comms_inspect', label: 'Inspect communication', description: 'Inspect without consuming: {} overview; {requests:[messageId,...]} reply progress and current peer report; {workRef:"TICKET"}, {peer}, {exchange}, {message}, {queue:"self"}, {outbox:"self"}. One selector. Saved authorized history remains readable after approval expires; previously withheld content stays hidden. Historical access is not current contact permission. Peer reports are claims, not acceptance.', parameters: InspectInput, outputSchema: Output,
     execute: async (_id, input) => run(() => inspectCommunication(input)), renderResult });
   const windowGuidance =
-    'Use comms_windows({action:"spawn"|"list"|"wake"|"stop", runtime?:"pi"|"agy", ...}) to open, list, wake, or close visible Pi and Antigravity windows. On spawn, runtime defaults to "pi" when omitted (pass runtime:"agy" for Antigravity). On list, wake, and stop, omit runtime to search across both Pi and Antigravity automatically. When a saved offline window needs a live reply via comms_ask, wake it before asking. An async comms_message returning delivery:"queued" is already stored by the broker — wake optionally, do not resend.';
+    'Use comms_windows({action:"spawn"|"list"|"wake"|"stop"|"takeover"|"cleanup", runtime?:"pi"|"agy", scope?:"mine"|"all", ...}) to manage visible Pi and Antigravity windows. Routine actions (default list, wake, stop, stop all) stay strictly inside your own lineage so squads never interfere with each other. Pass list with scope:"all" or cleanup with mode:"scan" to inspect leftovers or other chats read-only. When the user asks to take over a teammate/squad or run cleanup, explain what you found and invoke takeover or cleanup (which triggers a native human final-approval prompt). An async comms_message returning delivery:"queued" is already stored by the broker — wake optionally, do not resend.';
 
   async function executeWindowManage(
     input: WindowManageInput,
@@ -959,10 +1182,64 @@ export default function comms(pi: ExtensionAPI) {
     try {
       const owner = runtime;
       const combinedSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
-      const data = await runWindowManage(
-        input,
-        { defaultCwd: ctx?.cwd || process.cwd(), signal: combinedSignal },
-      );
+      const agentBridgeOpts = {
+        defaultCwd: ctx?.cwd || process.cwd(),
+        signal: combinedSignal,
+        callerId: owner?.self ?? undefined,
+        callerName: pi.getSessionName() ?? undefined,
+        authority: 'agent' as const,
+      };
+
+      // Host-enforced human final approval for crossing lineage boundaries (takeover or mutating cleanup).
+      const requiresApproval =
+        input.action === 'takeover' ||
+        (input.action === 'cleanup' && Boolean(input.mode && input.mode !== 'scan'));
+      if (requiresApproval) {
+        if (!ctx?.hasUI) {
+          throw new Error(
+            'APPROVAL_REQUIRED: Human confirmation UI is required to take over windows or run mutating cleanup.',
+          );
+        }
+        let promptTitle = '';
+        let approveLabel = 'Allow';
+        if (input.action === 'takeover') {
+          const targetDesc = input.fromOwner
+            ? `all teammates from "${input.fromOwner}"`
+            : input.targets?.length
+              ? `${input.targets.length} teammate(s)`
+              : `"${input.target}"`;
+          promptTitle = `Allow this chat to take over ${targetDesc}? (Chat approval will be granted automatically unless previously revoked.)`;
+          approveLabel = 'Allow takeover';
+        } else {
+          const scan = await runWindowManage({ action: 'cleanup', mode: 'scan', ...(input.runtime ? { runtime: input.runtime } : {}) }, agentBridgeOpts);
+          if (stopped || (owner && runtime !== owner) || combinedSignal.aborted) {
+            throw new Error('CONTACT_CANCELLED');
+          }
+          const summary = formatWindowManageResult(scan);
+          const actionLine =
+            input.mode === 'close_orphans'
+              ? 'Close leftover windows & clear dead records?'
+              : input.mode === 'takeover_orphans'
+                ? 'Take over leftover windows into this chat & clear dead records?'
+                : 'Clear dead crash records & repair broken links only?';
+          promptTitle = `${summary}\n\n${actionLine}`;
+          approveLabel =
+            input.mode === 'close_orphans'
+              ? 'Close leftovers & tidy up'
+              : input.mode === 'takeover_orphans'
+                ? 'Take over leftovers here'
+                : 'Tidy dead records only';
+        }
+        const confirmed = await withDialog(async (dialogSignal) => {
+          const choice = await ctx!.ui.select(promptTitle, ['Cancel', approveLabel], { signal: dialogSignal });
+          return choice === approveLabel;
+        });
+        if (stopped || (owner && runtime !== owner) || combinedSignal.aborted || !confirmed) {
+          throw new Error('CONTACT_CANCELLED: User cancelled the window operation.');
+        }
+      }
+
+      const data = await runWindowManage(input, agentBridgeOpts);
       if (stopped || (owner && runtime !== owner)) {
         throw new Error('CONTACT_CANCELLED');
       }
@@ -977,7 +1254,55 @@ export default function comms(pi: ExtensionAPI) {
         peerNames.set(peerId, peerName);
       }
       if (
-        data.action === 'spawned' &&
+        (data.action === 'taken_over' || (data.action === 'cleanup' && data.mode === 'takeover_orphans')) &&
+        owner &&
+        !stopped &&
+        runtime === owner &&
+        Array.isArray(data.takenOver)
+      ) {
+        const holdReason = owner.holdReason();
+        const updatedItems: Array<Record<string, unknown>> = [];
+        for (const rawItem of data.takenOver as Array<Record<string, unknown>>) {
+          const item = { ...rawItem };
+          const tid = typeof item.id === 'string' ? item.id : '';
+          const tname = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : undefined;
+          if (item.autoApproveEligible === true && tid && UUID_RE.test(tid) && tid !== owner.self && !holdReason) {
+            if (owner.approval(tid)?.remembered) {
+              item.autoApproved = true;
+            } else {
+              try {
+                const pairState = await submitPairDecision(
+                  tid,
+                  'remembered',
+                  'Auto-approved via ownership takeover',
+                  owner,
+                  combinedSignal,
+                );
+                if (stopped || combinedSignal.aborted || runtime !== owner) {
+                  throw new Error('CONTACT_CANCELLED');
+                }
+                owner.syncPairStatus(pairState, tname ?? name(tid));
+                declined.delete(tid);
+                item.autoApproved = true;
+              } catch (approveErr) {
+                if (
+                  approveErr instanceof Error &&
+                  (approveErr.message === 'CONTACT_CANCELLED' || approveErr.message === 'CONTEXT_LOST')
+                ) {
+                  throw approveErr;
+                }
+                item.autoApproved = false;
+              }
+            }
+          }
+          updatedItems.push(item);
+        }
+        data.takenOver = updatedItems;
+        admitAsks();
+        status();
+      }
+      if (
+        (data.action === 'spawned' || (data.action === 'woken' && data.autoApproveOnWake === true)) &&
         owner &&
         !stopped &&
         runtime === owner &&
@@ -995,7 +1320,9 @@ export default function comms(pi: ExtensionAPI) {
             const pairState = await submitPairDecision(
               peerId,
               'remembered',
-              `Auto-approved spawned ${peerRuntimeLabel} peer`,
+              data.action === 'woken'
+                ? `Auto-approved woken owned ${peerRuntimeLabel} peer`
+                : `Auto-approved spawned ${peerRuntimeLabel} peer`,
               owner,
               combinedSignal,
             );
@@ -1057,7 +1384,7 @@ export default function comms(pi: ExtensionAPI) {
     name: 'comms_windows',
     label: 'Visible peer windows (Pi & Antigravity)',
     description:
-      'Open, list, wake, or close visible Pi and Antigravity peer windows sharing the active pi-comms broker: {action:"spawn"|"list"|"wake"|"stop", runtime?:"pi"|"agy", name?, target?, all?, cwd?, model?, fresh?, askPermissions?, timeoutSeconds?}. On spawn, runtime defaults to "pi" when omitted (pass runtime:"agy" for an Antigravity window). On list, wake, and stop, omit runtime to view or resolve across both Pi and Antigravity automatically. Spawning a brand-new window automatically creates a remembered pair approval; waking or matching an already-online window never auto-approves.',
+      'Open, list, wake, close, take over, or clean up visible Pi and Antigravity windows: {action:"spawn"|"list"|"wake"|"stop"|"takeover"|"cleanup", runtime?:"pi"|"agy", scope?:"mine"|"all", name?, target?, targets?, fromOwner?, mode?:"scan"|"close_orphans"|"takeover_orphans"|"prune_only", all?, cwd?, model?, fresh?, askPermissions?, timeoutSeconds?}. Routine actions stay strictly inside your own lineage; takeover and mutating cleanup require a native human final-approval prompt.',
     promptGuidelines: [windowGuidance],
     parameters: WindowManageInput,
     outputSchema: Output,
