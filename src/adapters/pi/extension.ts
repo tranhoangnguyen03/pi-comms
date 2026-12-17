@@ -1132,9 +1132,23 @@ export default function comms(pi: ExtensionAPI) {
             validate(Id, picked);
             resolvedIds = [picked];
           } else if (parsed.targets.length === 1 && parsed.targets[0]!.toLowerCase() === 'all') {
-            resolvedIds = (action === 'revoke' ? revocablePeers.map((p) => p.id) : available.map((p) => p.id)).filter((pid) => pid !== current.self);
+            resolvedIds = (
+              action === 'revoke'
+                ? revocablePeers.map((p) => p.id)
+                : available.filter((p) => p.presence === 'online' && !current.isRevoked(p.id)).map((p) => p.id)
+            ).filter((pid) => pid !== current.self);
             if (resolvedIds.length === 0) {
-              commandCtx.ui.notify(action === 'revoke' ? 'No approved peers to revoke.' : 'No peers found to approve.', 'info');
+              const revokedCount = action === 'approve'
+                ? available.filter((p) => p.presence === 'online' && current.isRevoked(p.id)).length
+                : 0;
+              commandCtx.ui.notify(
+                action === 'revoke'
+                  ? 'No approved peers to revoke.'
+                  : revokedCount > 0
+                    ? `No non-revoked online peers to approve (${revokedCount} explicitly revoked — target by name or UUID to re-approve).`
+                    : 'No online peers found to approve.',
+                'info',
+              );
               return;
             }
           } else {

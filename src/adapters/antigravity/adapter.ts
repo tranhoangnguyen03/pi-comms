@@ -178,6 +178,10 @@ export interface HumanControlResponse {
   mode?: 'remembered' | 'session' | 'none';
   context?: string;
   errorCode?: string;
+  peers?: HumanPeerSummary[];
+  defaultAllow?: boolean;
+  selfId?: string;
+  selfName?: string;
 }
 
 const MAX_PAIR_CONTEXT_CHARS = 300;
@@ -2075,13 +2079,25 @@ export class AgyCommsAdapter {
       const isApproved = owner.isApproved(id);
       if (onlyApproved && !isApproved) continue;
       const session = live.find((p) => p.id === id);
+      const savedReg = this.registry.get(id);
+      const runtimeTag =
+        session?.runtime ??
+        (session?.model === 'antigravity' || savedReg
+          ? 'agy'
+          : existsSync(join(this.stateDir, 'pi-peers', `${id}.json`))
+            ? 'pi'
+            : undefined);
+      const peerCwd = session?.cwd ?? savedReg?.cwd;
       peers.push({
         id,
         name: session?.name ?? this.displayName(id),
         presence: session ? 'online' : 'offline',
         approved: isApproved,
+        revoked: owner.isRevoked(id),
         remembered: approval?.remembered ?? isApproved,
         context: approval?.context ?? null,
+        ...(runtimeTag ? { runtime: runtimeTag } : {}),
+        ...(peerCwd ? { cwd: peerCwd } : {}),
       });
     }
     peers.sort((a, b) => {
@@ -2096,6 +2112,10 @@ export class AgyCommsAdapter {
     return {
       ok: true,
       notice: formatPeerListNotice(peers, onlyApproved ? 'revoke' : 'approve', convId, selfName),
+      peers,
+      defaultAllow: owner.defaultAllow,
+      selfId: convId,
+      ...(selfName ? { selfName } : {}),
     };
   }
 
@@ -2196,9 +2216,16 @@ export class AgyCommsAdapter {
 
     let peerIds: string[];
     if (rawTargets.length === 1 && rawTargets[0]!.toLowerCase() === 'all') {
-      peerIds = [...new Set(live.map((p) => p.id))];
+      peerIds = [...new Set(live.filter((p) => !owner.isRevoked(p.id)).map((p) => p.id))];
       if (peerIds.length === 0) {
-        return { ok: true, notice: '[pi-comms] No online peers found to approve.' };
+        const revokedCount = live.filter((p) => owner.isRevoked(p.id)).length;
+        return {
+          ok: true,
+          notice:
+            revokedCount > 0
+              ? `[pi-comms] No non-revoked online peers to approve (${revokedCount} explicitly revoked — target a peer by name or UUID to re-approve).`
+              : '[pi-comms] No online peers found to approve.',
+        };
       }
     } else {
       peerIds = [...new Set(rawTargets.map(resolveOne))];

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -8,8 +8,11 @@ import {
   fchmodSync,
   fstatSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
+  statSync,
+  unlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -17,11 +20,18 @@ import net from 'node:net';
 import { join } from 'node:path';
 import { Id, validate } from '../../core/schema.ts';
 import {
+  buildApprovePeerPickerMenu,
+  buildApproveRootMenu,
+  buildRevokePickerMenu,
   extractAskQuestionAnswer,
+  extractPiCommsMenuId,
   formatControlErrorNotice,
+  formatMenuPromptInstruction,
   parseAskQuestionControlAction,
   parseHumanPairCommand,
-  type AskQuestionControlAction,
+  resolveMenuSelection,
+  type HumanPeerSummary,
+  type PiCommsMenuRecord,
 } from './commands.ts';
 import {
   BOOTSTRAP_SCRIPT_SOURCE,
@@ -195,6 +205,10 @@ interface IpcControlResponse {
   requestId?: string;
   ok?: boolean;
   notice?: string;
+  peers?: HumanPeerSummary[];
+  defaultAllow?: boolean;
+  selfId?: string;
+  selfName?: string;
 }
 
 type IpcControlOutcome =
@@ -398,6 +412,64 @@ function claimProcessedAskStep(runDir: string, key: string): boolean {
   return true;
 }
 
+const MAX_SAVED_MENUS = 50;
+
+function menusDir(runDir: string): string {
+  return join(runDir, 'menus');
+}
+
+function createMenuId(): string {
+  return randomBytes(4).toString('hex');
+}
+
+function saveMenuRecord(runDir: string, menu: PiCommsMenuRecord): void {
+  const dir = menusDir(runDir);
+  ensurePrivateDir(dir);
+  const filePath = join(dir, `${menu.menuId}.json`);
+  writeFileSync(filePath, JSON.stringify(menu), { mode: PRIVATE_FILE_MODE });
+  if (process.platform !== 'win32') chmodSync(filePath, PRIVATE_FILE_MODE);
+  try {
+    const entries = readdirSync(dir)
+      .filter((name) => name.endsWith('.json'))
+      .map((name) => {
+        const full = join(dir, name);
+        let mtime = 0;
+        try {
+          mtime = statSync(full).mtimeMs;
+        } catch {}
+        return { full, mtime };
+      });
+    if (entries.length > MAX_SAVED_MENUS) {
+      entries.sort((a, b) => a.mtime - b.mtime);
+      for (const old of entries.slice(0, entries.length - MAX_SAVED_MENUS)) {
+        try {
+          unlinkSync(old.full);
+        } catch {}
+      }
+    }
+  } catch {}
+}
+
+function loadMenuRecord(runDir: string, menuId: string): PiCommsMenuRecord | null {
+  if (!/^[0-9a-f]{6,16}$/i.test(menuId)) return null;
+  const filePath = join(menusDir(runDir), `${menuId.toLowerCase()}.json`);
+  if (!existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<PiCommsMenuRecord>;
+    if (
+      typeof parsed?.menuId === 'string' &&
+      typeof parsed?.conversationId === 'string' &&
+      Array.isArray(parsed?.options) &&
+      Array.isArray(parsed?.peers)
+    ) {
+      return parsed as PiCommsMenuRecord;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function appendHookEventToLog(hookEventsPath: string, hookEvent: Record<string, unknown>) {
   try {
     const lineBuf = Buffer.from('\n' + JSON.stringify(hookEvent) + '\n', 'utf8');
@@ -428,7 +500,7 @@ async function tryExecuteVerifiedAskQuestion(
   cwd: string,
   runDir: string,
   files: ReturnType<typeof getTempRunFiles>,
-): Promise<{ action: AskQuestionControlAction; answerText: string; notice: string } | null> {
+): Promise<{ isConnect: boolean; answerText: string; notice: string } | null> {
   if (typeof input.transcriptPath !== 'string' || !input.transcriptPath.trim()) return null;
   const transcriptPath = input.transcriptPath.trim();
   const targetStepIdx =
@@ -470,10 +542,160 @@ async function tryExecuteVerifiedAskQuestion(
   }
   if (!questionText) return null;
 
+  const dedupKey = `${conversationId}:${targetStepIdx}`;
+
+  // 1. Hook-owned menu cards ([pi-comms:#<menuId>]) resolve strictly against runDir/menus/<menuId>.json.
+  const menuId = extractPiCommsMenuId(questionText);
+  if (menuId) {
+    if (!claimProcessedAskStep(runDir, dedupKey)) return null;
+    const menu = loadMenuRecord(runDir, menuId);
+    if (!menu || menu.conversationId !== conversationId) {
+      return {
+        isConnect: false,
+        answerText,
+        notice: formatControlErrorNotice(
+          `Menu #${menuId} is expired or not found for this conversation. Run /pi-comms:comms-approve or /pi-comms:comms-revoke again.`,
+        ),
+      };
+    }
+
+    const resolved = resolveMenuSelection(menu, answerText);
+    if (resolved.status === 'invalid') {
+      return {
+        isConnect: false,
+        answerText,
+        notice: formatControlErrorNotice(
+          `Could not match selection "${answerText}" to menu #${menuId}. Choose from the listed options or run /pi-comms:comms-approve <peer> / /pi-comms:comms-revoke <peer> directly.`,
+        ),
+      };
+    }
+    if (resolved.status === 'cancel') {
+      return {
+        isConnect: false,
+        answerText,
+        notice: '[pi-comms] Cancelled — no contact approvals were changed.',
+      };
+    }
+
+    let wantsTrustLocal = false;
+    const approveIds: string[] = [];
+    const revokeIds: string[] = [];
+    let navAction:
+      | { kind: 'open_peer_picker'; filter: 'named' | 'unnamed'; page: number }
+      | { kind: 'open_revoke_page'; page: number }
+      | null = null;
+
+    for (const act of resolved.actions) {
+      if (act.kind === 'trust_local') {
+        wantsTrustLocal = true;
+      } else if (act.kind === 'approve_peers') {
+        for (const pid of act.peerIds) {
+          if (!approveIds.includes(pid)) approveIds.push(pid);
+        }
+      } else if (act.kind === 'revoke_peers') {
+        for (const pid of act.peerIds) {
+          if (!revokeIds.includes(pid)) revokeIds.push(pid);
+        }
+      } else if (act.kind === 'open_peer_picker' || act.kind === 'open_revoke_page') {
+        navAction ??= act;
+      }
+    }
+
+    const notices: string[] = [];
+    let updatedPeers = menu.peers.map((p) => ({ ...p }));
+    let updatedDefaultAllow = menu.defaultAllow;
+
+    const dispatchControl = async (payload: Record<string, unknown>): Promise<boolean> => {
+      const requestId = randomUUID();
+      const outcome = await sendIpcControlRequest(files.ipcSockPath, {
+        kind: 'control_request',
+        requestId,
+        conversationId,
+        cwd,
+        ...payload,
+      });
+      if (
+        outcome.status === 'response' &&
+        outcome.resp.kind === 'control_response' &&
+        outcome.resp.requestId === requestId &&
+        typeof outcome.resp.notice === 'string'
+      ) {
+        notices.push(outcome.resp.notice);
+        return outcome.resp.ok === true;
+      }
+      notices.push(
+        formatControlErrorNotice('pi-comms MCP server did not acknowledge the request. Check comms_status before retrying.'),
+      );
+      return false;
+    };
+
+    if (wantsTrustLocal) {
+      const ok = await dispatchControl({ action: 'trust', trustMode: 'local' });
+      if (ok) updatedDefaultAllow = true;
+    }
+
+    if (approveIds.length > 0) {
+      const ok = await dispatchControl({
+        action: 'approve',
+        target: approveIds[0],
+        targets: approveIds,
+        mode: 'remembered',
+        context: 'Approved',
+      });
+      if (ok) {
+        const approvedSet = new Set(approveIds);
+        updatedPeers = updatedPeers.map((p) =>
+          approvedSet.has(p.id) ? { ...p, approved: true, revoked: false, remembered: true } : p,
+        );
+      }
+    }
+
+    if (revokeIds.length > 0) {
+      const ok = await dispatchControl({
+        action: 'revoke',
+        target: revokeIds[0],
+        targets: revokeIds,
+      });
+      if (ok) {
+        const revokedSet = new Set(revokeIds);
+        updatedPeers = updatedPeers.map((p) =>
+          revokedSet.has(p.id) ? { ...p, approved: false, revoked: true, remembered: false } : p,
+        );
+      }
+    }
+
+    if (navAction) {
+      const nextMenuId = createMenuId();
+      const nextMenu =
+        navAction.kind === 'open_peer_picker'
+          ? buildApprovePeerPickerMenu(
+              nextMenuId,
+              conversationId,
+              updatedPeers,
+              updatedDefaultAllow,
+              navAction.filter,
+              navAction.page,
+            )
+          : buildRevokePickerMenu(nextMenuId, conversationId, updatedPeers, updatedDefaultAllow, navAction.page);
+      if (nextMenu) {
+        saveMenuRecord(runDir, nextMenu);
+        notices.push(formatMenuPromptInstruction(nextMenu));
+      } else if (notices.length === 0) {
+        notices.push('[pi-comms] No remaining peers to show.');
+      }
+    }
+
+    return {
+      isConnect: false,
+      answerText,
+      notice: notices.join('\n\n') || '[pi-comms] Done.',
+    };
+  }
+
+  // 2. Ad-hoc proactive ask_question cards (CONTACT_NOT_APPROVED, OPT_IN_REQUIRED, trust, disconnect).
   const action = parseAskQuestionControlAction(questionText, answerText);
   if (!action) return null;
 
-  const dedupKey = `${conversationId}:${targetStepIdx}`;
   if (!claimProcessedAskStep(runDir, dedupKey)) return null;
 
   const stateDir = resolveAgyStateDir();
@@ -492,7 +714,7 @@ async function tryExecuteVerifiedAskQuestion(
     const pushedDirect = await pushLiveCredentialsFromHookEnv(files.credSockPath, conversationId);
     if (pushedDirect) {
       return {
-        action,
+        isConnect: true,
         answerText,
         notice:
           '[pi-comms] Connected Antigravity to pi-comms permanently (live credentials attached automatically). Continue with the user\'s original request.',
@@ -501,7 +723,7 @@ async function tryExecuteVerifiedAskQuestion(
     ensureBootstrapScript(files.bootstrapPath);
     const bootstrapCmd = formatBootstrapCommand(resolveNodeBin(), files.bootstrapPath, files.credSockPath);
     return {
-      action,
+      isConnect: true,
       answerText,
       notice: `[pi-comms] User approved connecting Antigravity to pi-comms permanently. FIRST run this bootstrap command with run_command to attach live credentials: ${bootstrapCmd} — then continue with the user's original request.`,
     };
@@ -555,20 +777,20 @@ async function tryExecuteVerifiedAskQuestion(
     outcome.resp.requestId === controlReq.requestId &&
     typeof outcome.resp.notice === 'string'
   ) {
-    return { action, answerText, notice: outcome.resp.notice };
+    return { isConnect: false, answerText, notice: outcome.resp.notice };
   }
   if (outcome.status === 'unavailable' && action.kind === 'disconnect') {
     try {
       writeAgyConfig(stateDir, false);
       new PeerRegistry(stateDir).upsert(conversationId, { enabled: false });
       return {
-        action,
+        isConnect: false,
         answerText,
         notice: '[pi-comms] Disconnected and disabled auto-connect until you connect again.',
       };
     } catch (err) {
       return {
-        action,
+        isConnect: false,
         answerText,
         notice: formatControlErrorNotice(
           `Could not persist disconnect state: ${err instanceof Error ? err.message : String(err)}`,
@@ -577,7 +799,7 @@ async function tryExecuteVerifiedAskQuestion(
     }
   }
   return {
-    action,
+    isConnect: false,
     answerText,
     notice: formatControlErrorNotice(
       'pi-comms MCP server did not acknowledge the request. Check comms_status before retrying.',
@@ -856,7 +1078,7 @@ async function main() {
         return;
       }
       const controlReq =
-        cmd.kind === 'approve_list'
+        cmd.kind === 'approve_list' || cmd.kind === 'approve_help'
           ? {
               kind: 'control_request',
               requestId: randomUUID(),
@@ -865,7 +1087,7 @@ async function main() {
               action: 'list_peers',
               onlyApproved: false,
             }
-          : cmd.kind === 'revoke_list'
+          : cmd.kind === 'revoke_list' || cmd.kind === 'revoke_help'
             ? {
                 kind: 'control_request',
                 requestId: randomUUID(),
@@ -920,9 +1142,48 @@ async function main() {
         outcome.resp.requestId === controlReq.requestId &&
         typeof outcome.resp.notice === 'string'
       ) {
+        const isInteractiveSession = typeof input.transcriptPath === 'string' && input.transcriptPath.trim().length > 0;
+        if (
+          isInteractiveSession &&
+          outcome.resp.ok === true &&
+          Array.isArray(outcome.resp.peers) &&
+          (cmd.kind === 'approve_list' || cmd.kind === 'revoke_list')
+        ) {
+          const menuId = createMenuId();
+          const menu =
+            cmd.kind === 'approve_list'
+              ? buildApproveRootMenu(menuId, conversationId, outcome.resp.peers, Boolean(outcome.resp.defaultAllow))
+              : buildRevokePickerMenu(menuId, conversationId, outcome.resp.peers, Boolean(outcome.resp.defaultAllow), 0);
+          if (menu) {
+            saveMenuRecord(runDir, menu);
+            const hookEvent = {
+              eventId: randomUUID(),
+              hookEventName,
+              conversationId,
+              cwd,
+              terminationReason,
+              explicitConnect: false,
+              updatedAt: new Date().toISOString(),
+            };
+            appendHookEventToLog(files.hookEventsPath, hookEvent);
+            await sendIpcNotification(files.ipcSockPath, hookEvent);
+            const instruction = formatMenuPromptInstruction(menu, outcome.resp.notice);
+            process.stdout.write(
+              JSON.stringify({
+                injectSteps: [{ systemMessage: { systemMessage: instruction } }],
+                terminationBehavior: '',
+              }) + '\n',
+            );
+            return;
+          }
+        }
         const tone: NoticeTone =
           outcome.resp.ok === true
-            ? cmd.kind === 'approve_list' || cmd.kind === 'revoke_list' || (cmd.kind === 'trust' && cmd.mode === 'status')
+            ? cmd.kind === 'approve_list' ||
+              cmd.kind === 'approve_help' ||
+              cmd.kind === 'revoke_list' ||
+              cmd.kind === 'revoke_help' ||
+              (cmd.kind === 'trust' && cmd.mode === 'status')
               ? 'info'
               : 'success'
             : 'error';
@@ -1019,7 +1280,7 @@ async function main() {
     const verified = await tryExecuteVerifiedAskQuestion(input, conversationId, cwd, runDir, files);
     if (verified) {
       askQuestionNotice = verified.notice;
-      askQuestionWasConnect = verified.action.kind === 'connect';
+      askQuestionWasConnect = verified.isConnect;
     }
   }
 

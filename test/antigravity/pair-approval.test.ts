@@ -293,12 +293,12 @@ function readInjections(convId: string) {
 test('parseHumanPairCommand: flags, quoting, limits, invocationNum gate, and injection safety', () => {
   assert.deepEqual(parseHumanPairCommand('/comms-approve', 0), { kind: 'approve_list' });
   assert.deepEqual(parseHumanPairCommand('/pi-comms:comms-approve', 0), { kind: 'approve_list' });
-  assert.deepEqual(parseHumanPairCommand('/comms-approve --help', 0), { kind: 'approve_list' });
-  assert.deepEqual(parseHumanPairCommand('/comms-approve -h', 0), { kind: 'approve_list' });
+  assert.deepEqual(parseHumanPairCommand('/comms-approve --help', 0), { kind: 'approve_help' });
+  assert.deepEqual(parseHumanPairCommand('/comms-approve -h', 0), { kind: 'approve_help' });
 
   assert.deepEqual(parseHumanPairCommand('/comms-revoke', 0), { kind: 'revoke_list' });
   assert.deepEqual(parseHumanPairCommand('/pi-comms:comms-revoke', 0), { kind: 'revoke_list' });
-  assert.deepEqual(parseHumanPairCommand('/comms-revoke --help', 0), { kind: 'revoke_list' });
+  assert.deepEqual(parseHumanPairCommand('/comms-revoke --help', 0), { kind: 'revoke_help' });
 
   assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1', 0), {
     kind: 'approve',

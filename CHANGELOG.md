@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.7.2] - 2026-12-17
+
+- **Hook-owned interactive `ask_question` pickers for `/pi-comms:comms-approve` & `/pi-comms:comms-revoke`:**
+  - Bare `/pi-comms:comms-approve` opens a 1-click policy/bulk Card 1 (`Enable local trust`, `Approve all N online peers`, `Pick specific peers…`, `Cancel`) backed by exact hook-owned snapshots (`runDir/menus/<menuId>.json`).
+  - `Pick specific peers…` opens a peer-only multi-select Card 2 (paginated, disambiguating duplicate names by runtime/folder/4-char ID, with explicit `Show N unnamed sessions…` navigation) and resolves selected `A1:` labels strictly by exact label partition (safely handling commas inside labels, zero regex guessing, and returning an explicit error notice on unmapped answers).
+  - Bare `/pi-comms:comms-revoke` opens a peer-only multi-select picker of all approved peers (**online and offline**).
+  - `/pi-comms:comms-approve --help`, `/pi-comms:comms-revoke --help`, headless runs, and typed args (`/pi-comms:comms-approve a, b --mesh`, `all`) stay instant 0-LLM-call.
+- **Safer bulk `all` & ad-hoc `ask_question` parsing:**
+  - `/pi-comms:comms-approve all` (Antigravity) and `/comms approve all` (Pi) now skip explicitly revoked (`0`) peers instead of silently resurrecting deliberate revocations.
+  - Tightened ad-hoc `parseAskQuestionControlAction` so multi-UUID questions never fall back to all UUIDs in question prose on subset answers and never infer `--mesh` from stray prose.
+- **Terse `/pi-comms:comms-connect` & compact peer summaries:**
+  - Tightened `comms-connect/SKILL.md` to report verified status + summary counts without dumping raw UUID walls or triggering unsolicited approval cards.
+  - Compacted `formatPeerListNotice` (named peers + `+N unnamed` summary, removed stale `--session` hints).
+
 ## [0.7.1] - 2026-12-17
 
 - **Zero-connect Antigravity (`agy`) by default:**

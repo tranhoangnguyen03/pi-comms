@@ -1,13 +1,24 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import http from 'node:http';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { after } from 'node:test';
 import { AgyCommsAdapter } from '../../src/adapters/antigravity/adapter.ts';
-import { extractAskQuestionAnswer, parseAskQuestionControlAction } from '../../src/adapters/antigravity/commands.ts';
+import {
+  buildApprovePeerPickerMenu,
+  buildApproveRootMenu,
+  buildRevokePickerMenu,
+  extractAskQuestionAnswer,
+  extractPiCommsMenuId,
+  formatPeerListNotice,
+  parseAskQuestionControlAction,
+  parseExactMultiSelectLabels,
+  resolveMenuSelection,
+  type HumanPeerSummary,
+} from '../../src/adapters/antigravity/commands.ts';
 import { readLineageStore, recordSpawnLineage } from '../../src/adapters/antigravity/lineage.ts';
 import { waitUntilConversationIdleResult } from '../../src/adapters/antigravity/ls.ts';
 import { resolveTempRunDir } from '../../src/adapters/antigravity/paths.ts';
@@ -848,4 +859,470 @@ test('v0.7.1 zero-connect AGY: fresh session auto-connects and silently receives
     }).trim() || '{}',
   );
   assert.equal(preOut.injectSteps, undefined, 'zero bootstrap.mjs injection when live creds already attached silently');
+});
+
+test('v0.7.2 menu parser & ad-hoc safety: exact multi-select labels with commas, no silent UUID fallback, no stray mesh', () => {
+  const u1 = randomUUID();
+  const u2 = randomUUID();
+  const u3 = randomUUID();
+
+  // Exact multi-select partition handles options that themselves contain ", "
+  const opts = [
+    'Update A (e.g., foo, bar) · Pi',
+    'Comms Connect Setup · Antigravity · pi-comms · #1111',
+    'Comms Connect Setup · Antigravity · orca · #2222',
+  ];
+  assert.deepEqual(
+    parseExactMultiSelectLabels(`${opts[0]}, ${opts[2]}`, opts, true),
+    [opts[0], opts[2]],
+  );
+  assert.equal(parseExactMultiSelectLabels('Custom free text from Other', opts, true), null);
+  assert.equal(parseExactMultiSelectLabels(`${opts[0]}, ${opts[1]}`, opts, false), null);
+
+  // Ad-hoc parser must NEVER fall back to all UUIDs in question on a subset answer,
+  // must NEVER infer mesh from stray question prose, and must ignore hook-owned menu IDs.
+  assert.equal(
+    parseAskQuestionControlAction(
+      `Approve permanent pi-comms contact with alice (${u1}), bob (${u2})?`,
+      'Allow alice only',
+    ),
+    null,
+  );
+  assert.deepEqual(
+    parseAskQuestionControlAction(
+      `Approve permanent pi-comms contact with service mesh worker (${u1})?`,
+      '(Recommended) Allow permanently',
+    ),
+    { kind: 'approve', targets: [u1] },
+  );
+  assert.equal(
+    parseAskQuestionControlAction(
+      `Approve pi-comms peers (${u1})? [pi-comms:#deadbeef]`,
+      '(Recommended) Allow permanently',
+    ),
+    null,
+  );
+
+  // Compact formatPeerListNotice collapses >3 unnamed peers and omits stale --session hints
+  const manyPeers: HumanPeerSummary[] = [
+    { id: u1, name: 'alice', presence: 'online', approved: false, runtime: 'pi', cwd: '/work/pi-comms' },
+    ...Array.from({ length: 5 }, (_, i) => {
+      const id = `00000000-0000-4000-8000-00000000000${i + 1}`;
+      return { id, name: id, presence: 'online' as const, approved: false, runtime: 'pi' as const };
+    }),
+  ];
+  const compact = formatPeerListNotice(manyPeers, 'approve', u3, 'Lead');
+  assert.match(compact, /1 named, 5 unnamed/);
+  assert.match(compact, /\+ 5 unnamed sessions/);
+  assert.equal(compact.includes('--session'), false);
+
+  // Duplicate names get disambiguators in peer picker menu
+  const dupA = 'aaaa1111-1111-4111-8111-111111111111';
+  const dupB = 'bbbb2222-2222-4222-8222-222222222222';
+  const picker = buildApprovePeerPickerMenu(
+    'cafebabe',
+    u3,
+    [
+      { id: dupA, name: 'Comms Connect Setup', presence: 'online', approved: false, runtime: 'agy', cwd: '/work/pi-comms' },
+      { id: dupB, name: 'Comms Connect Setup', presence: 'online', approved: false, runtime: 'agy', cwd: '/work/orca' },
+      { id: u2, name: u2, presence: 'online', approved: false, runtime: 'pi' },
+    ],
+    false,
+    'named',
+    0,
+  );
+  assert.ok(picker);
+  assert.equal(picker.isMultiSelect, true);
+  assert.equal(picker.options.length, 3); // 2 named + "Show 1 unnamed session…"
+  assert.match(picker.options[0]!.label, /#aaaa/);
+  assert.match(picker.options[1]!.label, /#bbbb/);
+  assert.match(picker.options[2]!.label, /Show 1 unnamed session/);
+  assert.deepEqual(
+    resolveMenuSelection(picker, `${picker.options[0]!.label}`),
+    { status: 'resolved', actions: [{ kind: 'approve_peers', peerIds: [dupA] }] },
+  );
+  assert.deepEqual(resolveMenuSelection(picker, 'Some arbitrary Other text'), { status: 'invalid' });
+
+  // Root menu snapshots only non-revoked online peers in "Approve all"
+  const rootMenu = buildApproveRootMenu(
+    '1234abcd',
+    u3,
+    [
+      { id: dupA, name: 'alice', presence: 'online', approved: false, revoked: false },
+      { id: dupB, name: 'blocked', presence: 'online', approved: false, revoked: true },
+    ],
+    false,
+  );
+  assert.ok(rootMenu);
+  const approveAllOpt = rootMenu.options.find((o) => o.action.kind === 'approve_peers');
+  assert.deepEqual(approveAllOpt?.action, { kind: 'approve_peers', peerIds: [dupA] });
+
+  // Revoke menu includes offline approved peers
+  const revokeMenu = buildRevokePickerMenu(
+    'abcd1234',
+    u3,
+    [
+      { id: dupA, name: 'online-peer', presence: 'online', approved: true, runtime: 'pi' },
+      { id: dupB, name: 'offline-peer', presence: 'offline', approved: true, runtime: 'agy' },
+    ],
+    false,
+    0,
+  );
+  assert.ok(revokeMenu);
+  assert.equal(revokeMenu.isMultiSelect, true);
+  assert.ok(revokeMenu.options.some((o) => o.label.includes('offline-peer') && o.label.includes('offline')));
+});
+
+test('v0.7.2 hook-owned menus E2E: Card 1 -> Card 2 exact multi-select, duplicate disambiguation, non-revoked all, offline revoke, and explicit error on unmapped answer', async (t) => {
+  const brokerDir = join(root, `b-menu-${randomUUID().slice(0, 8)}`);
+  const runDir = join('/tmp', `pc-menu-${randomUUID().slice(0, 8)}`);
+  mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
+  mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  const transcriptPath = join(root, `menu-transcript-${randomUUID().slice(0, 8)}.jsonl`);
+
+  const mcpJs = join(repoRoot, 'plugins/antigravity/dist/mcp.js');
+  const hookJs = join(repoRoot, 'plugins/antigravity/dist/hook.js');
+  const baseEnv = {
+    ...process.env,
+    PI_COMMS_BROKER_DIR: brokerDir,
+    PI_COMMS_AGY_RUN_DIR: runDir,
+    PI_COMMS_AGY_PARENT_PID: '49888',
+  };
+
+  const prevBroker = process.env.PI_COMMS_BROKER_DIR;
+  process.env.PI_COMMS_BROKER_DIR = brokerDir;
+
+  const convId = randomUUID();
+  const dup1Id = '1111aaaa-1111-4111-8111-111111111111';
+  const dup2Id = '2222bbbb-2222-4222-8222-222222222222';
+  const piPeerId = randomUUID();
+  const revokedPeerId = randomUUID();
+  const unnamedPeerId = randomUUID();
+  const offlineApprovedId = randomUUID();
+
+  const lsServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'CASCADE_RUN_STATUS_IDLE', summary: 'MenuLead' }));
+  });
+  await new Promise<void>((r) => lsServer.listen(0, '127.0.0.1', r));
+  const lsAddr = `127.0.0.1:${(lsServer.address() as { port: number }).port}`;
+
+  const dup1Client = new IntercomClient();
+  const dup2Client = new IntercomClient();
+  const piClient = new IntercomClient();
+  const revokedClient = new IntercomClient();
+  const unnamedClient = new IntercomClient();
+  const offlineClient = new IntercomClient();
+
+  const mcpProc = spawn(process.execPath, [mcpJs], {
+    cwd: repoRoot,
+    env: baseEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let rpcId = 0;
+  let buf = '';
+  const pending = new Map<number, (v: any) => void>();
+  mcpProc.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (typeof msg.id === 'number' && pending.has(msg.id)) {
+          const fn = pending.get(msg.id)!;
+          pending.delete(msg.id);
+          fn(msg);
+        }
+      } catch {}
+    }
+  });
+  const rpc = (method: string, params: Record<string, unknown> = {}) =>
+    new Promise<any>((res, rej) => {
+      const id = ++rpcId;
+      const timer = setTimeout(() => rej(new Error(`RPC timeout: ${method}`)), 10000);
+      pending.set(id, (msg) => { clearTimeout(timer); res(msg); });
+      mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  const callTool = async (name: string, args: Record<string, unknown> = {}) =>
+    (await rpc('tools/call', { name, arguments: args })).result;
+
+  const hookEnv = {
+    ...baseEnv,
+    ANTIGRAVITY_CONVERSATION_ID: convId,
+    ANTIGRAVITY_LS_ADDRESS: lsAddr,
+    ANTIGRAVITY_CSRF_TOKEN: 'tok-menu',
+  };
+  const runHook = (payload: Record<string, unknown>) =>
+    JSON.parse(
+      execFileSync(process.execPath, [hookJs], {
+        cwd: repoRoot,
+        input: JSON.stringify(payload),
+        env: hookEnv,
+        encoding: 'utf8',
+      }).trim() || '{}',
+    );
+
+  t.after(async () => {
+    if (prevBroker === undefined) delete process.env.PI_COMMS_BROKER_DIR;
+    else process.env.PI_COMMS_BROKER_DIR = prevBroker;
+    await Promise.all([
+      dup1Client.disconnect().catch(() => undefined),
+      dup2Client.disconnect().catch(() => undefined),
+      piClient.disconnect().catch(() => undefined),
+      revokedClient.disconnect().catch(() => undefined),
+      unnamedClient.disconnect().catch(() => undefined),
+      offlineClient.disconnect().catch(() => undefined),
+    ]);
+    if (mcpProc.exitCode === null) {
+      const exited = new Promise<void>((r) => mcpProc.once('exit', () => r()));
+      mcpProc.kill('SIGTERM');
+      await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 2000))]);
+    }
+    await new Promise<void>((r) => lsServer.close(() => r()));
+    rmSync(runDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+  });
+
+  const makeReg = (name: string | undefined, runtime: 'pi' | 'agy', cwd: string) => ({
+    ...(name ? { name } : {}),
+    runtime,
+    cwd,
+    model: runtime === 'agy' ? 'antigravity' : 'test',
+    pid: process.pid,
+    startedAt: Date.now(),
+    lastActivity: Date.now(),
+    runtimeId: randomUUID(),
+    pairConsentV1: true,
+    durableMailboxV1: true,
+    pairTableV3: true,
+  });
+  await connect(dup1Id, makeReg('Comms Connect Setup', 'agy', '/work/pi-comms'), dup1Client, brokerUrl);
+  await connect(dup2Id, makeReg('Comms Connect Setup', 'agy', '/work/orca'), dup2Client, brokerUrl);
+  await connect(piPeerId, makeReg('astra-help-1', 'pi', '/work/pi-comms'), piClient, brokerUrl);
+  await connect(revokedPeerId, makeReg('revoked-peer', 'pi', '/work/pi-comms'), revokedClient, brokerUrl);
+  await connect(unnamedPeerId, makeReg(undefined, 'pi', '/work/pi-comms'), unnamedClient, brokerUrl);
+  await connect(offlineApprovedId, makeReg('offline-approved', 'pi', '/work/pi-comms'), offlineClient, brokerUrl);
+
+  await rpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'test', version: '1' } });
+  runHook({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot });
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const st = (await callTool('comms_status')).structuredContent.data;
+    if (st.connected && st.hasLiveCreds) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+
+  // Seed: explicitly revoke `revoked-peer`, approve `offline-approved`, then disconnect `offline-approved`!
+  runHook({ hookEventName: 'PreInvocation', conversationId: convId, invocationNum: 0, lastUserInput: `/pi-comms:comms-revoke ${revokedPeerId}`, cwd: repoRoot });
+  runHook({ hookEventName: 'PreInvocation', conversationId: convId, invocationNum: 0, lastUserInput: `/pi-comms:comms-approve ${offlineApprovedId}`, cwd: repoRoot });
+  await offlineClient.disconnect();
+  await new Promise((r) => setTimeout(r, 100));
+
+  const transcriptLines: string[] = [];
+  const writeStep = (step: Record<string, unknown>) => {
+    transcriptLines.push(JSON.stringify(step));
+    writeFileSync(transcriptPath, transcriptLines.join('\n') + '\n');
+  };
+
+  // 1. `/pi-comms:comms-approve --help` stays instant 0-LLM-call
+  writeStep({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '/pi-comms:comms-approve --help' });
+  const helpOut = runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    invocationNum: 0,
+    initialNumSteps: 1,
+    lastUserInput: '/pi-comms:comms-approve --help',
+    transcriptPath,
+    cwd: repoRoot,
+  });
+  assert.equal(helpOut.terminationBehavior, 'terminate');
+  assert.match(helpOut.injectSteps[0].errorMessage.userMessage, /Quick actions:/);
+
+  // 2. Bare `/pi-comms:comms-approve` with transcriptPath builds Card 1 hook-owned menu
+  writeStep({ step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '/pi-comms:comms-approve' });
+  const card1Hook = runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    invocationNum: 0,
+    initialNumSteps: 2,
+    lastUserInput: '/pi-comms:comms-approve',
+    transcriptPath,
+    cwd: repoRoot,
+  });
+  assert.equal(card1Hook.terminationBehavior, '');
+  const card1Msg: string = card1Hook.injectSteps[0].systemMessage.systemMessage;
+  const card1JsonMatch = /(\{"questions":\[\{[\s\S]*?\}\]\})/.exec(card1Msg);
+  assert.ok(card1JsonMatch, `expected exact ask_question JSON in Card 1 instruction: ${card1Msg}`);
+  const card1Args = JSON.parse(card1JsonMatch[1]!);
+  const card1Q = card1Args.questions[0];
+  assert.equal(card1Q.is_multi_select, false);
+  const card1MenuId = extractPiCommsMenuId(card1Q.question);
+  assert.ok(card1MenuId);
+  const actualRunDir = resolveTempRunDir(process.pid, baseEnv);
+  assert.equal(existsSync(join(actualRunDir, 'menus', `${card1MenuId}.json`)), true);
+
+  // Verify Card 1 "Approve all" count excludes revoked-peer (dup1, dup2, piPeer, unnamed = 4 non-revoked online)
+  const approveAllLabel = card1Q.options.find((o: string) => o.startsWith('Approve all '));
+  assert.match(approveAllLabel, /Approve all 4 online peers \(3 named, 1 unnamed\)/);
+  const pickSpecificLabel = card1Q.options.find((o: string) => o.startsWith('Pick specific peers'));
+  assert.ok(pickSpecificLabel);
+
+  // 3. Clicking "Pick specific peers…" returns Card 2 peer-only multi-select with disambiguators
+  writeStep({
+    step_index: 2,
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    tool_calls: [{ name: 'ask_question', args: { questions: JSON.stringify(card1Args.questions) } }],
+  });
+  writeStep({
+    step_index: 3,
+    type: 'GENERIC',
+    status: 'DONE',
+    content: `Created At: 2026-12-17\nA1: ${pickSpecificLabel}`,
+  });
+  const card1Post = runHook({
+    hookEventName: 'PostToolUse',
+    conversationId: convId,
+    stepIdx: 3,
+    transcriptPath,
+    cwd: repoRoot,
+    toolCall: { name: 'ask_question', args: card1Args },
+  });
+  const card2JsonMatch = /(\{"questions":\[\{[\s\S]*?\}\]\})/.exec(card1Post.overwriteResult);
+  assert.ok(card2JsonMatch, `expected Card 2 JSON in PostToolUse overwriteResult: ${card1Post.overwriteResult}`);
+  const card2Args = JSON.parse(card2JsonMatch[1]!);
+  const card2Q = card2Args.questions[0];
+  assert.equal(card2Q.is_multi_select, true);
+  const dup1Label = card2Q.options.find((o: string) => o.includes('#1111'));
+  const dup2Label = card2Q.options.find((o: string) => o.includes('#2222'));
+  const piLabel = card2Q.options.find((o: string) => o.includes('astra-help-1'));
+  const showUnnamedLabel = card2Q.options.find((o: string) => o.includes('unnamed session'));
+  assert.ok(dup1Label && dup2Label && piLabel && showUnnamedLabel);
+
+  // 4. Checking ONLY dup1 and astra-help-1 approves ONLY those 2 (never dup2 or unnamed!)
+  writeStep({
+    step_index: 4,
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    tool_calls: [{ name: 'ask_question', args: { questions: JSON.stringify(card2Args.questions) } }],
+  });
+  writeStep({
+    step_index: 5,
+    type: 'GENERIC',
+    status: 'DONE',
+    content: `Created At: 2026-12-17\nA1: ${dup1Label}, ${piLabel}`,
+  });
+  const card2Post = runHook({
+    hookEventName: 'PostToolUse',
+    conversationId: convId,
+    stepIdx: 5,
+    transcriptPath,
+    cwd: repoRoot,
+    toolCall: { name: 'ask_question', args: card2Args },
+  });
+  assert.match(card2Post.overwriteResult, /Approved permanently/);
+  const statusAfterPick = (await callTool('comms_status')).structuredContent.data;
+  assert.equal(statusAfterPick.approvedPeers.includes(dup1Id), true);
+  assert.equal(statusAfterPick.approvedPeers.includes(piPeerId), true);
+  assert.equal(statusAfterPick.approvedPeers.includes(dup2Id), false, 'unchecked duplicate must NOT be approved');
+  assert.equal(statusAfterPick.approvedPeers.includes(unnamedPeerId), false, 'unchecked unnamed must NOT be approved');
+  assert.equal(statusAfterPick.approvedPeers.includes(revokedPeerId), false, 'revoked peer must NOT be approved');
+
+  // 5. Unmapped answer on a menu card returns explicit error (never silent {})
+  writeStep({
+    step_index: 6,
+    type: 'GENERIC',
+    status: 'DONE',
+    content: 'Created At: 2026-12-17\nA1: Totally bogus free text from Other',
+  });
+  const badPost = runHook({
+    hookEventName: 'PostToolUse',
+    conversationId: convId,
+    stepIdx: 6,
+    transcriptPath,
+    cwd: repoRoot,
+    toolCall: { name: 'ask_question', args: card2Args },
+  });
+  assert.match(badPost.overwriteResult, /Could not match selection/);
+
+  // 6. `/pi-comms:comms-approve all` approves remaining non-revoked online peers, NEVER resurrecting revoked-peer
+  const allOut = runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    invocationNum: 0,
+    lastUserInput: '/pi-comms:comms-approve all',
+    cwd: repoRoot,
+  });
+  assert.equal(allOut.terminationBehavior, 'terminate');
+  const statusAfterAll = (await callTool('comms_status')).structuredContent.data;
+  assert.equal(statusAfterAll.approvedPeers.includes(dup2Id), true);
+  assert.equal(statusAfterAll.approvedPeers.includes(unnamedPeerId), true);
+  assert.equal(statusAfterAll.approvedPeers.includes(revokedPeerId), false, 'approve all must NEVER resurrect revoked peer');
+
+  // 7. Bare `/pi-comms:comms-revoke` shows BOTH online and offline approved peers and revokes ONLY checked ones
+  writeStep({ step_index: 7, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '/pi-comms:comms-revoke' });
+  const revokeCardHook = runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convId,
+    invocationNum: 0,
+    initialNumSteps: 8,
+    lastUserInput: '/pi-comms:comms-revoke',
+    transcriptPath,
+    cwd: repoRoot,
+  });
+  assert.equal(revokeCardHook.terminationBehavior, '');
+  const revokeJsonMatch = /(\{"questions":\[\{[\s\S]*?\}\]\})/.exec(revokeCardHook.injectSteps[0].systemMessage.systemMessage);
+  assert.ok(revokeJsonMatch);
+  const revokeArgs = JSON.parse(revokeJsonMatch[1]!);
+  const revokeQ = revokeArgs.questions[0];
+  assert.equal(revokeQ.is_multi_select, true);
+  const offlineLabel = revokeQ.options.find((o: string) => o.includes('offline-approved') && o.includes('offline'));
+  assert.ok(offlineLabel, `expected offline-approved peer in revoke menu: ${JSON.stringify(revokeQ.options)}`);
+
+  writeStep({
+    step_index: 8,
+    type: 'PLANNER_RESPONSE',
+    status: 'DONE',
+    tool_calls: [{ name: 'ask_question', args: { questions: JSON.stringify(revokeArgs.questions) } }],
+  });
+  writeStep({
+    step_index: 9,
+    type: 'GENERIC',
+    status: 'DONE',
+    content: `Created At: 2026-12-17\nA1: ${offlineLabel}`,
+  });
+  const revokePost = runHook({
+    hookEventName: 'PostToolUse',
+    conversationId: convId,
+    stepIdx: 9,
+    transcriptPath,
+    cwd: repoRoot,
+    toolCall: { name: 'ask_question', args: revokeArgs },
+  });
+  assert.match(revokePost.overwriteResult, /Revoked contact/);
+  const statusAfterRevoke = (await callTool('comms_status')).structuredContent.data;
+  assert.equal(statusAfterRevoke.approvedPeers.includes(offlineApprovedId), false, 'checked offline peer must be revoked');
+  assert.equal(statusAfterRevoke.approvedPeers.includes(dup1Id), true, 'unchecked approved peer must remain approved');
+
+  // 8. Card 1 "Enable local trust" flips defaultAllow: true in 1 click
+  const trustLabel = card1Q.options.find((o: string) => o.includes('Enable local trust'));
+  assert.ok(trustLabel);
+  writeStep({
+    step_index: 10,
+    type: 'GENERIC',
+    status: 'DONE',
+    content: `Created At: 2026-12-17\nA1: ${trustLabel}`,
+  });
+  const trustPost = runHook({
+    hookEventName: 'PostToolUse',
+    conversationId: convId,
+    stepIdx: 10,
+    transcriptPath,
+    cwd: repoRoot,
+    toolCall: { name: 'ask_question', args: card1Args },
+  });
+  assert.match(trustPost.overwriteResult, /Local trust enabled/);
+  assert.equal((await callTool('comms_status')).structuredContent.data.defaultAllow, true);
 });
