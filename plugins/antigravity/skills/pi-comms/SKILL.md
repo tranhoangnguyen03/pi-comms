@@ -53,8 +53,8 @@ When `ask_question` is available in your toolset, proactively use it instead of 
 
 ## Operational Rules
 
-- Once connected (via `ask_question`, `/pi-comms:comms-connect`, or `pi-comms-agy`), Antigravity stays connected automatically across restarts, `/clear`, and new chats until you explicitly disconnect.
-- If `comms_status` reports `hasLiveCreds: false` and `bootstrapCommand` is present while `enabled: true`, run `bootstrapCommand` with `run_command` to restore live push delivery.
+- Antigravity connects to `pi-comms` automatically when the plugin is installed (hooks deliver live credentials silently on startup) and stays connected across restarts, `/clear`, and new chats until you explicitly disconnect.
+- If `comms_status` reports `hasLiveCreds: false` and `bootstrapCommand` is present while `enabled: true` (for example on an older host that doesn't pass LS env vars to hooks), run `bootstrapCommand` with `run_command` to restore live push delivery.
 - Discover exact peer IDs with `comms_peers` rather than guessing.
 - When working on a delegated request, send linked updates or completion back via `call_mcp_tool(ServerName="pi-comms_pi-comms", ToolName="comms_message", Arguments={ respondTo, text, report: { request, state } })`.
 - Avoid courtesy, formality, or acknowledgement-only messages (`thanks`, `understood`, `standing by`); send only requested information, necessary questions, corrections, or material updates, then stop.

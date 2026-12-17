@@ -834,7 +834,7 @@ Setup routes:
   - agy only (copy): npx -y -p pi-comms pi-comms-agy install --copy  (bare agy + /pi-comms:comms-connect only)
 
 In Antigravity TUI:
-  /pi-comms:comms-connect                              Opt in once (persists across restarts & new chats)
+  /pi-comms:comms-connect                              Reconnect if previously disconnected (auto-connects by default)
   /pi-comms:comms-disconnect                           Disconnect & disable auto-connect until re-connected
   /pi-comms:comms-approve                              List visible peers and approval status
   /pi-comms:comms-approve <p1,p2|all> [--mesh] [why]   Approve peer(s) permanently until revoked

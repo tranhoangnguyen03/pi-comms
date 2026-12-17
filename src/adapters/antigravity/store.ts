@@ -62,7 +62,8 @@ export function writeAgyConfig(stateDir: string, autoConnect: boolean): AgyConfi
 }
 
 export function isAgyAutoConnectEnabled(stateDir: string): boolean {
-  return readAgyConfig(stateDir)?.autoConnect === true;
+  const cfg = readAgyConfig(stateDir);
+  return cfg ? cfg.autoConnect : true;
 }
 
 export function isAgyExplicitlyDisconnected(stateDir: string): boolean {

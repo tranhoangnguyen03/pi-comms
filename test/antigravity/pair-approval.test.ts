@@ -457,6 +457,12 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   const toolsA = await nodeA.listTools();
   assert.deepEqual(toolsA, ['comms_peers', 'comms_message', 'comms_ask', 'comms_inspect', 'comms_status', 'comms_windows']);
 
+  // Explicitly disable autoConnect to test opt-out guard before /comms-connect.
+  mkdirSync(join(brokerDir, 'agy-state'), { recursive: true, mode: 0o700 });
+  writeFileSync(
+    join(brokerDir, 'agy-state', 'config.json'),
+    JSON.stringify({ formatVersion: 1, autoConnect: false, updatedAt: new Date().toISOString() }),
+  );
   await nodeA.runHook({ hookEventName: 'SessionStart', conversationId: convA, cwd: repoRoot });
   const preOptInApprove = await nodeA.runHook({
     hookEventName: 'PreInvocation',

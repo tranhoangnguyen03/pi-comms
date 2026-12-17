@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.1] - 2026-12-17
+
+- **Zero-connect Antigravity (`agy`) by default:**
+  - Default `autoConnect` to `true` (matching Pi — installing the `pi-comms` plugin connects automatically until you explicitly run `/pi-comms:comms-disconnect` or disconnect via `ask_question`).
+  - Silently deliver live Antigravity Language Server credentials (`ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, `ANTIGRAVITY_AGENTAPI_EXE`) straight from `SessionStart` and `PreInvocation` hooks into `cred.sock`, eliminating `/pi-comms:comms-connect` and `bootstrap.mjs` `run_command` prompts on `agy` (keeping `bootstrap.mjs` as an automatic fallback for older hosts).
+
 ## [0.7.0] - 2026-12-17
 
 - **Unified flat broker pair lookup table (`pair-approvals.json` v3):**

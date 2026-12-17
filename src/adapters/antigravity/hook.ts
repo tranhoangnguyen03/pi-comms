@@ -144,6 +144,52 @@ function sendIpcNotification(sockPath: string, payload: unknown): Promise<void> 
   });
 }
 
+async function pushLiveCredentialsFromHookEnv(credSockPath: string, conversationId: string): Promise<boolean> {
+  const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim() || '';
+  if (!lsAddress) return false;
+  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN ?? '';
+  const agentapiExe = process.env.ANTIGRAVITY_AGENTAPI_EXE?.trim() || '';
+  const payload =
+    JSON.stringify({
+      type: 'credentials',
+      ts: new Date().toISOString(),
+      conversationId,
+      lsAddress,
+      csrfToken,
+      ...(agentapiExe ? { agentapiExe } : {}),
+      pid: process.pid,
+    }) + '\n';
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (process.platform !== 'win32' && !isNamedPipe(credSockPath) && !existsSync(credSockPath)) {
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, 40));
+        continue;
+      }
+      return false;
+    }
+    const ok = await new Promise<boolean>((resolve) => {
+      const sock = net.createConnection(credSockPath);
+      let settled = false;
+      const done = (v: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!v) sock.destroy();
+        resolve(v);
+      };
+      const timer = setTimeout(() => done(false), 400);
+      sock.on('error', () => done(false));
+      sock.on('connect', () => {
+        sock.end(payload, () => done(true));
+      });
+    });
+    if (ok) return true;
+    if (attempt < 3) await new Promise((r) => setTimeout(r, 40));
+  }
+  return false;
+}
+
 interface IpcControlResponse {
   kind?: string;
   requestId?: string;
@@ -443,6 +489,15 @@ async function tryExecuteVerifiedAskQuestion(
       cwd,
       action: 'connect',
     });
+    const pushedDirect = await pushLiveCredentialsFromHookEnv(files.credSockPath, conversationId);
+    if (pushedDirect) {
+      return {
+        action,
+        answerText,
+        notice:
+          '[pi-comms] Connected Antigravity to pi-comms permanently (live credentials attached automatically). Continue with the user\'s original request.',
+      };
+    }
     ensureBootstrapScript(files.bootstrapPath);
     const bootstrapCmd = formatBootstrapCommand(resolveNodeBin(), files.bootstrapPath, files.credSockPath);
     return {
@@ -942,6 +997,17 @@ async function main() {
 
   await sendIpcNotification(files.ipcSockPath, hookEvent);
 
+  const stateDir = resolveAgyStateDir();
+  if (hookEventName === 'SessionStart') {
+    const savedOnStart = new PeerRegistry(stateDir).get(conversationId);
+    const enabledOnStart = savedOnStart ? savedOnStart.enabled === true : isAgyAutoConnectEnabled(stateDir);
+    if (enabledOnStart) {
+      await pushLiveCredentialsFromHookEnv(files.credSockPath, conversationId);
+    }
+    process.stdout.write('{}\n');
+    return;
+  }
+
   if (hookEventName !== 'PreInvocation') {
     process.stdout.write('{}\n');
     return;
@@ -957,7 +1023,6 @@ async function main() {
     }
   }
 
-  const stateDir = resolveAgyStateDir();
   if (explicitConnect) {
     try {
       writeAgyConfig(stateDir, true);
@@ -1006,7 +1071,7 @@ async function main() {
   }
 
   // Flat 3-state lookup matching AgyCommsAdapter:
-  // explicit per-chat registry entry (enabled: true|false) wins over global autoConnect default.
+  // explicit per-chat registry entry (enabled: true|false) wins over global autoConnect default (true).
   const savedRecord = new PeerRegistry(stateDir).get(conversationId);
   if (savedRecord?.enabled === false && !explicitConnect) {
     emitPreInvocationMessages(askQuestionNotice ? [askQuestionNotice] : []);
@@ -1014,6 +1079,23 @@ async function main() {
   }
   const persistedPeer = savedRecord?.enabled === true;
   const autoConnect = savedRecord ? persistedPeer : isAgyAutoConnectEnabled(stateDir);
+
+  // Silent direct credential push: agy passes ANTIGRAVITY_LS_ADDRESS/CSRF_TOKEN directly to hooks,
+  // eliminating bootstrap.mjs run_command prompts whenever available.
+  if (explicitConnect || persistedPeer || autoConnect) {
+    const pushedDirect = await pushLiveCredentialsFromHookEnv(files.credSockPath, conversationId);
+    if (pushedDirect) {
+      const messages: string[] = [];
+      if (askQuestionNotice) messages.push(askQuestionNotice);
+      if (explicitConnect) {
+        messages.push(
+          '[pi-comms] Live Antigravity credentials were delivered automatically via hook — call comms_status and comms_peers to confirm connected: true.',
+        );
+      }
+      emitPreInvocationMessages(messages);
+      return;
+    }
+  }
 
   const isManagedLaunch = Boolean(process.env.PI_COMMS_AGY_LAUNCH_ID?.trim() || process.env.PI_COMMS_AGY_NAME?.trim());
   const hasPendingNeed =

@@ -112,7 +112,7 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on Windows, macOS, and 
      pi-comms-agy --name reviewer
      ```
      *(Passes `--dangerously-skip-permissions` to `agy` by default so peers run unattended; pass `--ask-permissions` to keep interactive prompts, or extra flags such as `--model <model>` and `--mode auto`.)*
-   - **With bare `agy`:** Start `agy` and type `/pi-comms:comms-connect` once to opt in globally — Antigravity stays connected across restarts, `/clear`, and new chats until you explicitly run `/pi-comms:comms-disconnect` (optionally `/rename lead` / `/rename reviewer`).
+   - **With bare `agy`:** Start `agy` in two terminals — `pi-comms` connects automatically on startup (delivering live credentials silently via hooks; optionally `/rename lead` / `/rename reviewer`). Only run `/pi-comms:comms-connect` if you previously ran `/pi-comms:comms-disconnect`.
    - *Note on Turn 1 MCP loading:* `bootstrap.mjs` returning `ok: true` confirms credentials reached the local credential endpoint (`cred.sock` on macOS/Linux, named pipe on Windows); on a fresh session, MCP tool declarations may finish loading for Turn 2+ (`comms_status` confirms `connected: true`).
 3. **Approve once from either terminal** *(works for online or offline peers)*:
    - Run `/pi-comms:comms-approve` to list visible peers, IDs, and approval status.
@@ -136,7 +136,7 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on Windows, macOS, and 
 
 | Capability | Pi | Antigravity (`agy`) |
 | --- | --- | --- |
-| **Opt-in** | Automatic when loaded | Opt in once (`pi-comms-agy` or `/pi-comms:comms-connect`); stays connected across restarts & new chats until `/pi-comms:comms-disconnect` |
+| **Opt-in** | Automatic when loaded | Automatic when plugin is installed (hooks push live credentials silently; stays connected across restarts & new chats until `/pi-comms:comms-disconnect`) |
 | **Spawn / wake / takeover / cleanup** | `comms_windows` (`spawn`, `list`, `wake`, `stop`, `takeover`, `cleanup`); `/comms windows` human menu | `comms_windows` (same 6 actions, confirmation only on closing live orphans); `pi-comms windows` / `pi-comms cleanup` CLI |
 | **Friendly name** | `pi --name <label>` or `/name` | `pi-comms-agy --name <label>` or `/rename` |
 | **Approve command** | Inline dialog on send, or `/comms approve [p1,p2\|all] [--mesh]` | Human-only `/pi-comms:comms-approve [p1,p2\|all] [--mesh] [topic]` |
@@ -315,7 +315,7 @@ Saved Pi sessions and opted-in Antigravity conversations (`<brokerDir>/agy-state
   - `pi-comms-agy status [--json]`
   - `pi-comms-agy [--name <label>] [--ask-permissions] [--resume | -r [name|uuid]] [-i <prompt>] [agy args...]`
 - **In-TUI slash commands:**
-  - `/pi-comms:comms-connect`: opt in once globally (persists across restarts, `/clear`, and new chats) and run `bootstrap.mjs` against the local credential socket (`cred.sock` on macOS/Linux, Windows named pipe on Windows).
+  - `/pi-comms:comms-connect`: reconnect and re-enable auto-connect if you previously ran `/pi-comms:comms-disconnect` (otherwise Antigravity connects automatically on startup).
   - `/pi-comms:comms-disconnect`: disconnect this chat and turn off global auto-connect until you run `/pi-comms:comms-connect` again.
   - `/pi-comms:comms-approve`: list visible peers; `/pi-comms:comms-approve <p1,p2|all> [--mesh] [topic]` approves permanently until revoked (and dispatches any retained pending message).
   - `/pi-comms:comms-revoke`: list approved peers; `/pi-comms:comms-revoke <p1,p2|all>` revokes permanently (`0`) in both directions (including offline peers).

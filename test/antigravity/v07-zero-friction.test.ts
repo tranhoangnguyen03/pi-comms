@@ -11,7 +11,7 @@ import { extractAskQuestionAnswer, parseAskQuestionControlAction } from '../../s
 import { readLineageStore, recordSpawnLineage } from '../../src/adapters/antigravity/lineage.ts';
 import { waitUntilConversationIdleResult } from '../../src/adapters/antigravity/ls.ts';
 import { resolveTempRunDir } from '../../src/adapters/antigravity/paths.ts';
-import { isAgyAutoConnectEnabled, isAgyExplicitlyDisconnected } from '../../src/adapters/antigravity/store.ts';
+import { isAgyAutoConnectEnabled, isAgyExplicitlyDisconnected, writeAgyConfig } from '../../src/adapters/antigravity/store.ts';
 import { buildWindowCliArgs, validateWindowManageInput } from '../../src/adapters/pi/agy-bridge.ts';
 import { IntercomClient } from '../../src/transport/broker/client.ts';
 import { PairApprovalStore } from '../../src/transport/broker/pair-approvals.ts';
@@ -618,7 +618,8 @@ test('v0.7 ask_question E2E: real mcp.js + hook.js PostToolUse & PreInvocation f
   await connect(aliceId, reg('alice'), alice, brokerUrl);
   await connect(bobId, reg('bob'), bob, brokerUrl);
 
-  // 1. Bind unregistered convId -> OPT_IN_REQUIRED recommends ask_question Connect
+  // 1. Explicitly disconnected state -> OPT_IN_REQUIRED recommends ask_question Connect
+  writeAgyConfig(join(brokerDir, 'agy-state'), false);
   runHook({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot });
   const deadline1 = Date.now() + 3000;
   while (Date.now() < deadline1 && (await callTool('comms_status')).structuredContent.data.conversationId !== convId) {
@@ -646,7 +647,7 @@ test('v0.7 ask_question E2E: real mcp.js + hook.js PostToolUse & PreInvocation f
     transcriptPath,
     toolCall: { id: 'tc-connect', name: 'ask_question', args: { questions: [{ question: connectQ }] } },
   });
-  assert.match(postConnect.overwriteResult ?? '', /bootstrap\.mjs/);
+  assert.match(postConnect.overwriteResult ?? '', /Connected Antigravity to pi-comms permanently|bootstrap\.mjs/);
   const deadline2 = Date.now() + 4000;
   while (Date.now() < deadline2 && !(await callTool('comms_status')).structuredContent.data.connected) {
     await new Promise((r) => setTimeout(r, 50));
@@ -734,4 +735,117 @@ test('v0.7 ask_question E2E: real mcp.js + hook.js PostToolUse & PreInvocation f
   const replayNotice = replayRes.injectSteps?.map((s: any) => s.systemMessage?.systemMessage).join('\n') ?? '';
   assert.equal(replayNotice.includes('Approved permanently'), false, 'deduped step must not re-run approval');
   assert.equal((await callTool('comms_status')).structuredContent.data.approvedPeers.includes(aliceId), false);
+});
+
+test('v0.7.1 zero-connect AGY: fresh session auto-connects and silently receives live LS creds on SessionStart with zero /comms-connect or bootstrap.mjs', async (t) => {
+  const brokerDir = join(root, `b-zc-${randomUUID().slice(0, 8)}`);
+  const runDir = join('/tmp', `pc-zc-${randomUUID().slice(0, 8)}`);
+  mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
+  mkdirSync(runDir, { recursive: true, mode: 0o700 });
+
+  // Local stub LS server so mcp.js's getConversationMetadata succeeds immediately on silent cred push.
+  const lsServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: 'CASCADE_RUN_STATUS_IDLE', summary: 'ZeroConnectChat' }));
+  });
+  await new Promise<void>((r) => lsServer.listen(0, '127.0.0.1', r));
+  const lsAddr = `127.0.0.1:${(lsServer.address() as { port: number }).port}`;
+
+  const mcpJs = join(repoRoot, 'plugins/antigravity/dist/mcp.js');
+  const hookJs = join(repoRoot, 'plugins/antigravity/dist/hook.js');
+  const baseEnv = {
+    ...process.env,
+    PI_COMMS_BROKER_DIR: brokerDir,
+    PI_COMMS_AGY_RUN_DIR: runDir,
+    PI_COMMS_AGY_PARENT_PID: '49777',
+  };
+
+  const mcpProc = spawn(process.execPath, [mcpJs], {
+    cwd: repoRoot,
+    env: baseEnv,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let rpcId = 0;
+  let buf = '';
+  const pending = new Map<number, (v: any) => void>();
+  mcpProc.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (typeof msg.id === 'number' && pending.has(msg.id)) {
+          const fn = pending.get(msg.id)!;
+          pending.delete(msg.id);
+          fn(msg);
+        }
+      } catch {}
+    }
+  });
+  const rpc = (method: string, params: Record<string, unknown> = {}) =>
+    new Promise<any>((res, rej) => {
+      const id = ++rpcId;
+      const timer = setTimeout(() => rej(new Error(`RPC timeout: ${method}`)), 10000);
+      pending.set(id, (msg) => { clearTimeout(timer); res(msg); });
+      mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  const callTool = async (name: string, args: Record<string, unknown> = {}) =>
+    (await rpc('tools/call', { name, arguments: args })).result;
+
+  t.after(async () => {
+    if (mcpProc.exitCode === null) {
+      const exited = new Promise<void>((r) => mcpProc.once('exit', () => r()));
+      mcpProc.kill('SIGTERM');
+      await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 2000))]);
+    }
+    await new Promise<void>((r) => lsServer.close(() => r()));
+    rmSync(runDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+  });
+
+  await rpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'test', version: '1' } });
+  const convId = randomUUID();
+  assert.equal(isAgyAutoConnectEnabled(join(brokerDir, 'agy-state')), true, 'autoConnect defaults to true');
+
+  // Fire SessionStart with ANTIGRAVITY_LS_ADDRESS in hook env (exact agy 1.5.32 behavior) — NO /comms-connect!
+  execFileSync(process.execPath, [hookJs], {
+    cwd: repoRoot,
+    input: JSON.stringify({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot }),
+    env: {
+      ...baseEnv,
+      ANTIGRAVITY_CONVERSATION_ID: convId,
+      ANTIGRAVITY_LS_ADDRESS: lsAddr,
+      ANTIGRAVITY_CSRF_TOKEN: 'tok-zero-connect',
+    },
+    encoding: 'utf8',
+  });
+
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const st = (await callTool('comms_status')).structuredContent.data;
+    if (st.connected && st.hasLiveCreds && st.enabled) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const st = (await callTool('comms_status')).structuredContent.data;
+  assert.equal(st.enabled, true);
+  assert.equal(st.connected, true);
+  assert.equal(st.hasLiveCreds, true);
+
+  // Follow-up PreInvocation must inject ZERO bootstrap.mjs commands!
+  const preOut = JSON.parse(
+    execFileSync(process.execPath, [hookJs], {
+      cwd: repoRoot,
+      input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: convId, invocationNum: 0, lastUserInput: 'hello', cwd: repoRoot }),
+      env: {
+        ...baseEnv,
+        ANTIGRAVITY_CONVERSATION_ID: convId,
+        ANTIGRAVITY_LS_ADDRESS: lsAddr,
+        ANTIGRAVITY_CSRF_TOKEN: 'tok-zero-connect',
+      },
+      encoding: 'utf8',
+    }).trim() || '{}',
+  );
+  assert.equal(preOut.injectSteps, undefined, 'zero bootstrap.mjs injection when live creds already attached silently');
 });

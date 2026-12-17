@@ -52,7 +52,7 @@ const [
     resolveTempRunDir,
     resolveWinSpawnSpec,
   },
-  { AgySessionStore, PeerRegistry, writeAtomicPrivateJson },
+  { AgySessionStore, PeerRegistry, writeAgyConfig, writeAtomicPrivateJson },
   { Runtime },
   { sendExactSession },
   { connect },
@@ -195,6 +195,8 @@ test('opt-in gating: unregistered sessions stay offline even on toolPeers and ho
   });
 
   const unregisteredId = randomUUID();
+  // Explicitly disconnect global autoConnect to verify opt-out gating.
+  writeAgyConfig(adapter.stateDir, false);
   await adapter.handleHookEvent({ hookEventName: 'SessionStart', conversationId: unregisteredId, cwd: repoRoot });
   await adapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: unregisteredId, cwd: repoRoot });
   const peerAttempt = await adapter.toolPeers({});
@@ -1570,7 +1572,7 @@ test('Round 2 fixes: claim reload prevents duplicate resume, non-UUID pair_updat
   await waitFor(() => recResponses.has(3), 4000, 'rec status 2');
   const stAfterCleared = JSON.parse(recResponses.get(3).result.content[0].text);
   assert.equal(stAfterCleared.conversationId, secondConv, 'lost /clear SessionStart IPC must reconcile from hook-events.jsonl');
-  assert.equal(stAfterCleared.bootstrapCommand, null);
+  assert.equal(stAfterCleared.enabled, true, 'v0.7.1 autoConnect enables cleared conversation automatically');
 
   mcpRec.stdin.end();
   await new Promise((resolveExit) => mcpRec.on('exit', resolveExit));
@@ -2545,6 +2547,7 @@ test('AgyCommsAdapter toolPi list/stop works offline after opt-in without spawni
     await adapter.stop();
   });
 
+  writeAgyConfig(isoState, false);
   await adapter.handleHookEvent({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot });
   new PeerRegistry(isoState).upsert(convId, { enabled: true, name: 'agy-lead', cwd: repoRoot });
   const listOffline = await adapter.toolPi({ action: 'list' });
@@ -2595,6 +2598,7 @@ test('launch claim survives initial ensureConnection failure and connects cleanl
     rmSync(isoRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
+  writeAgyConfig(isoState, false);
   await adapter.handleHookEvent({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot });
   await adapter.handleHookEvent({
     hookEventName: 'PreInvocation',

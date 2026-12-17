@@ -408,7 +408,9 @@ export class AgyCommsAdapter {
         this.firstBoundConvId = convId;
       }
       this.loadLocalConversation(convId);
-      if (this.ensureAutoEnabledInRegistry(convId) || this.isConversationEnabled(convId)) {
+      const hasPendingLaunchClaim =
+        Boolean(process.env.PI_COMMS_AGY_LAUNCH_ID?.trim()) && !this.registry.get(convId);
+      if (!hasPendingLaunchClaim && (this.ensureAutoEnabledInRegistry(convId) || this.isConversationEnabled(convId))) {
         void this.ensureConnection().catch(() => undefined);
       }
     }

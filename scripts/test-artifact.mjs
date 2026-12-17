@@ -155,7 +155,16 @@ try {
   }
   const copyRunParent = join(shortArtRoot, 'r');
   mkdirSync(copyRunParent, { recursive: true });
+  mkdirSync(join(copyBrokerDir, 'agy-state'), { recursive: true, mode: 0o700 });
+  // Explicitly opt out to verify opt-out gating and the fallback bootstrap.mjs path.
+  writeFileSync(
+    join(copyBrokerDir, 'agy-state', 'config.json'),
+    JSON.stringify({ formatVersion: 1, autoConnect: false, updatedAt: new Date().toISOString() }),
+  );
   const standaloneEnv = { ...copyEnv, PI_COMMS_AGY_RUN_DIR: copyRunParent };
+  delete standaloneEnv.ANTIGRAVITY_LS_ADDRESS;
+  delete standaloneEnv.ANTIGRAVITY_CSRF_TOKEN;
+  delete standaloneEnv.ANTIGRAVITY_AGENTAPI_EXE;
 
   const convId = '11111111-1111-4111-8111-111111111111';
   const hookPlain = execFileSync(process.execPath, ['./dist/hook.js'], {
