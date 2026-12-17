@@ -20,6 +20,16 @@
         ]
       }
     ],
+    "PostToolUse": [
+      {
+        "matcher": "ask_question",
+        "hooks": [
+          {
+            "command": "node ./dist/hook.js"
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "command": "node ./dist/hook.js"

@@ -106,58 +106,57 @@ test('F11 real broker: B-first remembered restart, either-side end, session-only
     assert.equal((await send(b, a)).delivered, true);
     assert.equal((await send(a, b)).delivered, true);
 
-    // Session-only ends when one side's runtime leaves.
-    assert.equal((await a.decidePair(bId, 'session', 'Now only')).mode, 'session');
+    // Approvals are permanently durable across disconnects and reloads; legacy 'session' stores as 'remembered'.
+    assert.equal((await a.decidePair(bId, 'session', 'Still durable')).mode, 'remembered');
     await b.disconnect();
-    assert.equal(await mode(a, bId), 'none');
+    assert.equal(await mode(a, bId), 'remembered');
     b = await member(bId, 'B new runtime');
-    assert.equal((await send(a, b)).code, 'E_PAIR_NOT_APPROVED');
+    assert.equal((await send(a, b)).delivered, true);
 
     // An older client gets a specific, actionable code in both directions.
     old = await member(oldId, 'Old client', false);
     await assert.rejects(a.decidePair(oldId, 'remembered', 'Not allowed'), /PEER_OUTDATED/);
     assert.equal((await send(a, old)).code, 'PEER_OUTDATED');
     assert.equal((await send(old, a)).code, 'PEER_OUTDATED');
-    await assert.rejects(a.decidePair(randomUUID(), 'session', 'Offline'), /TARGET_UNAVAILABLE/);
+    // Offline approval succeeds immediately in the v3 lookup table.
+    const offlineId = randomUUID();
+    assert.equal((await a.decidePair(offlineId, 'remembered', 'Pre-approved offline')).mode, 'remembered');
+    assert.equal(await mode(a, offlineId), 'remembered');
   } finally {
     await Promise.all([a, b, old].filter(Boolean).map(client => client!.disconnect().catch(() => undefined)));
     await stopBroker(broker);
   }
 });
 
-test('F11 real broker: a dropped socket of the same runtime keeps session-only approval; a reload ends it', async () => {
+test('v0.7 real broker: durable approval survives socket drop, runtime reload, and dead-pid replacement', async () => {
   const aId = randomUUID(), bId = randomUUID(), bRuntime = randomUUID();
   let broker: ChildProcess | undefined, a: InstanceType<typeof IntercomClient> | undefined,
     b: InstanceType<typeof IntercomClient> | undefined;
   try {
     broker = await startBroker();
     a = await member(aId, 'A'); b = await member(bId, 'B', true, bRuntime);
-    const updates: { mode: string; reason?: string }[] = [];
-    a.on('pair_update', (u: { mode: string; reason?: string }) => updates.push(u));
-    assert.equal((await a.decidePair(bId, 'session', 'Review')).mode, 'session');
+    assert.equal((await a.decidePair(bId, 'remembered', 'Review')).mode, 'remembered');
 
-    // Abrupt socket loss (network blip, broker heartbeat miss) is not a runtime exit.
+    // Abrupt socket loss keeps approval.
     (b as any).socket.destroy();
     await waitFor(async () => !(await a!.listSessions()).some(s => s.id === bId), () => 'B still listed');
-    assert.equal(await mode(a, bId), 'session', 'approval waits for the same runtime');
+    assert.equal(await mode(a, bId), 'remembered');
     b = await member(bId, 'B reconnects', true, bRuntime);
     assert.equal((await send(a, b)).delivered, true, 'no new prompt after a reconnect');
-    assert.equal(updates.filter(u => u.mode === 'none').length, 0);
 
-    // A different runtime of the same saved session (reload/restart) ends it.
+    // Reloading with a brand-new runtimeId keeps the durable approval until explicitly revoked.
     (b as any).socket.destroy();
     await waitFor(async () => !(await a!.listSessions()).some(s => s.id === bId), () => 'B still listed');
     b = await member(bId, 'B reloaded', true, randomUUID());
-    await waitFor(() => updates.some(u => u.mode === 'none' && u.reason === 'expired'), () => JSON.stringify(updates));
-    assert.equal(await mode(a, bId), 'none');
-    assert.equal((await send(a, b)).code, 'E_PAIR_NOT_APPROVED');
+    assert.equal(await mode(a, bId), 'remembered');
+    assert.equal((await send(a, b)).delivered, true);
   } finally {
     await Promise.all([a, b].filter(Boolean).map(client => client!.disconnect().catch(() => undefined)));
     await stopBroker(broker);
   }
 });
 
-test('F11 real broker: replacing a dead-pid registration with its socket still open expires the session-only pair', async () => {
+test('v0.7 real broker: replacing a dead-pid registration preserves durable approval and never unregisters replacement', async () => {
   const aId = randomUUID(), bId = randomUUID();
   let broker: ChildProcess | undefined, pidOwner: ChildProcess | undefined;
   let a: InstanceType<typeof IntercomClient> | undefined,
@@ -166,14 +165,11 @@ test('F11 real broker: replacing a dead-pid registration with its socket still o
   try {
     broker = await startBroker();
     a = await member(aId, 'A remains connected');
-    // The advertised process dies while the registered socket stays open.
     pidOwner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
     assert.ok(pidOwner.pid);
     stale = new IntercomClient(); stale.on('error', () => undefined);
     await stale.connect({ ...reg('B old holder'), pid: pidOwner.pid! }, bId);
-    const changes: { mode: string; peer: string }[] = [];
-    a.on('pair_update', (update: { mode: string; peer: string }) => changes.push(update));
-    assert.equal((await a.decidePair(bId, 'session', 'One temporary A-B grant')).mode, 'session');
+    assert.equal((await a.decidePair(bId, 'remembered', 'Durable A-B grant')).mode, 'remembered');
     assert.equal((await send(a, stale)).delivered, true);
 
     const exited = once(pidOwner, 'exit');
@@ -182,10 +178,8 @@ test('F11 real broker: replacing a dead-pid registration with its socket still o
     assert.equal(stale.isConnected(), true, 'old socket is still registered despite dead claimed pid');
 
     replacement = await member(bId, 'B resumes same exact session');
-    await waitFor(() => changes.some(u => u.peer === bId && u.mode === 'none'),
-      () => JSON.stringify(changes), 2500);
-    assert.equal(await mode(a, bId), 'none', 'new registration does not inherit old session-only approval');
-    assert.equal((await send(a, replacement)).code, 'E_PAIR_NOT_APPROVED');
+    assert.equal(await mode(a, bId), 'remembered', 'same exact session retains durable approval across restart');
+    assert.equal((await send(a, replacement)).delivered, true);
     // A late close from the retired socket must not remove the replacement.
     await stale.disconnect();
     assert.ok((await a.listSessions()).some(s => s.id === bId), 'closing stale socket cannot unregister the new holder');

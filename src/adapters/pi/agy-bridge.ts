@@ -22,7 +22,7 @@ export const WindowManageInput = Type.Object(
       ],
       {
         description:
-          'Window lifecycle action: spawn opens a new visible window owned by this chat, list shows windows (defaults to your own descendants; pass scope:"all" to inspect all windows and owners read-only), wake reopens your saved offline descendant window, stop closes your live managed descendant window(s), takeover moves ownership of an orphaned or another chat\'s teammate/subtree to this chat (triggers a human final-approval prompt), cleanup scans (default mode:"scan") or sweeps orphaned windows and stale/broken records (mutating modes trigger a human final-approval prompt).',
+          'Window lifecycle action: spawn opens a new visible window owned by this chat (auto-approved with siblings), list shows windows (defaults to your own descendants; pass scope:"all" to inspect all windows and owners read-only), wake reopens saved offline window(s) (pass target or targets[]), stop closes live managed window(s) (target, all:true, or orphans:true), takeover moves ownership of an orphaned or another chat\'s teammate/subtree to this chat directly, cleanup scans (default mode:"scan") or sweeps orphaned windows and stale/broken records (only close_orphans asks human confirmation).',
       },
     ),
     runtime: Type.Optional(
@@ -53,7 +53,7 @@ export const WindowManageInput = Type.Object(
       Type.Array(NonEmptyText, {
         minItems: 1,
         maxItems: 50,
-        description: 'For takeover: list of window names or exact UUIDs to take over together (for example, all seats of a squad).',
+        description: 'For wake or takeover: list of window names or exact UUIDs to wake or take over together.',
       }),
     ),
     fromOwner: Type.Optional(
@@ -79,7 +79,13 @@ export const WindowManageInput = Type.Object(
     all: Type.Optional(
       Type.Boolean({
         description:
-          'For stop: close all live managed windows in your lineage (or all live managed windows globally when invoked from a human surface).',
+          'For stop: close all live managed windows owned by this chat.',
+      }),
+    ),
+    orphans: Type.Optional(
+      Type.Boolean({
+        description:
+          'For stop: close live managed windows whose original owner is confirmed dead/offline.',
       }),
     ),
     cwd: Type.Optional(
@@ -133,14 +139,17 @@ export function validateWindowManageInput(input: WindowManageInput): void {
     throw new Error('INVALID_INPUT: runtime must be "pi" or "agy"');
   }
   validate(WindowManageInput, input);
-  if (input.action === 'wake' && !input.target) {
-    throw new Error('INVALID_INPUT: action "wake" requires "target" (window name or exact UUID).');
+  if (input.action === 'wake' && !input.target && !input.targets?.length) {
+    throw new Error('INVALID_INPUT: action "wake" requires "target" or "targets" (window name(s) or exact UUID(s)).');
   }
-  if (input.action === 'stop' && !input.target && !input.all) {
-    throw new Error('INVALID_INPUT: action "stop" requires "target" or all: true.');
-  }
-  if (input.action === 'stop' && input.target && input.all) {
-    throw new Error('INVALID_INPUT: action "stop" accepts either "target" or all: true, not both.');
+  if (input.action === 'stop') {
+    const stopModes = Number(Boolean(input.target)) + Number(Boolean(input.all)) + Number(Boolean(input.orphans));
+    if (stopModes === 0) {
+      throw new Error('INVALID_INPUT: action "stop" requires "target", all: true, or orphans: true.');
+    }
+    if (stopModes > 1) {
+      throw new Error('INVALID_INPUT: action "stop" accepts only one of "target", all: true, or orphans: true.');
+    }
   }
   if (input.action === 'takeover' && !input.target && !input.targets?.length && !input.fromOwner) {
     throw new Error(
@@ -265,7 +274,8 @@ export function buildWindowCliArgs(
         'wake',
         ...runtimeFlag,
         ...contextFlags,
-        `--target=${input.target!}`,
+        ...(input.target ? [`--target=${input.target}`] : []),
+        ...(input.targets?.length ? input.targets.map((t) => `--target=${t}`) : []),
         ...(input.cwd ? [`--cwd=${input.cwd}`] : []),
         ...(input.model ? [`--model=${input.model}`] : []),
         ...(input.askPermissions ? ['--ask-permissions'] : []),
@@ -287,7 +297,7 @@ export function buildWindowCliArgs(
         'stop',
         ...runtimeFlag,
         ...contextFlags,
-        ...(input.all ? ['--all'] : [`--target=${input.target!}`]),
+        ...(input.orphans ? ['--orphans'] : input.all ? ['--all'] : [`--target=${input.target!}`]),
         '--json',
       ];
     case 'takeover':
@@ -590,9 +600,28 @@ export function formatWindowManageResult(
     return `${verb}: ${label}${peer.cwd ? ` [${peer.cwd}]` : ''}.${pluginNote}${permNote}${transcriptNote}${approvalNote}${duplicateNote}`;
   }
 
+  if (obj.action === 'woken_batch') {
+    const wokenList = Array.isArray((obj as { woken?: unknown }).woken)
+      ? ((obj as { woken: Array<Record<string, unknown>> }).woken)
+      : [];
+    const errors = Array.isArray((obj as { errors?: unknown }).errors)
+      ? ((obj as { errors: string[] }).errors)
+      : [];
+    const lines = wokenList.map((item) => `- ${formatWindowManageResult(item, isApprovedPeer, opts)}`);
+    for (const err of errors) {
+      lines.push(`- Error: ${err}`);
+    }
+    return `Wake batch (${wokenList.length} succeeded${errors.length ? `, ${errors.length} failed` : ''}):\n${lines.join('\n')}`;
+  }
+
   if (obj.action === 'stopped') {
     const list = obj.stopped ?? [];
     if (list.length === 0) {
+      if ((obj.scope as string | undefined) === 'orphans') {
+        return obj.runtime
+          ? `No running orphaned ${runtimeDisplayLabel(obj.runtime)} windows.`
+          : 'No running orphaned windows.';
+      }
       if (obj.scope === 'mine') {
         return obj.runtime
           ? `No running managed ${runtimeDisplayLabel(obj.runtime)} windows in your lineage.`

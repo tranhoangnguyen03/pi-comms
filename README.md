@@ -7,7 +7,9 @@
 ### Why `pi-comms`?
 
 - **One local crew across harnesses (`pi ↔ pi`, `agy ↔ agy`, `pi ↔ agy`):** Zero cloud relay and zero runtime dependencies — Pi extensions, terminal `agy` sessions, and standalone `agy` teams collaborate over a local Unix socket (`broker.sock`) or Windows named pipe.
-- **Lineage-scoped window management (`comms_windows`, `pi-comms windows`, `pi-comms cleanup`):** From either Pi or Antigravity, open, list, wake, close, take over, or clean up visible Pi and Antigravity terminal windows (`wt.exe` / PowerShell on Windows, `Terminal.app` on macOS, desktop terminals on Linux). Each Main chat owns only its own descendants so separate squads never collide or close each other's windows, while global cleanup and ownership takeovers always ask your final approval once.
+- **Approve once = permanent forever until revoked:** One broker-owned lookup table (`1` = allowed, `0` = revoked, absent = falls back to local default). First-contact approvals in Pi and `/pi-comms:comms-approve` in Antigravity are permanent across restarts, `/new`, and offline gaps — with comma-separated bulk approval (`alice, bob, carol` or `all`), optional `--mesh`, and a one-command `/comms trust local` toggle for zero-prompt local sessions.
+- **Connect once = Antigravity stays connected:** Opting Antigravity in once enables durable `autoConnect` across restarts, `/clear`, and new chats until you deliberately run `/pi-comms:comms-disconnect`.
+- **Flat, zero-ceremony window management (`comms_windows`, `pi-comms windows`):** Open, list, wake (single or bulk), adopt, or stop visible Pi and Antigravity terminal windows with silent auto-pruning of dead crash debris and zero routine confirmation modals.
 - **Keep chatting while your crew works asynchronously:** Dispatch tasks with `comms_message` and return immediately; workers run in their own windows and push results back on reusable `respondTo` handles automatically — or ask up to 30 peers in parallel with a single `comms_ask` batch.
 - **Survives restarts, `/resume`, and offline gaps:** Remembered approvals, saved Pi/AGY histories, return handles, and F12 offline mail persist across restarts. Offline Antigravity peers and managed offline Pi peers wake back up with their exact conversation/session ID and history intact.
 - **You always stay at the helm:** Exact session addressing (zero unapproved blind broadcasts), one-click consent in Pi or zero-LLM `/pi-comms:comms-approve` in Antigravity, instant two-way revocation, `/comms windows`, `/comms pause`/`resume`, and human-input priority — plus you can click straight into any spawned window at any time to observe or steer manually.
@@ -39,7 +41,7 @@ Once `pi-comms` is installed in Pi (with `agy` logged in via `agy login`), you c
    Pi calls `comms_windows({action: "spawn", runtime: "agy"})` twice — two visible terminal windows pop open, trust the workspace for that session only, run with autonomous tool permissions (`--dangerously-skip-permissions`, unless you pass `askPermissions: true`), join the local broker, and auto-approve cleanly with their parent Pi session.
 2. **Dispatch async work without blocking Pi:**
    > Send separate async tasks to researcher-1 and researcher-2 to inspect different areas, report back on their return handles, and return to me immediately.
-   Because `researcher-1` and `researcher-2` were freshly spawned by this Pi session, they are already approved (whereas pre-existing or woken unapproved peers still open a one-click **Allow & remember** dialog on first contact). Keep chatting with Pi (`"While they work, what's our test plan?"`). As each Antigravity peer finishes in its window, Pi automatically receives and surfaces its report.
+   Because `researcher-1` and `researcher-2` were freshly spawned by this Pi session, they are already permanently approved with both their parent and each other (whereas pre-existing unapproved peers open a one-click **Allow & remember** dialog on first contact, unless `/comms trust local` is enabled). Keep chatting with Pi (`"While they work, what's our test plan?"`). As each Antigravity peer finishes in its window, Pi automatically receives and surfaces its report.
 3. **Collect parallel answers in one shot (`comms_ask`):**
    > Ask researcher-1 and researcher-2 in parallel for their top finding and give me a side-by-side summary.
 4. **Step in, stop, and wake:** Click into `researcher-1`'s window to steer it yourself (e.g., *"Change approach X and send an update to main"*), or tell Pi `"Stop researcher-1"` to close the window cleanly and later `"Wake researcher-1 and ask what it found"` so Pi reopens that exact saved session (`comms_windows({action: "wake", target: "researcher-1"})`) with its prior memory and approval intact.
@@ -64,11 +66,11 @@ Once `pi-comms` is installed in Pi (with `agy` logged in via `agy login`), you c
      Ensure `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows) is on your `PATH`. Avoid mixing `pi install npm:pi-comms` with a separate global `npm install -g pi-comms` so both harnesses run the same version.
 2. **Broker discovery:** Both Pi and Antigravity default to `~/.pi/agent/comms` (`broker.sock` on macOS/Linux, Windows named pipe on Windows) automatically. If you run separate `PI_CODING_AGENT_DIR` homes or PiG-Agent, export the same **absolute** `PI_COMMS_BROKER_DIR` in every Pi, PiG, and `agy` shell while keeping each `PI_CODING_AGENT_DIR` private.
 3. **Start and approve:**
-   - **Pi-led (`comms_windows`):** Start your Pi session (`main`) and ask Pi to spin up Pi peers (`comms_windows({ action: "spawn", name: "worker-1" })`) or Antigravity peers (`comms_windows({ action: "spawn", runtime: "agy", name: "alpha" })`), or start `agy` manually (`pi-comms-agy --name reviewer`, or `agy` + `/pi-comms:comms-connect`). Spawned `agy` windows run with autonomous `--dangerously-skip-permissions` by default (pass `askPermissions: true` to prompt before tool actions), and brand-new spawned children automatically create a remembered approval (pre-existing or woken unapproved peers still ask human consent).
-   - **Antigravity-led (`comms_windows`):** Start your Antigravity session (`pi-comms-agy --name lead`, or `agy` + `/pi-comms:comms-connect`), make sure Pi already has `pi install npm:pi-comms` installed (spawning Pi does not auto-install into Pi), then ask Antigravity to spin up Antigravity peers (`comms_windows({ action: "spawn", name: "researcher" })`) or Pi peers (`comms_windows({ action: "spawn", runtime: "pi", name: "worker-1" })`). Brand-new spawned children are automatically remembered-approved for messaging right away; pre-existing or woken unapproved peers still require `/pi-comms:comms-approve <uuid>` (or `/comms approve` in Pi).
-   - Approving from **either** side unlocks **both** directions:
-     - **Pi sends first (unapproved pre-existing peer):** Pi opens its first-contact dialog (`Allow this session` default, or `Allow & remember`) and immediately sends upon approval.
-     - **Antigravity sends first (unapproved pre-existing peer):** Run `/pi-comms:comms-approve <peer-uuid>` in Antigravity (remembered by default; `--session` optional) — or `/comms approve <agy-conv-id>` in Pi — then send.
+   - **Pi-led (`comms_windows`):** Start your Pi session (`main`) and ask Pi to spin up Pi peers (`comms_windows({ action: "spawn", name: "worker-1" })`) or Antigravity peers (`comms_windows({ action: "spawn", runtime: "agy", name: "alpha" })`), or start `agy` manually (`pi-comms-agy --name reviewer`, or `agy` + `/pi-comms:comms-connect` once). Spawned `agy` windows run with autonomous `--dangerously-skip-permissions` by default (pass `askPermissions: true` to prompt before tool actions), and spawned children + siblings and woken non-revoked windows auto-approve permanently (unless explicitly revoked).
+   - **Antigravity-led (`comms_windows`):** Start your Antigravity session (`pi-comms-agy --name lead`, or `agy` + `/pi-comms:comms-connect` once), make sure Pi already has `pi install npm:pi-comms` installed (spawning Pi does not auto-install into Pi), then ask Antigravity to spin up Antigravity peers (`comms_windows({ action: "spawn", name: "researcher" })`) or Pi peers (`comms_windows({ action: "spawn", runtime: "pi", name: "worker-1" })`). Spawned children, siblings, and woken non-revoked windows auto-approve permanently; pre-existing unapproved peers can be approved with `/pi-comms:comms-approve <p1,p2|all>` (or `/comms approve` in Pi, or `/pi-comms:comms-trust local`).
+   - Approving from **either** side unlocks **both** directions permanently until explicitly revoked:
+     - **Pi sends first (unapproved peer):** Pi opens a one-click **Allow & remember** / **Decline** dialog and immediately sends upon approval. Or run `/comms approve alice, bob` (comma-separated or `all`, `--mesh` optional) or `/comms trust local` once.
+     - **Antigravity sends first (unapproved peer):** Run `/pi-comms:comms-approve alice, bob` (permanent by default; supports `all`, `--mesh`, and offline peers; automatically dispatches any pending blocked message) — or `/pi-comms:comms-trust local` once.
 4. **Revoke from either side:** Run `/comms revoke` in Pi or `/pi-comms:comms-revoke` in Antigravity to end the pair in both directions, cancel active asks, and drop undelivered broker mail. *(If a remembered Pi peer is currently offline after an Antigravity restart without a cached name, run `/pi-comms:comms-revoke` in Antigravity to see its UUID and revoke by exact UUID.)*
 5. **Restart, `/clear`, & upgrade:** Remembered pairs, Pi saved sessions, `pi-comms-agy --resume`, `comms_windows({ action: "wake", target })`, and F12 offline durable mail all survive restarts. Running `/new` in Pi or `/clear` in Antigravity clears Main's own conversation memory and fences old messages while silently carrying your owned windows and non-revoked approvals forward with zero permission prompts (in a manually opened Antigravity chat that hasn't opted in yet, run `/pi-comms:comms-connect` once). To upgrade, run `pi update` (or `pi-comms install` for Antigravity) and restart open `agy`/Pi sessions.
 
@@ -83,8 +85,8 @@ Once `pi-comms` is installed in Pi (with `agy` logged in via `agy login`), you c
    - Session 1 (`lead`) and Session 2 (`Reviewer`).
 3. **Ask Session 1 to work with Session 2:**
    > Have Reviewer review the current diff and return findings. Do not edit.
-4. **Approve once in the inline dialog:** First contact opens a short human choice — **Allow this session** (default), **Allow & remember**, or **Decline**. Approval continues that exact send immediately.
-5. **Everyday controls:** `/comms` or `/comms status`, `/comms approve [id]`, `/comms revoke [id]`, `/comms pause`, `/comms resume`, `/comms requests`, `/comms inspect [message-id]`.
+4. **Approve once in the inline dialog:** First contact opens a short human choice — **Allow & remember** (default, permanent until revoked) or **Decline**. Approval continues that exact send immediately.
+5. **Everyday controls:** `/comms` or `/comms status`, `/comms approve [peer[,peer2]|all] [--mesh]`, `/comms revoke [peer[,peer2]|all]`, `/comms trust [local|pair]`, `/comms pause`, `/comms resume`, `/comms requests`, `/comms inspect [message-id]`.
 6. **Upgrade:** Run `pi update` (or pin a version with `pi install npm:pi-comms@<version>`).
 
 ### 3. Antigravity (`agy`) only — no Pi required
@@ -110,14 +112,14 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on Windows, macOS, and 
      pi-comms-agy --name reviewer
      ```
      *(Passes `--dangerously-skip-permissions` to `agy` by default so peers run unattended; pass `--ask-permissions` to keep interactive prompts, or extra flags such as `--model <model>` and `--mode auto`.)*
-   - **With bare `agy`:** Start `agy` in two terminals and type `/pi-comms:comms-connect` on Turn 1 in each to opt that conversation in (optionally `/rename lead` / `/rename reviewer`).
+   - **With bare `agy`:** Start `agy` and type `/pi-comms:comms-connect` once to opt in globally — Antigravity stays connected across restarts, `/clear`, and new chats until you explicitly run `/pi-comms:comms-disconnect` (optionally `/rename lead` / `/rename reviewer`).
    - *Note on Turn 1 MCP loading:* `bootstrap.mjs` returning `ok: true` confirms credentials reached the local credential endpoint (`cred.sock` on macOS/Linux, named pipe on Windows); on a fresh session, MCP tool declarations may finish loading for Turn 2+ (`comms_status` confirms `connected: true`).
-3. **Approve once from either terminal** *(target peer must be online)*:
+3. **Approve once from either terminal** *(works for online or offline peers)*:
    - Run `/pi-comms:comms-approve` to list visible peers, IDs, and approval status.
      *(In the `agy` TUI, plugin slash commands are namespaced: typing `/comms-approve` opens the autocomplete menu for `/pi-comms:comms-approve`, whereas submitting bare `/comms-approve` directly prints `Unknown command`. Press Enter to select from the menu, then add any arguments or press Enter again to submit.)*
-   - Run `/pi-comms:comms-approve reviewer` to approve and **remember across restarts** (default), or `/pi-comms:comms-approve reviewer --session [topic]` for session-only contact. Wrap spaced names in quotes (for example, `"Reviewer A"`) or pass the exact UUID.
-   - `/pi-comms:comms-approve` and `/pi-comms:comms-revoke` are intercepted locally in `PreInvocation` (`invocationNum === 0`) before reaching the model: **0 LLM calls and no tool permission prompt**.
-4. **Message and collaborate:** Ask `lead` to call `comms_peers` and `comms_message` / `comms_ask` targeting `reviewer`. Unlike Pi, sending to an unapproved peer in Antigravity does **not** pop up a dialog — it fails immediately with `CONTACT_NOT_APPROVED` and asks you to run `/pi-comms:comms-approve <peer>`, then retry.
+   - Run `/pi-comms:comms-approve reviewer` (or bulk `/pi-comms:comms-approve alice, bob --mesh` or `/pi-comms:comms-approve all`) to approve **permanently until revoked**. Wrap spaced names in quotes (for example, `"Reviewer A"`) or pass the exact UUID. Or run `/pi-comms:comms-trust local` once to skip per-pair prompts across local sessions.
+   - `/pi-comms:comms-approve`, `/pi-comms:comms-revoke`, `/pi-comms:comms-trust`, and `/pi-comms:comms-disconnect` are intercepted locally in `PreInvocation` (`invocationNum === 0`) before reaching the model: **0 LLM calls and no tool permission prompt**.
+4. **Message and collaborate:** Ask `lead` to call `comms_peers` and `comms_message` / `comms_ask` targeting `reviewer`. If a `comms_message` hits `CONTACT_NOT_APPROVED`, Antigravity retains that pending draft so running `/pi-comms:comms-approve <peer>` commits permanent approval and dispatches the pending message automatically in one step.
 5. **Revoke or inspect later:**
    - `/pi-comms:comms-revoke` lists approved peers; `/pi-comms:comms-revoke reviewer` blocks both directions immediately and ends active asks (works even when the peer is **offline** by exact UUID or unique known name).
    - List and resume peers cleanly with remembered approvals, history, and F12 offline mail preserved:
@@ -134,18 +136,18 @@ Works standalone with **Node `>=22.19.0`** and **`agy`** on Windows, macOS, and 
 
 | Capability | Pi | Antigravity (`agy`) |
 | --- | --- | --- |
-| **Opt-in** | Automatic when loaded | Explicit per conversation (`pi-comms-agy` or `/pi-comms:comms-connect`) |
-| **Spawn / wake / takeover / cleanup** | `comms_windows` (`spawn`, `list`, `wake`, `stop`, `takeover`, `cleanup`); `/comms windows` human menu | `comms_windows` (same 6 actions, native `PreToolUse` approval on takeover/cleanup); `pi-comms windows` / `pi-comms cleanup` CLI |
+| **Opt-in** | Automatic when loaded | Opt in once (`pi-comms-agy` or `/pi-comms:comms-connect`); stays connected across restarts & new chats until `/pi-comms:comms-disconnect` |
+| **Spawn / wake / takeover / cleanup** | `comms_windows` (`spawn`, `list`, `wake`, `stop`, `takeover`, `cleanup`); `/comms windows` human menu | `comms_windows` (same 6 actions, confirmation only on closing live orphans); `pi-comms windows` / `pi-comms cleanup` CLI |
 | **Friendly name** | `pi --name <label>` or `/name` | `pi-comms-agy --name <label>` or `/rename` |
-| **Approve command** | Inline dialog on send, or `/comms approve [id]` | Human-only `/pi-comms:comms-approve [peer] [--session] [topic]` |
-| **Default approval lifetime** | **Session-only** (`Allow this session`) | **Remembered** across restarts (`--session` for session-only) |
-| **First send to unapproved peer** | Opens human dialog and sends immediately if approved | Returns `CONTACT_NOT_APPROVED`; human runs `/pi-comms:comms-approve`, then retry |
-| **Revoke command** | `/comms revoke [id]` (either side ends both) | `/pi-comms:comms-revoke [peer]` (either side ends both; works offline) |
-| **Pause / Resume & Windows UI** | `/comms windows`, `/comms pause`, `/comms resume`, `/comms requests`, `/comms inspect` | `pi-comms windows` CLI (model uses `comms_windows` / `comms_inspect`) |
+| **Approve command** | Inline dialog on send, or `/comms approve [p1,p2\|all] [--mesh]` | Human-only `/pi-comms:comms-approve [p1,p2\|all] [--mesh] [topic]` |
+| **Default approval lifetime** | **Permanent forever until revoked** (plus optional `/comms trust local`) | **Permanent forever until revoked** (plus optional `/pi-comms:comms-trust local`) |
+| **First send to unapproved peer** | Opens one-click **Allow & remember** dialog and sends immediately | Returns `CONTACT_NOT_APPROVED` and retains the draft; `/pi-comms:comms-approve` approves and auto-dispatches it |
+| **Revoke command** | `/comms revoke [p1,p2\|all]` (permanent `0`, both directions) | `/pi-comms:comms-revoke [p1,p2\|all]` (permanent `0`, both directions; works offline) |
+| **Pause / Resume & Windows UI** | `/comms windows`, `/comms trust`, `/comms pause`, `/comms resume`, `/comms requests`, `/comms inspect` | `/pi-comms:comms-trust`, `/pi-comms:comms-disconnect`, `pi-comms windows` CLI |
 | **Agent MCP / Pi tools** | 5 tools (`comms_peers`, `comms_message`, `comms_ask`, `comms_inspect`, `comms_windows`) | 6 tools (`comms_peers`, `comms_message`, `comms_ask`, `comms_inspect`, `comms_status`, `comms_windows` — all with MCP `structuredContent`) |
 | **History & F12 offline mail** | Saved Pi session records + broker mailbox | `<brokerDir>/agy-state/conversations/<uuid>.jsonl` + broker mailbox |
 | **Delivery timing while busy** | Can deliver / steer promptly mid-turn | Queues incoming peer mail until the current turn finishes (finish your turn so replies arrive) |
-| **`/clear` or `/new`** | Clears Main's conversation memory and silently carries your owned windows + non-revoked approvals forward (zero prompts) | Clears Main's conversation memory, fences old messages (`E_CONVERSATION_FENCED`), silently carries owned windows + non-revoked approvals forward, and ignores helper subagent hooks |
+| **`/clear` or `/new`** | Clears Main's memory and carries owned windows + pair table (`1` approvals and `0` revocations) forward with zero prompts | Clears Main's memory, fences old pre-`/clear` handles, carries owned windows + pair table forward, and allows clean `A -> B -> A` chat switching |
 | **Max message payload** | `900,000` serialized bytes | `900,000` outgoing / `96 KiB` CLI injection inline (`24 KiB` on Windows; larger bodies fetched via `comms_inspect`) |
 | **Platform** | Node `>=22.19.0` (Windows, Linux, macOS) | Node `>=22.19.0` (Windows, macOS, Linux) |
 
@@ -159,12 +161,12 @@ comms_windows({action: "spawn", runtime: "agy", name: "researcher"}) // open vis
 comms_windows({action: "spawn", runtime: "pi", name: "backend"})     // open visible Pi window explicitly
 comms_windows({action: "list"})                                      // list windows in your lineage (default scope:"mine")
 comms_windows({action: "list", scope: "all"})                        // inspect all windows + owners/leftovers (read-only)
-comms_windows({action: "wake", target: "researcher"})                // reopen your saved offline window (auto-detects runtime)
-comms_windows({action: "stop", target: "researcher"})                // close your managed window (or {action: "stop", all: true} for your subtree)
-comms_windows({action: "takeover", target: "old-helper"})            // move a leftover or another chat's teammate here (asks human approval)
-comms_windows({action: "takeover", fromOwner: "yesterday-main"})     // move an entire old Main's squad here (asks human approval)
+comms_windows({action: "wake", target: "researcher"})                // reopen saved offline window (or targets:["a","b"] for bulk wake)
+comms_windows({action: "stop", target: "researcher"})                // close your managed window (or {action: "stop", all: true} or {action: "stop", orphans: true})
+comms_windows({action: "takeover", target: "old-helper"})            // move a leftover or another chat's teammate here directly
+comms_windows({action: "takeover", fromOwner: "yesterday-main"})     // move an entire old Main's squad here directly
 comms_windows({action: "cleanup"})                                   // dry-run scan of leftover windows & dead records
-comms_windows({action: "cleanup", mode: "close_orphans"})            // close leftovers & tidy dead records (asks human approval)
+comms_windows({action: "cleanup", mode: "close_orphans"})            // close live orphaned windows & tidy dead records (asks human confirmation)
 comms_peers({})
 comms_message({to: "Reviewer", subject: "Risk review", text: "Review the current diff."})
 comms_message({respondTo: "<return handle>", text: "The retry can duplicate a write."})
@@ -190,11 +192,10 @@ Send is asynchronous; ask waits for the first linked reply to each independent r
 
 When you run multiple squads or helpers on the same machine, `pi-comms` tracks **who opened each window** so separate teams never clash:
 
-- **One simple rule for AI chats:** Each Main chat owns only the windows it opened (plus any helpers its children opened). Routine `list` (default `scope: "mine"`), same-name reuse on `spawn`, `wake`, `stop`, and `stop all` stay strictly inside that chat's own lineage — Main A can never accidentally close or wake Main B's windows.
-- **Ownership implies approval (except explicit revoke):** Opening a child window, taking over a teammate/squad, or carrying children across `/clear` / `/new` grants remembered chat approval automatically. If you explicitly revoked chat with a teammate (`/comms revoke` or `/pi-comms:comms-revoke`), chat stays revoked until you re-approve (while close control remains).
-- **Frictionless `/clear` and `/new`:** Clearing a Main window clears its chat memory (old messages stay fenced) and silently carries your owned windows and approvals over to the fresh chat with zero permission prompts.
-- **Take over (guided by Main, or 1 click in `/comms windows` / `/squads`):** Ask any Main in plain English (*"Take over yesterday's checkout squad"* or *"Take over old-helper from Chat A"*). Main inspects read-only (`list scope: "all"`), summarizes the change, and triggers **one native human final-approval prompt** (in Pi or Antigravity `PreToolUse`) before switching ownership and granting chat approval.
-- **Clean up leftovers (guided by Main, `/comms windows`, `/squads` → Windows → `c`, or `pi-comms cleanup`):** Scans for open windows whose boss is gone, crashed/dead tracking records, and broken links. Agent tool calls and UI menus always preview first and require your final confirmation before acting; the terminal CLI (`pi-comms cleanup`) defaults to read-only `scan` preview and executes directly only when you explicitly pass `--mode close_orphans|takeover_orphans|prune_only`. Cleanup never touches active teams, never closes manually opened windows, and never deletes saved chat transcripts.
+- **Flat window map & squad hygiene:** Each Main chat owns the windows it opened (plus any helpers its children opened), and confirmed-dead launch debris is silently auto-pruned on `list`, `wake`, and `stop`. Routine `list` (default `scope: "mine"`), same-name reuse on `spawn`, and `stop` stay inside that chat's own lineage so squads never close each other's active windows. Any chat can `wake` saved offline windows directly (single `target` or bulk `targets[]`, never stealing another live chat's active worker).
+- **Ownership implies permanent approval (except explicit revoke):** Opening a child window (auto-linked with parent and siblings), waking a non-revoked offline window, taking over a teammate/squad, or carrying children across `/clear` / `/new` grants permanent chat approval automatically. If you explicitly revoked chat with a teammate (`0` in the pair table), chat stays revoked until you re-approve (while close control remains).
+- **Frictionless `/clear` and `/new`:** Clearing a Main window clears its chat memory (old pre-clear handles stay fenced) and silently carries your owned windows and pair table entries (both `1` approvals and `0` revocations) over to the fresh chat with zero permission prompts.
+- **Direct Take over & low-friction Clean up:** `takeover`, `cleanup({ mode: "takeover_orphans" })`, and `cleanup({ mode: "prune_only" })` run directly without nagging confirmation modals. Only closing live orphaned OS windows (`cleanup({ mode: "close_orphans" })` or `stop({ orphans: true })`) asks human confirmation. Cleanup never touches active teams, never closes manually opened windows, and never deletes saved chat transcripts.
 - **Honest scope:** Lineage is a guardrail against accidental cross-squad interference across cooperating agents on one machine; for strict adversarial isolation between separate teams, give each team its own `PI_COMMS_BROKER_DIR`.
 
 ---
@@ -257,17 +258,20 @@ Tool results, message inspection and expanded cards use consistent labels for tr
 
 **Bundled agent skills:**
 - **Pi:** `/skill:pi-comms` provides on-demand coordination recipes (`comms_message` vs `comms_ask`, `comms_windows`, clarifications, late replies, Pause, and deliberate handovers). Loading the skill is optional; the five Pi tools work without it.
-- **Antigravity:** Installs `/pi-comms:comms-connect`, `/pi-comms:comms-approve`, `/pi-comms:comms-revoke`, and the `pi-comms` coordination skill inside `~/.gemini/config/plugins/pi-comms`. `/pi-comms:comms-connect` handles session opt-in and `bootstrap.mjs` credential delivery; `/pi-comms:comms-approve` and `/pi-comms:comms-revoke` are intercepted directly by the `PreInvocation` hook before the model runs.
+- **Antigravity:** Installs `/pi-comms:comms-connect`, `/pi-comms:comms-disconnect`, `/pi-comms:comms-approve`, `/pi-comms:comms-revoke`, `/pi-comms:comms-trust`, and the `pi-comms` coordination skill inside `~/.gemini/config/plugins/pi-comms`. `/pi-comms:comms-connect` opts in once globally; `/pi-comms:comms-approve`, `/pi-comms:comms-revoke`, `/pi-comms:comms-trust`, and `/pi-comms:comms-disconnect` are intercepted directly by the `PreInvocation` hook before the model runs.
 
 ## Contact approval and trust model
 
-A pair is either **approved or not approved**; there is no block list. Approving A–B enables messages and asks in **both directions**, whichever session initiates first, keyed by the shared broker scope and sorted exact session IDs:
+The broker owns **one flat unordered A–B pair lookup table** (`pair-approvals.json`, v3), valid in both directions and keyed by broker scope + sorted exact session IDs:
 
-- **Session-only** (`Allow this session` on Pi, or `/pi-comms:comms-approve <peer> --session` in Antigravity): held in broker memory and lasts until either runtime exits/reloads or the broker restarts. Brief socket reconnects in the same live runtime preserve it.
-- **Remembered** (`Allow & remember` on Pi, or default `/pi-comms:comms-approve <peer>` in Antigravity): saved atomically to `pair-approvals.json` before confirming success; survives restarts of both original sessions and the broker until either side revokes (`/comms revoke` in Pi or `/pi-comms:comms-revoke` in Antigravity).
-- **Decline / Esc (Pi):** Not approved. Nothing is stored; the Pi agent does not ask again in the same turn, and may ask again after your next user message.
-- **No inheritance on fork or `/clear`:** Forking a Pi session or running `/clear` in Antigravity assigns a new conversation UUID that starts unapproved and fenced from prior return handles. Renaming a session updates display labels without breaking existing approvals.
-- **Same-owner local trust boundary:** Human consent is enforced at the Pi inline UI / slash command and Antigravity `PreInvocation` (`invocationNum === 0`) + private `0600` IPC socket boundary. Spawning a brand-new child window via `comms_windows` (`action: "spawned"`) automatically creates a **remembered** pair approval between parent and child; `wake` and pre-existing peers still require human consent. Remembered history stays readable in the same saved session after revocation, while withheld unapproved content stays withheld. This trust model assumes one owner's local sessions under the same OS user account, not mutually untrusted local users or untrusted code running with full shell permissions (`--dangerously-skip-permissions` / `--mode auto`).
+- **`1` (Approved forever):** Saved atomically to `pair-approvals.json` before confirming success. Survives restarts of both sessions and the broker indefinitely — there is no temporary session-only expiry. Works for online or offline peers, single or bulk (`a, b, c`, `all`, optional `--mesh`).
+- **`0` (Deliberately revoked forever):** Written by `/comms revoke` (Pi) or `/pi-comms:comms-revoke` (Antigravity) from either side. Hard-blocks both directions, ends active asks, drops undelivered broker mail, and **always wins** over local trust, spawn auto-approve, wake auto-approve, and bulk `--mesh` until explicit human re-approval.
+- **Absent (Undecided):** Governed by the broker's single `defaultAllow` toggle:
+  - `pair` (default, `defaultAllow: false`): requires one-time approval (`Allow & remember` in Pi or `/pi-comms:comms-approve` in Antigravity).
+  - `local` (`/comms trust local` or `/pi-comms:comms-trust local`, `defaultAllow: true`): all non-revoked local sessions on this broker can talk with zero prompts, while `0` revocations still hard-block.
+- **Decline / Esc (Pi):** Leaves the pair undecided (`absent`). Nothing is stored; the Pi agent does not ask again in the same turn.
+- **`/new` and `/clear` carry-over vs forks:** Forking a Pi session assigns a brand-new UUID that inherits nothing. Running `/new` in Pi or `/clear` in Antigravity fences old pre-clear return handles and carries owned window lineage plus pair table entries (both `1` approvals and `0` revocations) forward automatically. Renaming a session updates display labels without breaking existing approvals.
+- **Same-owner local trust boundary:** Spawning a child window (auto-linked with parent and siblings), waking a non-revoked offline window, or taking over ownership grants permanent approval unless explicitly revoked (`0`). Remembered history stays readable in the same saved session after revocation, while withheld unapproved content stays withheld. This trust model assumes one owner's local sessions under the same OS user account, not mutually untrusted local users.
 
 ## Saved-session recovery and durable offline mail
 
@@ -275,8 +279,8 @@ A pair is either **approved or not approved**; there is no block list. Approving
 
 Saved Pi sessions and opted-in Antigravity conversations (`<brokerDir>/agy-state/conversations/<uuid>.jsonl`) retain communication records, request/reply/report/correction/handover links, reusable return handles, and previously authorized history across restarts before broker registration.
 
-- **Past access is not new permission:** Previously readable messages stay inspectable in the same saved conversation after contact approval is revoked or expires, while withheld unapproved messages stay withheld until newly approved.
-- **Antigravity `/clear` fencing:** When a conversation switches via `SessionStart` / `/clear`, handles and pending operations from the prior ID are fenced (`E_CONVERSATION_FENCED`), and the new conversation ID must be opted in with `/pi-comms:comms-connect` before registering.
+- **Past access is not new permission:** Previously readable messages stay inspectable in the same saved conversation after contact approval is revoked, while withheld unapproved messages stay withheld until newly approved.
+- **Antigravity `/clear` & chat switching:** Switching to a brand-new conversation (`/clear`) fences old pre-`/clear` return handles (`E_CONVERSATION_FENCED`), stays auto-connected under global `autoConnect`, and carries owned windows + pair table entries forward. Switching between existing conversations (`A -> B -> A`) rebinds cleanly without lockout or transferring children.
 - **Limits & holds:** Fresh, unused, or Pi `--no-session` runs hold live-only records until persisted on disk (`saved` vs `volatile` / `partial` evidence). Corrupt or incompatible local communication records hold unsafe sends/intake (`RECOVERY_BLOCKED`) while keeping readable prior history inspectable.
 
 ### Durable offline mail (F12)
@@ -293,8 +297,9 @@ Saved Pi sessions and opted-in Antigravity conversations (`<brokerDir>/agy-state
 
 - `/comms` or `/comms status`: current approval, waiting count, recovery/storage state and broker location.
 - `/comms requests`: review held incoming contact requests **and uncertain native admission**. Choose **Deliver again** (retains ID; requires current consent) or **Dismiss** (no further intake).
-- `/comms approve [exact-session-id]`: grant-only setup or lifetime change. **Cancel/Esc** leaves existing grants and active asks unchanged.
-- `/comms revoke [exact-session-id]`: end contact approval in both directions; queued undelivered traffic remains held and active asks end.
+- `/comms approve [peer[,peer2]|all] [--mesh]`: approve one or more peers permanently until revoked (works offline too). **Cancel/Esc** leaves existing grants and active asks unchanged.
+- `/comms revoke [peer[,peer2]|all]`: permanently revoke (`0`) in both directions; queued undelivered traffic remains held and active asks end.
+- `/comms trust [local|pair]`: view or toggle broker local trust mode (`local` allows all non-revoked local sessions without prompts; `pair` approves once per pair).
 - `/comms pause` / `/comms resume`: buffer incoming peer admission/wakes until resumed (existing work and already-admitted messages continue; **Stop** ends the current run without pausing future peer wakes).
 - `/comms inspect [message-id]`: read-only view of waiting or specific saved messages (`Ctrl+O` reveals IDs, timestamps, and receipt evidence on inline cards; `d`/`n`/`p`/`Esc`/`q` inside `/comms inspect`).
 
@@ -310,9 +315,11 @@ Saved Pi sessions and opted-in Antigravity conversations (`<brokerDir>/agy-state
   - `pi-comms-agy status [--json]`
   - `pi-comms-agy [--name <label>] [--ask-permissions] [--resume | -r [name|uuid]] [-i <prompt>] [agy args...]`
 - **In-TUI slash commands:**
-  - `/pi-comms:comms-connect`: opt current conversation in and run `bootstrap.mjs` against the local credential socket (`cred.sock` on macOS/Linux, Windows named pipe on Windows).
-  - `/pi-comms:comms-approve`: list visible peers; `/pi-comms:comms-approve <peer-id|name> [--session|--remember] [topic]` approves exact pairs (`remembered` default).
-  - `/pi-comms:comms-revoke`: list approved peers; `/pi-comms:comms-revoke <peer-id|name>` revokes both directions (including offline peers).
+  - `/pi-comms:comms-connect`: opt in once globally (persists across restarts, `/clear`, and new chats) and run `bootstrap.mjs` against the local credential socket (`cred.sock` on macOS/Linux, Windows named pipe on Windows).
+  - `/pi-comms:comms-disconnect`: disconnect this chat and turn off global auto-connect until you run `/pi-comms:comms-connect` again.
+  - `/pi-comms:comms-approve`: list visible peers; `/pi-comms:comms-approve <p1,p2|all> [--mesh] [topic]` approves permanently until revoked (and dispatches any retained pending message).
+  - `/pi-comms:comms-revoke`: list approved peers; `/pi-comms:comms-revoke <p1,p2|all>` revokes permanently (`0`) in both directions (including offline peers).
+  - `/pi-comms:comms-trust [local|pair]`: view or toggle local trust mode (`local` allows all non-revoked local sessions without prompts; `pair` requires one-time approval per pair).
 - **Environment variables:**
   - `PI_COMMS_BROKER_DIR`: absolute directory for shared `broker.sock` (named pipe on Windows), `pair-approvals.json`, `mailbox.json`, and `agy-state/` (defaults to `~/.pi/agent/comms` or `$PI_CODING_AGENT_DIR/comms`).
   - `PI_COMMS_AGY_BIN`: override path to native `agy` executable (`agy.exe` on Windows — `.cmd`/`.bat` shims cannot safely carry message/settings payloads).

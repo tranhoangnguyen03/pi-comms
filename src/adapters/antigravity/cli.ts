@@ -807,10 +807,10 @@ Unified window commands (Pi & Antigravity):
       List open and saved offline Pi and Antigravity windows with ownership status
   pi-comms windows spawn [--runtime pi|agy] [--name <label>] [--cwd <dir>] [--model <model>] [--fresh] [--ask-permissions] [--timeout <sec>] [--json]
       Open a new visible Pi or Antigravity window in the workspace
-  pi-comms windows wake <name|uuid> [--runtime pi|agy] [--model <model>] [--ask-permissions] [--timeout <sec>] [--json]
-      Reopen a saved offline window (auto-detects Pi vs Antigravity when --runtime is omitted)
-  pi-comms windows stop <name|uuid> | --all [--runtime pi|agy] [--json]
-      Close managed window(s) (auto-detects Pi vs Antigravity when --runtime is omitted)
+  pi-comms windows wake <name|uuid> | --targets <a,b> [--runtime pi|agy] [--model <model>] [--ask-permissions] [--timeout <sec>] [--json]
+      Reopen one or more saved offline windows (auto-detects Pi vs Antigravity when --runtime is omitted)
+  pi-comms windows stop <name|uuid> | --all | --orphans [--runtime pi|agy] [--json]
+      Close managed window(s) or live orphaned windows (auto-detects Pi vs Antigravity when --runtime is omitted)
   pi-comms windows takeover <name|uuid> | --from-owner <name|uuid> --to <session-uuid> [--runtime pi|agy] [--json]
       Switch ownership of a teammate or leftover squad to a target Main chat
   pi-comms windows cleanup [--mode scan|close_orphans|takeover_orphans|prune_only] [--to <session-uuid>] [--runtime pi|agy] [--json]
@@ -834,10 +834,12 @@ Setup routes:
   - agy only (copy): npx -y -p pi-comms pi-comms-agy install --copy  (bare agy + /pi-comms:comms-connect only)
 
 In Antigravity TUI:
-  /pi-comms:comms-connect                           Opt this conversation in
-  /pi-comms:comms-approve                           List visible peers and approval status
-  /pi-comms:comms-approve <peer> [--session] [why]  Approve pair (remembered by default; --session temporary)
-  /pi-comms:comms-revoke [peer]                     List approved peers or revoke in both directions
+  /pi-comms:comms-connect                              Opt in once (persists across restarts & new chats)
+  /pi-comms:comms-disconnect                           Disconnect & disable auto-connect until re-connected
+  /pi-comms:comms-approve                              List visible peers and approval status
+  /pi-comms:comms-approve <p1,p2|all> [--mesh] [why]   Approve peer(s) permanently until revoked
+  /pi-comms:comms-revoke [p1,p2|all]                   List approved peers or revoke permanently in both directions
+  /pi-comms:comms-trust [local|pair]                   Toggle local trust mode (skip per-pair prompts)
 
 Notes:
   - Spawned Antigravity windows pass --dangerously-skip-permissions by default; pass --ask-permissions to keep interactive permission prompts.
@@ -949,6 +951,10 @@ function parsePiSubcommandArgs(argv: string[]): { rawInput: Record<string, unkno
       rawInput.all = true;
       continue;
     }
+    if (raw === '--orphans') {
+      rawInput.orphans = true;
+      continue;
+    }
     let flag = raw;
     let inline: string | undefined;
     if (raw.startsWith('--') && raw.includes('=')) {
@@ -1053,6 +1059,10 @@ function parseWindowsSubcommandArgs(argv: string[]): {
       rawInput.all = true;
       continue;
     }
+    if (raw === '--orphans') {
+      rawInput.orphans = true;
+      continue;
+    }
     if (raw === '--ask-permissions') {
       rawInput.askPermissions = true;
       continue;
@@ -1094,7 +1104,7 @@ function parseWindowsSubcommandArgs(argv: string[]): {
     else if (flag === '--name') rawInput.name = readVal();
     else if (flag === '--target') {
       const v = readVal();
-      if (action === 'takeover') targetsList.push(v);
+      if (action === 'takeover' || action === 'wake') targetsList.push(v);
       else rawInput.target = v;
     } else if (flag === '--targets') {
       for (const item of readVal().split(',').map((s) => s.trim()).filter(Boolean)) {
@@ -1112,7 +1122,7 @@ function parseWindowsSubcommandArgs(argv: string[]): {
       positionals.push(raw);
     }
   }
-  if (action === 'takeover') {
+  if (action === 'takeover' || action === 'wake') {
     if (targetsList.length === 1 && positionals.length === 0) {
       rawInput.target = targetsList[0];
     } else if (targetsList.length > 0 || positionals.length > 0) {
@@ -1120,7 +1130,7 @@ function parseWindowsSubcommandArgs(argv: string[]): {
       if (allTargets.length === 1) rawInput.target = allTargets[0];
       else rawInput.targets = allTargets;
     }
-  } else if ((action === 'wake' || action === 'stop') && !rawInput.target && positionals[0]) {
+  } else if (action === 'stop' && !rawInput.target && positionals[0]) {
     rawInput.target = positionals[0];
   } else if (action === 'spawn' && !rawInput.name && positionals[0]) {
     rawInput.name = positionals[0];

@@ -15,7 +15,10 @@ export const NESTED_HANDOFF = 'ask result handed to nested caller';
 export class Runtime {
   // Cache of the broker's pair approvals for this runtime; never saved here.
   private approvals = new Map<string, Approval>();
+  private revoked = new Set<string>();
   private pairVersions = new Map<string, number>();
+  private _defaultAllow = false;
+  private trustRevision = -1;
   private records = new Map<string, Entry>();
   private brokerEvidence = new Map<string, BrokerMailEvidence>();
   private returns = new Map<string, Message>();
@@ -145,26 +148,69 @@ export class Runtime {
   // Applies a broker pair approval: the peer's held history becomes readable.
   approve(peer: Approval) {
     validate(Id, peer.id); this.assertOperational();
+    this.revoked.delete(peer.id);
     this.allowHistory(peer.id);
     this.approvals.set(peer.id, { ...peer });
   }
   unapprove(id: string) { this.approvals.delete(id); }
+  get defaultAllow() { return this._defaultAllow; }
+  isRevoked = (id: string) => this.revoked.has(id);
+  setDefaultAllow(defaultAllow: boolean, revision = this.trustRevision + 1) {
+    if (revision < this.trustRevision) return;
+    this.trustRevision = revision;
+    const was = this._defaultAllow;
+    this._defaultAllow = defaultAllow;
+    if (!was && defaultAllow && !this.holdReason()) {
+      const peers = new Set<string>();
+      for (const entry of this.records.values()) {
+        if (!entry.readable && entry.message.from !== this.self && !this.revoked.has(entry.message.from)) {
+          peers.add(entry.message.from);
+        }
+      }
+      for (const peerId of peers) this.allowHistory(peerId);
+    }
+  }
   // Applies a broker pair_update or pair list item; older revisions are ignored.
   syncPairStatus(status: PairStatus, name = status.peer) {
     validate(Id, status.peer);
     if (status.revision < (this.pairVersions.get(status.peer) ?? -1)) return;
     this.pairVersions.set(status.peer, status.revision);
-    if (status.mode === 'none') this.unapprove(status.peer);
-    else this.approve({ id: status.peer, name, context: status.context ?? 'Approved pair contact', remembered: status.mode === 'remembered' });
+    if (status.mode === 'none') {
+      this.unapprove(status.peer);
+      if (status.revoked || status.reason === 'ended') this.revoked.add(status.peer);
+      else this.revoked.delete(status.peer);
+    } else {
+      this.revoked.delete(status.peer);
+      this.approve({ id: status.peer, name, context: status.context ?? 'Approved', remembered: true });
+    }
   }
   // Replaces the cache with a broker snapshot. Callers must apply it in wire
-  // order relative to pair_update events.
-  replacePairs(items: readonly PairStatus[], name: (id: string) => string = id => id) {
-    this.approvals.clear(); this.pairVersions.clear();
+  // order relative to pair_update and pair_trust_update events.
+  replacePairs(
+    items: readonly PairStatus[],
+    name: (id: string) => string = id => id,
+    trust?: { defaultAllow: boolean; revision?: number },
+  ) {
+    this.approvals.clear(); this.revoked.clear(); this.pairVersions.clear();
+    this.trustRevision = -1;
     for (const item of items) this.syncPairStatus(item, name(item.peer));
+    if (trust) {
+      this.setDefaultAllow(trust.defaultAllow, trust.revision ?? 0);
+    }
   }
-  approval(id: string) { const peer = this.approvals.get(id); return peer ? { ...peer } : undefined; }
-  isApproved = (id: string) => this.approvals.has(id);
+  approval(id: string) {
+    const peer = this.approvals.get(id);
+    if (peer) return { ...peer };
+    if (!this.revoked.has(id) && this._defaultAllow) {
+      return { id, name: id, context: 'Local trust', remembered: true };
+    }
+    return undefined;
+  }
+  isApproved = (id: string) => {
+    if (this.approvals.has(id)) return true;
+    if (this.revoked.has(id)) return false;
+    return this._defaultAllow;
+  };
   known() { return [...this.approvals.values()].map(p => ({ ...p })); }
   peerLabels(id: string) {
     return [...this.records.values()].reverse()

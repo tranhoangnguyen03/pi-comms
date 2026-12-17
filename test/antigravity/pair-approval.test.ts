@@ -303,43 +303,66 @@ test('parseHumanPairCommand: flags, quoting, limits, invocationNum gate, and inj
   assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1', 0), {
     kind: 'approve',
     target: 'worker-1',
+    targets: ['worker-1'],
     mode: 'remembered',
-    context: 'Approved via /pi-comms:comms-approve',
+    context: 'Approved',
   });
   assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1 check auth retries', 0), {
     kind: 'approve',
     target: 'worker-1',
+    targets: ['worker-1'],
     mode: 'remembered',
     context: 'check auth retries',
+  });
+  assert.deepEqual(parseHumanPairCommand('/comms-approve alice, bob, carol --mesh crew work', 0), {
+    kind: 'approve',
+    target: 'alice',
+    targets: ['alice', 'bob', 'carol'],
+    mode: 'remembered',
+    mesh: true,
+    context: 'crew work',
   });
   assert.deepEqual(parseHumanPairCommand('/comms-approve --session worker-1 temp task', 0), {
     kind: 'approve',
     target: 'worker-1',
-    mode: 'session',
+    targets: ['worker-1'],
+    mode: 'remembered',
     context: 'temp task',
   });
   assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1 --session temp task', 0), {
     kind: 'approve',
     target: 'worker-1',
-    mode: 'session',
+    targets: ['worker-1'],
+    mode: 'remembered',
     context: 'temp task',
   });
   assert.deepEqual(parseHumanPairCommand('/comms-approve worker-1 auth refactor --session', 0), {
     kind: 'approve',
     target: 'worker-1',
-    mode: 'session',
+    targets: ['worker-1'],
+    mode: 'remembered',
     context: 'auth refactor',
   });
   assert.deepEqual(parseHumanPairCommand(`/pi-comms:comms-approve --remember "Reviewer A" don't skip tests`, 0), {
     kind: 'approve',
     target: 'Reviewer A',
+    targets: ['Reviewer A'],
     mode: 'remembered',
     context: "don't skip tests",
   });
   assert.deepEqual(parseHumanPairCommand(`/comms-revoke 'Reviewer A'`, 0), {
     kind: 'revoke',
     target: 'Reviewer A',
+    targets: ['Reviewer A'],
   });
+  assert.deepEqual(parseHumanPairCommand('/comms-revoke alice, bob', 0), {
+    kind: 'revoke',
+    target: 'alice',
+    targets: ['alice', 'bob'],
+  });
+  assert.deepEqual(parseHumanPairCommand('/comms-trust local', 0), { kind: 'trust', mode: 'local' });
+  assert.deepEqual(parseHumanPairCommand('/comms-trust pair', 0), { kind: 'trust', mode: 'pair' });
+  assert.deepEqual(parseHumanPairCommand('/comms-disconnect', 0), { kind: 'disconnect' });
 
   const unclosed = parseHumanPairCommand('/comms-approve "Reviewer A', 0);
   assert.equal(unclosed?.kind, 'error');
@@ -371,7 +394,7 @@ test('parseHumanPairCommand: flags, quoting, limits, invocationNum gate, and inj
 
   const extraRevokeArg = parseHumanPairCommand('/comms-revoke peer-1 extra', 0);
   assert.equal(extraRevokeArg?.kind, 'error');
-  assert.match(extraRevokeArg?.kind === 'error' ? extraRevokeArg.message : '', /Expected one peer/);
+  assert.match(extraRevokeArg?.kind === 'error' ? extraRevokeArg.message : '', /Expected peer IDs or names separated by commas/);
 
   const unknownRevokeFlag = parseHumanPairCommand('/comms-revoke --session peer-1', 0);
   assert.equal(unknownRevokeFlag?.kind, 'error');
@@ -560,19 +583,27 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   // Stop clears busy after the simulated PreInvocation above.
   await nodeA.runHook({ hookEventName: 'Stop', conversationId: convA, cwd: repoRoot });
 
-  // Offline unregistered UUID returns helpful offline guidance.
+  // Offline UUID can be pre-approved permanently in the v3 lookup table (and revoked cleanly).
+  const preApprovedOfflineId = randomUUID();
   const offlineUuidApprove = await nodeA.runHook({
     hookEventName: 'PreInvocation',
     conversationId: convA,
     invocationNum: 0,
-    lastUserInput: `/comms-approve ${randomUUID()}`,
+    lastUserInput: `/comms-approve ${preApprovedOfflineId}`,
     cwd: repoRoot,
   });
   assert.equal(offlineUuidApprove.parsed.terminationBehavior, 'terminate');
   assert.match(
     String(offlineUuidApprove.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''),
-    /not online on this broker/,
+    /Approved contact/,
   );
+  await nodeA.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convA,
+    invocationNum: 0,
+    lastUserInput: `/comms-revoke ${preApprovedOfflineId}`,
+    cwd: repoRoot,
+  });
 
   // Disconnected IPC socket aborts before mutating pair consent; shouldAbort aborts handleHumanControl cleanly.
   await new Promise<void>((resolveDisc, rejectDisc) => {
@@ -670,6 +701,14 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
     'both AGY A and AGY B see approved pair',
   );
 
+  // Approving convB auto-dispatches the retained blocked draft ("Should be blocked") without re-prompting!
+  assert.match(approveMsg, /Pending message dispatched to AGY Peer B/);
+  await waitFor(
+    () => readInjections(convB).some((i) => i.content.includes('Should be blocked')),
+    5000,
+    'retained draft auto-dispatched to AGY B upon approval',
+  );
+
   // Bidirectional messaging + linked report from AGY B -> AGY A.
   const msgToB = await nodeA.callTool('comms_message', {
     to: convB,
@@ -678,8 +717,12 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   });
   assert.equal(msgToB.isError, false);
 
-  await waitFor(() => readInjections(convB).length === 1, 5000, 'AGY B receives injected message from AGY A');
-  const injB1 = readInjections(convB)[0]!;
+  await waitFor(
+    () => readInjections(convB).some((i) => i.content.includes('AGY_A_TO_B_PAYLOAD')),
+    5000,
+    'AGY B receives injected message from AGY A',
+  );
+  const injB1 = readInjections(convB).find((i) => i.content.includes('AGY_A_TO_B_PAYLOAD'))!;
   assert.match(injB1.content, /AGY_A_TO_B_PAYLOAD/);
   assert.match(injB1.content, /briefly quote the incoming message/i);
   const reqIdMatch = /Message ID:\s*([0-9a-f-]{36})/i.exec(injB1.content);
@@ -743,7 +786,7 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
     'AGY B receives F12 offline mail after restart',
   );
 
-  // 7. --session approval works live and expires on peer restart.
+  // 7. All approvals are permanent until deliberately revoked (even if legacy --session flag is passed).
   nodeC = createMcpNode(agentDir, brokerDir, runParentC);
   await nodeC.bootConversation(convC, ls.lsAddress);
 
@@ -757,18 +800,23 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   assert.equal(sessionApprove.parsed.terminationBehavior, 'terminate');
   const sessionApproveMsg = String(sessionApprove.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? '');
   assert.match(sessionApproveMsg, /Approved contact: AGY Peer C/);
-  assert.match(sessionApproveMsg, /session-only/);
+  assert.match(sessionApproveMsg, /remembered across restarts/);
   assert.match(sessionApproveMsg, /topic="temp session check"/);
-  await waitFor(async () => (await nodeA.status()).approvedPeers.includes(convC), 3000, 'AGY A sees session C');
+  await waitFor(async () => (await nodeA.status()).approvedPeers.includes(convC), 3000, 'AGY A sees permanent C');
 
   await nodeC.stop();
   nodeC = createMcpNode(agentDir, brokerDir, runParentC);
   await nodeC.bootConversation(convC, ls.lsAddress);
-  await waitFor(
-    async () => !(await nodeA.status()).approvedPeers.includes(convC),
-    4000,
-    'session-only approval expires after AGY C restart',
-  );
+  assert.equal((await nodeA.status()).approvedPeers.includes(convC), true, 'approval stays permanent across restart');
+  // Deliberately revoke C so step 8 tests unapproved C revocation cleanly.
+  await nodeA.runHook({
+    hookEventName: 'PreInvocation',
+    conversationId: convA,
+    invocationNum: 0,
+    lastUserInput: `/comms-revoke ${convC}`,
+    cwd: repoRoot,
+  });
+  await waitFor(async () => !(await nodeA.status()).approvedPeers.includes(convC), 3000, 'C revoked');
   await nodeC.stop();
   nodeC = null;
 
@@ -886,18 +934,19 @@ test('AGY <-> AGY real-broker /comms-approve, bidirectional comms/ask, restart +
   await nodeA.bootConversation(convA, ls.lsAddress);
   assert.equal((await nodeA.status()).approvedPeers.includes(convB), false);
 
-  // 10. /clear fencing: approving via fenced old convId fails cleanly.
+  // 10. Auto-connect keeps new conversations enabled and allows clean A -> B -> A switching without lockout.
   await nodeA.runHook({ hookEventName: 'SessionStart', conversationId: convCleared, cwd: repoRoot });
-  await waitFor(async () => (await nodeA.status()).conversationId === convCleared, 4000, 'switched to cleared conv');
-  const fencedApprove = await nodeA.runHook({
+  await waitFor(async () => (await nodeA.status()).conversationId === convCleared, 4000, 'switched to new conv');
+  assert.equal((await nodeA.status()).enabled, true, 'autoConnect enables new conversation automatically');
+  const switchBackApprove = await nodeA.runHook({
     hookEventName: 'PreInvocation',
     conversationId: convA,
     invocationNum: 0,
     lastUserInput: `/comms-approve ${convB}`,
     cwd: repoRoot,
   });
-  assert.equal(fencedApprove.parsed.terminationBehavior, 'terminate');
-  assert.match(String(fencedApprove.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''), /E_CONVERSATION_FENCED|fenced/i);
+  assert.equal(switchBackApprove.parsed.terminationBehavior, 'terminate');
+  assert.match(String(switchBackApprove.parsed.injectSteps?.[0]?.errorMessage?.userMessage ?? ''), /Approved contact/);
 });
 
 test('PreInvocation stale lastUserInput wake-loop prevention, antigravity-cli ANSI styling, and Orca/NO_COLOR gating', async (t) => {

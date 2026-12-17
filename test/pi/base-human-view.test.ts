@@ -44,16 +44,15 @@ test('F11: unnamed native session uses short human label rather than full UUID',
 });
 
 test('F11: first-contact choices are short and grant editing never claims to send', () => {
-  assert.deepEqual(CONTACT_CHOICES, [CONTACT_SESSION, CONTACT_REMEMBER, CONTACT_REFUSE]);
-  assert.equal(CONTACT_SESSION, 'Allow this session');
+  assert.deepEqual(CONTACT_CHOICES, [CONTACT_REMEMBER, CONTACT_REFUSE]);
   assert.equal(CONTACT_REMEMBER, 'Allow & remember');
   assert.equal(CONTACT_REFUSE, 'Decline');
-  assert.deepEqual(CONTACT_GRANT_CHOICES, [CONTACT_SESSION, CONTACT_REMEMBER, CONTACT_CANCEL]);
+  assert.deepEqual(CONTACT_GRANT_CHOICES, [CONTACT_REMEMBER, CONTACT_CANCEL]);
   assert.equal(CONTACT_CANCEL, 'Cancel');
   const p = approvalPrompt(peer, 'Reviewer', 'Review changes', 'Need a code review', 'send');
   const title = contactDecisionTitle(p.title, p.message);
-  assert.match(title, /Remember keeps this contact across restarts/);
-  assert.match(title, /Either session can revoke/);
+  assert.match(title, /Approving lasts across restarts/);
+  assert.match(title, /until either session revokes it/);
   const explicit = explicitApprovalTitle(peer, 'Reviewer', 'Review changes');
   assert.match(explicit, /Allow contact with Reviewer/);
   assert.match(explicit, /This command sends nothing/);

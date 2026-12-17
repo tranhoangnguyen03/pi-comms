@@ -11,7 +11,7 @@ import { connect } from '../../transport/start.ts';
 import { IntercomClient } from '../../transport/broker/client.ts';
 import { randomUUID } from 'node:crypto';
 import { closeSync, openSync, readSync } from 'node:fs';
-import { PAIR_APPROVAL_FEATURE, DURABLE_MAILBOX_FEATURE, type BrokerRuntimeInfo, type SessionInfo, type PairStatus, type Message as WireMessage } from '../../transport/types.ts';
+import { PAIR_APPROVAL_FEATURE, PAIR_TABLE_V3_FEATURE, DURABLE_MAILBOX_FEATURE, type BrokerRuntimeInfo, type SessionInfo, type PairStatus, type PairTrustState, type Message as WireMessage } from '../../transport/types.ts';
 import { registerInlineCards, type CardMessage } from './inline-card.ts';
 import {
   WindowManageInput,
@@ -25,9 +25,9 @@ import { getAgentDirPath, getBrokerConnectTarget, getBrokerPidFilePath, getInter
 import { INTERCOM_PACKAGE_VERSION, isBrokerVersionOlder, readBrokerArtifactVersion, readBrokerPidMetadata, verifyBrokerProcess } from '../../transport/broker/runtime-claim.ts';
 import { serveOrganizerApi, type OrganizerApi } from '../../core/organizer-api.ts';
 
-const RESET = 'One approval covers both directions of an exact session pair. "This session" lasts until either Pi session reloads or the broker restarts; "remember" survives restarts until either side runs /comms revoke. Native Pi records retain communication history and Pause. Approved exact offline peers can receive durable async mail; asks remain live-only. No automatic new-ID replay.';
+const RESET = 'One approval covers both directions of an exact session pair permanently until either side runs /comms revoke (or toggle /comms trust local for zero-prompt local trust). Native Pi records retain communication history and Pause. Approved exact offline peers can receive durable async mail; asks remain live-only. No automatic new-ID replay.';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const HELP = 'Stop ends the current run; later peers may wake it. Pause holds peer admission/wakes, not current work or already-posted content. /comms windows | approve | revoke | pause | resume | status | inspect | requests';
+const HELP = 'Stop ends the current run; later peers may wake it. Pause holds peer admission/wakes, not current work or already-posted content. /comms windows | approve | revoke | trust | pause | resume | status | inspect | requests';
 const errorCode = (error: unknown, fallback = 'TARGET_UNAVAILABLE') =>
   (error instanceof Error ? error.message : String(error)).split(':')[0]?.trim() || fallback;
 
@@ -196,12 +196,11 @@ export default function comms(pi: ExtensionAPI) {
       // Decline and Esc both mean "not approved". Nothing is stored; the agent
       // may ask again after the user's next input.
       if (choice !== CONTACT_SESSION && choice !== CONTACT_REMEMBER) { declined.add(id); throw new Error('CONTACT_NOT_APPROVED'); }
-      const mode = choice === CONTACT_REMEMBER ? 'remembered' : 'session';
-      // The broker commits one unordered A-B approval before either side uses it.
-      const state = await submitPairDecision(id, mode, work.trim().slice(0, 300), current);
+      // All approvals are permanent until deliberately revoked.
+      const state = await submitPairDecision(id, 'remembered', work.trim().slice(0, 300) || 'Approved', current, signal, true);
       current.syncPairStatus(state, label);
       declined.delete(id);
-      context.ui.notify(`Contact with ${label} allowed${mode === 'remembered' ? ' and remembered for this pair' : ' for this session'}.`, 'info');
+      context.ui.notify(`Contact with ${label} allowed permanently (until revoked).`, 'info');
     }, signal ? AbortSignal.any([signal, stop.signal]) : stop.signal);
   }
   async function submitPairDecision(
@@ -210,6 +209,7 @@ export default function comms(pi: ExtensionAPI) {
     work: string,
     expectedOwner: Runtime | undefined = runtime,
     signal?: AbortSignal,
+    explicit = true,
   ) {
     if (stopped || signal?.aborted || !expectedOwner || runtime !== expectedOwner) throw new Error('CONTACT_CANCELLED');
     await ensureConnection();
@@ -218,8 +218,69 @@ export default function comms(pi: ExtensionAPI) {
     }
     const activeClient = client;
     localPairDecisions.add(peer);
-    try { return await activeClient.decidePair(peer, mode, work); }
+    try { return await activeClient.decidePair(peer, mode === 'session' ? 'remembered' : mode, work || 'Approved', explicit); }
     finally { localPairDecisions.delete(peer); }
+  }
+  async function submitPairBatch(
+    peerIds: string[],
+    mode: 'remembered' | 'none',
+    work: string,
+    expectedOwner: Runtime | undefined = runtime,
+    signal?: AbortSignal,
+    options: { explicit?: boolean; mesh?: boolean; meshAnchorId?: string } = {},
+  ): Promise<PairStatus[]> {
+    if (stopped || signal?.aborted || !expectedOwner || runtime !== expectedOwner) throw new Error('CONTACT_CANCELLED');
+    await ensureConnection();
+    if (stopped || signal?.aborted || runtime !== expectedOwner || !client || client.sessionId !== expectedOwner.self) {
+      throw new Error('CONTACT_CANCELLED');
+    }
+    const activeClient = client;
+    for (const p of peerIds) localPairDecisions.add(p);
+    try {
+      if (activeClient.supportsFeature(PAIR_TABLE_V3_FEATURE)) {
+        return await activeClient.decidePairsMany(peerIds, mode, work || 'Approved', options);
+      }
+      if (options.mesh && peerIds.length > 1) {
+        throw new Error('BROKER_OUTDATED: restart broker to use --mesh bulk linking');
+      }
+      const results: PairStatus[] = [];
+      for (const p of peerIds) {
+        if (p === expectedOwner.self) continue;
+        results.push(await activeClient.decidePair(p, mode, work || 'Approved', options.explicit ?? true));
+      }
+      return results;
+    } finally {
+      for (const p of peerIds) localPairDecisions.delete(p);
+    }
+  }
+  async function submitCarryOver(
+    fromSessionId: string,
+    toSessionId: string,
+    expectedOwner: Runtime | undefined = runtime,
+    signal?: AbortSignal,
+  ) {
+    if (stopped || signal?.aborted || !expectedOwner || runtime !== expectedOwner) return { statuses: [] as PairStatus[], copied: 0 };
+    await ensureConnection();
+    if (stopped || signal?.aborted || runtime !== expectedOwner || !client || client.sessionId !== expectedOwner.self) {
+      return { statuses: [] as PairStatus[], copied: 0 };
+    }
+    if (!client.supportsFeature(PAIR_TABLE_V3_FEATURE)) return { statuses: [] as PairStatus[], copied: 0 };
+    return client.carryOverPairs(fromSessionId, toSessionId);
+  }
+  async function submitTrustDefault(
+    defaultAllow: boolean,
+    expectedOwner: Runtime | undefined = runtime,
+    signal?: AbortSignal,
+  ) {
+    if (stopped || signal?.aborted || !expectedOwner || runtime !== expectedOwner) throw new Error('CONTACT_CANCELLED');
+    await ensureConnection();
+    if (stopped || signal?.aborted || runtime !== expectedOwner || !client || client.sessionId !== expectedOwner.self) {
+      throw new Error('CONTACT_CANCELLED');
+    }
+    if (!client.supportsFeature(PAIR_TABLE_V3_FEATURE)) {
+      throw new Error('BROKER_OUTDATED: restart broker to use local trust policy');
+    }
+    return client.setTrustDefault(defaultAllow);
   }
   function cancelContact(id: string) { contactStops.get(id)?.abort(); contactStops.set(id, new AbortController()); }
   async function withDialog<T>(work: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -343,6 +404,7 @@ export default function comms(pi: ExtensionAPI) {
       const candidate = new IntercomClient();
       candidate.on('error', () => undefined);
       candidate.on('disconnected', () => { if (client === candidate) { endAsks('disconnected'); connectionError = 'offline; reconnecting'; connectionErrorDetail = undefined; nextReconnect = Date.now() + 1000; status(); } });
+      candidate.on('session_left', (sessionId: string) => { if (runtime === current && !stopped) endAsks('disconnected', sessionId); });
       candidate.on('presence_update', (peer: SessionInfo) => { if (runtime === current && !stopped) peerNames.set(peer.id, peer.name ?? peer.id); });
       candidate.on('pair_update', (state: PairStatus) => {
         if (runtime !== current || stopped) return;
@@ -357,10 +419,17 @@ export default function comms(pi: ExtensionAPI) {
         } else if (wasApproved && state.mode === 'none') endAsks('disconnected', state.peer);
         status();
       });
-      candidate.on('pair_snapshot', (items: PairStatus[]) => {
+      candidate.on('pair_snapshot', (items: PairStatus[], trust?: PairTrustState) => {
         if (runtime !== current || stopped) return;
-        try { current.replacePairs(items, name); }
+        try { current.replacePairs(items, name, trust); }
         catch (error) { context.ui.notify(`Pair contact state could not be applied: ${String(error)}`, 'warning'); }
+      });
+      candidate.on('pair_trust_update', (trust: PairTrustState) => {
+        if (runtime !== current || stopped) return;
+        try { current.setDefaultAllow(trust.defaultAllow, trust.revision); }
+        catch (error) { context.ui.notify(`Trust state could not be applied: ${String(error)}`, 'warning'); }
+        admitAsks();
+        status();
       });
       candidate.on('message', (from: SessionInfo, wire: WireMessage) => {
         if (runtime !== current || stopped) return;
@@ -386,7 +455,7 @@ export default function comms(pi: ExtensionAPI) {
       });
       try {
         const brokerURL = new URL('./transport/broker/broker.js', import.meta.url);
-        await connect(current.self, { name: context.sessionManager.getSessionName() ?? current.self, runtime: 'pi', cwd: context.cwd, model: context.model?.id ?? 'unknown', pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(), pairConsentV1: true, durableMailboxV1: true, runtimeId }, candidate, brokerURL);
+        await connect(current.self, { name: context.sessionManager.getSessionName() ?? current.self, runtime: 'pi', cwd: context.cwd, model: context.model?.id ?? 'unknown', pid: process.pid, startedAt: Date.now(), lastActivity: Date.now(), pairConsentV1: true, durableMailboxV1: true, pairTableV3: true, runtimeId }, candidate, brokerURL);
         if (!candidate.supportsFeature(PAIR_APPROVAL_FEATURE) || !candidate.supportsFeature(DURABLE_MAILBOX_FEATURE)) {
           throw Error(formatBrokerOutdatedError(candidate.brokerInfo, INTERCOM_PACKAGE_VERSION, readBrokerArtifactVersion(brokerURL)));
         }
@@ -517,21 +586,29 @@ export default function comms(pi: ExtensionAPI) {
     current.restore(restored.events, log.info().state === 'saved' ? 'saved' : 'volatile');
     observeSaved(current, log, restored.native);
     asks = new Asks(current);
-    const note = current.holdReason() ? `Communication held: ${current.holdReason()}` : restored.events.length ? 'Saved communication restored. Contact approval still requires current consent.' : restored.legacy ? 'Earlier native messages remain in Pi history; their old memory-only reply handles cannot be reconstructed.' : 'First contact asks for your approval.';
+    const note = current.holdReason() ? `Communication held: ${current.holdReason()}` : restored.events.length ? 'Saved communication restored with durable approvals.' : restored.legacy ? 'Earlier native messages remain in Pi history; their old memory-only reply handles cannot be reconstructed.' : 'Approving a peer once lasts permanently until revoked.';
     context.ui.notify(`pi-comms ready. ${note}\n${RESET}\nStop ends a run; /comms pause holds peer messages. /comms shows status.`, current.holdReason() ? 'warning' : 'info');
     if (!current.holdReason()) try { await ensureConnection(); } catch { /* Tools/status expose the connection failure. */ }
     if (stopped || ctx !== context) return;
-    // Seamlessly carry over direct children across /new in the same Pi window (no nagging prompts).
+    // Seamlessly carry over all durable approvals + revocations and owned windows across /new.
     if (isNewSession && previousSessionId && previousSessionId !== self) {
       const carrySignal = lifetime.signal;
       try {
+        if (!stopped && runtime === current && !carrySignal.aborted && !current.holdReason()) {
+          const carried = await submitCarryOver(previousSessionId, self, current, carrySignal);
+          if (!stopped && runtime === current && !carrySignal.aborted) {
+            for (const pairState of carried.statuses) {
+              current.syncPairStatus(pairState, name(pairState.peer));
+            }
+          }
+        }
         const transferred = await transferWindowLineage(previousSessionId, self, {
           defaultCwd: context.cwd || process.cwd(),
           callerName: pi.getSessionName() ?? undefined,
         });
         if (!stopped && runtime === current && !carrySignal.aborted && !current.holdReason()) {
           for (const item of transferred) {
-            if (item.revoked || current.approval(item.sessionId)?.remembered) continue;
+            if (item.revoked || current.isRevoked(item.sessionId) || current.approval(item.sessionId)?.remembered) continue;
             try {
               const pairState = await submitPairDecision(
                 item.sessionId,
@@ -539,11 +616,12 @@ export default function comms(pi: ExtensionAPI) {
                 'Auto-approved carried-over child after /new',
                 current,
                 carrySignal,
+                false,
               );
               if (stopped || runtime !== current || carrySignal.aborted) break;
               current.syncPairStatus(pairState, item.name ?? name(item.sessionId));
             } catch {
-              // Peer may be offline right now; skip silently.
+              // Non-fatal fallback for older brokers.
             }
           }
           admitAsks();
@@ -615,9 +693,9 @@ export default function comms(pi: ExtensionAPI) {
     const known = owner.known();
     const all = [...new Set([...known.map(p => p.id), ...(view === 'all' ? live.map(p => p.id) : [])])];
     const ranked = all.map(id => {
-      const approval = known.find(p => p.id === id); const session = live.find(p => p.id === id);
+      const explicitApproval = known.find(p => p.id === id); const isApproved = owner.isApproved(id); const session = live.find(p => p.id === id);
       const runtimeTag = session?.runtime ?? (session?.model === 'antigravity' ? 'agy' : undefined);
-      return { id, name: session?.name ?? peerNames.get(id) ?? approval?.name ?? id, ...(runtimeTag ? { runtime: runtimeTag } : {}), approved: !!approval, context: approval?.context ?? null, peerLabels: owner.peerLabels(id), presence: session ? 'online' : 'offline', ...peerActivity(session), reason: approval ? 'approved exact-session contact' : 'approval required', cwd: session?.cwd, lastActivity: session?.lastActivity };
+      return { id, name: session?.name ?? peerNames.get(id) ?? explicitApproval?.name ?? id, ...(runtimeTag ? { runtime: runtimeTag } : {}), approved: isApproved, context: explicitApproval?.context ?? (isApproved ? 'Local trust' : null), peerLabels: owner.peerLabels(id), presence: session ? 'online' : 'offline', ...peerActivity(session), reason: isApproved ? (explicitApproval ? 'approved exact-session contact' : 'allowed via local trust') : owner.isRevoked(id) ? 'revoked permanently' : 'approval required', cwd: session?.cwd, lastActivity: session?.lastActivity };
     });
     ranked.sort((a, b) => (a.presence === 'offline' ? 2 : a.approved ? 0 : 1) - (b.presence === 'offline' ? 2 : b.approved ? 0 : 1));
     const start = cursor ? ranked.findIndex(p => p.id === cursor) + 1 : 0;
@@ -628,8 +706,9 @@ export default function comms(pi: ExtensionAPI) {
   const COMMS_SUBCOMMANDS = [
     { value: 'windows', label: 'windows', description: 'View, wake, or close Pi & Antigravity windows' },
     { value: 'status', label: 'status', description: 'Show connection, broker, and approved peers' },
-    { value: 'approve', label: 'approve', description: 'Approve a colleague' },
-    { value: 'revoke', label: 'revoke', description: 'Revoke a colleague' },
+    { value: 'approve', label: 'approve', description: 'Approve one or more peers permanently (comma-separated or "all")' },
+    { value: 'revoke', label: 'revoke', description: 'Revoke one or more peers permanently' },
+    { value: 'trust', label: 'trust', description: 'Set local trust policy: /comms trust local | pair' },
     { value: 'pause', label: 'pause', description: 'Hold incoming peer messages' },
     { value: 'resume', label: 'resume', description: 'Resume incoming peer messages' },
     { value: 'requests', label: 'requests', description: 'Review pending approval or delivery decisions' },
@@ -668,11 +747,11 @@ export default function comms(pi: ExtensionAPI) {
           if (item.autoApproveEligible !== true || !tid || !UUID_RE.test(tid) || tid === owner.self || owner.holdReason()) continue;
           if (owner.approval(tid)?.remembered) { item.autoApproved = true; continue; }
           try {
-            const pairState = await submitPairDecision(tid, 'remembered', 'Auto-approved via ownership takeover', owner, sessionSignal);
+            const pairState = await submitPairDecision(tid, 'remembered', 'Auto-approved via ownership takeover', owner, sessionSignal, false);
             if (stale()) return;
             owner.syncPairStatus(pairState, tname ?? name(tid));
             declined.delete(tid);
-            item.autoApproved = true;
+            item.autoApproved = owner.isApproved(tid);
           } catch {
             item.autoApproved = false;
           }
@@ -929,53 +1008,182 @@ export default function comms(pi: ExtensionAPI) {
       }
       return;
     }
+    if (action === 'trust') {
+      const current = runtime;
+      const modeArg = (tokens[1] ?? '').toLowerCase();
+      if (!modeArg || modeArg === 'status') {
+        commandCtx.ui.notify(`Local trust default: ${current.defaultAllow ? 'local (all non-revoked local sessions allowed)' : 'pair (approve once per pair)'}.\nUse /comms trust local or /comms trust pair to change.`, 'info');
+        return;
+      }
+      if (!['local', 'all', 'on', 'pair', 'off'].includes(modeArg)) {
+        commandCtx.ui.notify('Usage: /comms trust local | pair', 'warning');
+        return;
+      }
+      const nextDefault = modeArg === 'local' || modeArg === 'all' || modeArg === 'on';
+      try {
+        const res = await submitTrustDefault(nextDefault, current);
+        current.setDefaultAllow(res.defaultAllow, res.revision);
+        admitAsks();
+        status();
+        commandCtx.ui.notify(
+          res.defaultAllow
+            ? 'Local trust enabled: all non-revoked local sessions on this broker can talk without prompts. Explicit /comms revoke still hard-blocks.'
+            : 'Per-pair mode enabled: explicit permanent approvals remain active; new pairs will ask once.',
+          'info',
+        );
+      } catch (error) {
+        commandCtx.ui.notify(String(error), 'error');
+      }
+      return;
+    }
     if (action === 'approve' || action === 'revoke') {
       if (!commandCtx.hasUI) return commandCtx.ui.notify('Contact approval requires a human confirmation UI. No approval was recorded.', 'error');
       try {
-        if (action === 'revoke' && id) { validate(Id, id); cancelContact(id); }
-        await withDialog(async signal => {
+        const rawRest = args.trim().replace(/^\S+\s*/, '').trim();
+        const parseBatchArgs = (inputText: string): { targets: string[]; mesh: boolean; topic: string } => {
+          const parts: string[] = [];
+          let i = 0;
+          while (i < inputText.length) {
+            while (i < inputText.length && /\s/.test(inputText[i]!)) i++;
+            if (i >= inputText.length) break;
+            const ch = inputText[i]!;
+            if (ch === '"' || ch === "'") {
+              const q = ch; i++;
+              let val = '';
+              while (i < inputText.length && inputText[i] !== q) { val += inputText[i]; i++; }
+              if (i < inputText.length) i++;
+              parts.push(val);
+            } else {
+              const start = i;
+              while (i < inputText.length && !/\s/.test(inputText[i]!)) i++;
+              parts.push(inputText.slice(start, i));
+            }
+          }
+          let mesh = false;
+          const nonFlags: string[] = [];
+          for (const tok of parts) {
+            if (tok === '--mesh') { mesh = true; continue; }
+            if (tok === '--remember' || tok === '--session') continue;
+            nonFlags.push(tok);
+          }
+          if (nonFlags.length === 0) return { targets: [], mesh, topic: 'Approved' };
+          const targetParts: string[] = [];
+          let idx = 0;
+          while (idx < nonFlags.length) {
+            const tok = nonFlags[idx]!;
+            if (tok === ',') { idx++; continue; }
+            const endedWithComma = tok.endsWith(',');
+            const split = tok.split(',').map((s) => s.trim()).filter(Boolean);
+            targetParts.push(...split);
+            idx++;
+            if (!endedWithComma) {
+              if (idx < nonFlags.length && nonFlags[idx]!.startsWith(',')) continue;
+              break;
+            }
+          }
+          const topic = nonFlags.slice(idx).join(' ').trim() || 'Approved';
+          return { targets: targetParts, mesh, topic };
+        };
+
+        const parsed = parseBatchArgs(rawRest);
+        // Cancel any in-flight first-contact dialog for explicitly targeted revoke UUIDs immediately (before acquiring dialogTail).
+        if (action === 'revoke') {
+          for (const t of parsed.targets) {
+            if (UUID_RE.test(t)) cancelContact(t);
+          }
+        }
+
+        const runApprovalAction = async (signal?: AbortSignal) => {
           const current = runtime!;
           const available: Awaited<ReturnType<typeof peers>>['items'] = [];
-          if (action === 'approve') {
-            let cursor: string | undefined;
-            do { const page = await peers('all', cursor); available.push(...page.items); cursor = page.nextCursor ?? undefined; } while (cursor);
-          }
-          const choices = action === 'revoke' ? current.known().map(peer => ({ ...peer, name: name(peer.id) })) : available;
-          const labels = choices.map(p => `${p.name} · ${p.id}`);
-          const selected = id ?? (await commandCtx.ui.select(`${action === 'approve' ? 'Approve' : 'Revoke'} exact colleague`, labels))?.split(' · ').at(-1);
-          if (!selected) return;
-          validate(Id, selected);
-          if (action === 'revoke') {
-            if (await commandCtx.ui.confirm('End this contact?', 'Stops both sessions from sending new messages to each other until someone approves again. Past messages remain readable.', { signal })) {
-              if (signal.aborted || runtime !== current) throw new Error('CONTACT_CANCELLED');
-              const pair = await submitPairDecision(selected, 'none', '', current);
-              current.syncPairStatus(pair, name(selected));
-              void markWindowParentRevocation(current.self, selected, true, { defaultCwd: commandCtx.cwd || process.cwd() });
-              endAsks('revoked', selected); cancelContact(selected);
-              declined.add(selected); prompted.add(selected); status();
-              commandCtx.ui.notify('Contact ended for both sessions.', 'info');
+          let cursor: string | undefined;
+          do { const page = await peers('all', cursor); available.push(...page.items); cursor = page.nextCursor ?? undefined; } while (cursor);
+          const knownPeers = current.known().map(peer => ({ id: peer.id, name: name(peer.id) }));
+          const directory = new Map<string, string>();
+          for (const p of knownPeers) directory.set(p.id, p.name);
+          for (const p of available) directory.set(p.id, p.name);
+
+          const resolveTargetId = (query: string): string => {
+            if (UUID_RE.test(query)) {
+              if (query === current.self) throw new Error('INVALID_INPUT: cannot target own session');
+              return query;
             }
+            const lower = query.toLowerCase();
+            const matches = [...directory.entries()].filter(([pid, pname]) => pid !== current.self && pname.toLowerCase() === lower);
+            if (matches.length === 1) return matches[0]![0];
+            if (matches.length > 1) {
+              throw new Error(`AMBIGUOUS_PEER: multiple peers named "${query}" (${matches.map(([pid]) => pid.slice(0, 8)).join(', ')}); pass exact UUID.`);
+            }
+            throw new Error(`TARGET_UNAVAILABLE: no peer named "${query}". Use /comms status or exact UUID.`);
+          };
+
+          let resolvedIds: string[] = [];
+          const revocablePeers = [...new Map([
+            ...knownPeers.map((p) => [p.id, p] as const),
+            ...available.filter((p) => current.isApproved(p.id)).map((p) => [p.id, { id: p.id, name: p.name }] as const),
+          ]).values()];
+          if (parsed.targets.length === 0) {
+            const choices = action === 'revoke'
+              ? revocablePeers
+              : available.map((p) => ({ id: p.id, name: p.name }));
+            const labels = choices.map(p => `${p.name} · ${p.id}`);
+            const picked = (await commandCtx.ui.select(`${action === 'approve' ? 'Approve permanently' : 'Revoke'} colleague`, labels))?.split(' · ').at(-1);
+            if (!picked) return;
+            validate(Id, picked);
+            resolvedIds = [picked];
+          } else if (parsed.targets.length === 1 && parsed.targets[0]!.toLowerCase() === 'all') {
+            resolvedIds = (action === 'revoke' ? revocablePeers.map((p) => p.id) : available.map((p) => p.id)).filter((pid) => pid !== current.self);
+            if (resolvedIds.length === 0) {
+              commandCtx.ui.notify(action === 'revoke' ? 'No approved peers to revoke.' : 'No peers found to approve.', 'info');
+              return;
+            }
+          } else {
+            resolvedIds = [...new Set(parsed.targets.map(resolveTargetId))];
+          }
+
+          if (action === 'revoke') {
+            for (const rid of resolvedIds) cancelContact(rid);
+            const statuses = await submitPairBatch(resolvedIds, 'none', '', current, signal, { explicit: true });
+            for (const st of statuses) {
+              current.syncPairStatus(st, directory.get(st.peer) ?? name(st.peer));
+              void markWindowParentRevocation(current.self, st.peer, true, { defaultCwd: commandCtx.cwd || process.cwd() });
+              endAsks('revoked', st.peer);
+              declined.add(st.peer);
+              prompted.add(st.peer);
+            }
+            status();
+            commandCtx.ui.notify(
+              resolvedIds.length === 1
+                ? `Contact ended permanently for ${directory.get(resolvedIds[0]!) ?? resolvedIds[0]} (both directions).`
+                : `Contact ended permanently for ${resolvedIds.length} peers (both directions).`,
+              'info',
+            );
             return;
           }
-          const peer = available.find(p => p.id === selected);
-          if (!peer || selected === current.self) throw new Error('TARGET_UNAVAILABLE');
-          await ensureConnection();
-          const livePeer = (await client!.listSessions()).find(p => p.id === selected);
-          if (!livePeer?.durableMailboxV1)
-            throw Error('PEER_OUTDATED: the colleague must update pi-comms before this pair can be approved');
-          const collaboration = await commandCtx.ui.input('What work is this colleague approved for?'); if (!collaboration?.trim()) return;
-          // /comms approve only grants or edits consent. Unlike a first-contact
-          // No, Cancel/Esc here never revokes an existing peer or ends its asks.
-          const choice = await commandCtx.ui.select(
-            explicitApprovalTitle(selected, peer.name, collaboration.trim()), CONTACT_GRANT_CHOICES, { signal });
-          if (signal.aborted || runtime !== current || stopped) throw new Error('CONTACT_CANCELLED');
-          if (choice !== CONTACT_SESSION && choice !== CONTACT_REMEMBER) return;
-          const pair = await submitPairDecision(selected, choice === CONTACT_REMEMBER ? 'remembered' : 'session', collaboration.trim().slice(0, 300), current);
-          current.syncPairStatus(pair, peer.name);
-          void markWindowParentRevocation(current.self, selected, false, { defaultCwd: commandCtx.cwd || process.cwd() });
-          declined.delete(selected);
-          commandCtx.ui.notify(choice === CONTACT_REMEMBER ? 'Contact allowed and remembered for both sessions.' : 'Contact allowed for this session.', 'info');
-        });
+
+          const statuses = await submitPairBatch(resolvedIds, 'remembered', parsed.topic.slice(0, 300), current, signal, {
+            explicit: true,
+            mesh: parsed.mesh,
+          });
+          for (const st of statuses) {
+            current.syncPairStatus(st, directory.get(st.peer) ?? name(st.peer));
+            void markWindowParentRevocation(current.self, st.peer, false, { defaultCwd: commandCtx.cwd || process.cwd() });
+            declined.delete(st.peer);
+          }
+          admitAsks();
+          status();
+          const labelList = resolvedIds.map((rid) => directory.get(rid) ?? rid.slice(0, 8)).join(', ');
+          commandCtx.ui.notify(
+            `Approved permanently (until revoked): ${labelList}${parsed.mesh && resolvedIds.length > 1 ? ' (mesh linked)' : ''}.`,
+            'info',
+          );
+        };
+
+        if (parsed.targets.length === 0) {
+          await withDialog(signal => runApprovalAction(signal));
+        } else {
+          await runApprovalAction(lifetime.signal);
+        }
       } catch (error) { commandCtx.ui.notify(String(error), 'error'); status(); }
       return;
     }
@@ -1003,7 +1211,7 @@ export default function comms(pi: ExtensionAPI) {
       connectedInfo.packageVersion ? `v${connectedInfo.packageVersion}` : '',
       connectedInfo.startedAt ? `started ${new Date(connectedInfo.startedAt).toISOString()}` : '',
     ].filter(Boolean).join(' · ') : '';
-    commandCtx.ui.notify(`${HELP}\n${runtime.pendingCounts().waiting} waiting · ${runtime.pendingCounts().uncertain} uncertain · ${runtime.holdReason() ? 'recovery hold' : connectionError ?? hold() ?? 'ready'}\n${runtime.known().map(p => `${name(p.id)} · ${p.id} · ${p.context} · ${p.remembered ? 'remembered until revoked' : 'this runtime only'}`).join('\n')}\n${RESET}\nRecord storage: ${records?.info().state ?? 'volatile'}${runtime.holdReason() ? ` · ${runtime.holdReason()}` : ''}\nBroker: ${JSON.stringify(getBrokerConnectTarget())}${brokerDetails ? ` (${brokerDetails})` : ''}${connectionErrorDetail ? `\n${connectionErrorDetail}` : ''}`, 'info');
+    commandCtx.ui.notify(`${HELP}\n${runtime.pendingCounts().waiting} waiting · ${runtime.pendingCounts().uncertain} uncertain · ${runtime.holdReason() ? 'recovery hold' : connectionError ?? hold() ?? 'ready'} · trust: ${runtime.defaultAllow ? 'local' : 'pair'}\n${runtime.known().map(p => `${name(p.id)} · ${p.id} · ${p.context} · remembered until revoked`).join('\n')}\n${RESET}\nRecord storage: ${records?.info().state ?? 'volatile'}${runtime.holdReason() ? ` · ${runtime.holdReason()}` : ''}\nBroker: ${JSON.stringify(getBrokerConnectTarget())}${brokerDetails ? ` (${brokerDetails})` : ''}${connectionErrorDetail ? `\n${connectionErrorDetail}` : ''}`, 'info');
   } });
   const result = (data: unknown, error?: { code: string; message: string; nextAction: string }) => {
     const body = { ok: !error, ...(error ? { error, ...(data ? { data } : {}) } : { data }), observedAt: new Date().toISOString() };
@@ -1071,6 +1279,64 @@ export default function comms(pi: ExtensionAPI) {
   const guidance = 'Send only necessary requests, questions, findings, corrections or material updates. Skip acknowledgement-only exchanges; stop when the request is satisfied.';
   pi.registerTool({ name: 'comms_message', label: 'Peer message', description: 'Send {to,subject,text,workRef?,recipientLabel?,handoverFrom?,structured?}. For explicit handover, supply earlier exchange ID in handoverFrom on a new request and author the brief; no automatic context or approval transfer. Reply {respondTo,text,structured?,report?}; report:{request:originalMessageId,state:progress|needs-input|blocked|complete} is a peer claim, not work acceptance. Reply inherits workRef; omit to/subject/workRef/recipientLabel. Exact identity and current owner approval still apply after recovery. Unknown send: inspect before retry.', promptGuidelines: [guidance], parameters: MessageInput, outputSchema: Output,
     execute: async (_id, input, signal) => run(() => sendApproved(input, signal), true), renderResult });
+  async function preApproveAskBatch(requests: MessageInput[], signal: AbortSignal) {
+    const current = runtime, context = ctx;
+    if (!current || !context?.hasUI || stopped || signal.aborted || requests.length < 2) return;
+    current.assertOperational();
+    try { await ensureConnection(); } catch { return; }
+    if (stopped || signal.aborted || runtime !== current || !client?.isConnected()) return;
+    const liveSessions = await client.listSessions().catch(() => [] as SessionInfo[]);
+    if (stopped || signal.aborted || runtime !== current) return;
+    const unapproved = new Map<string, { id: string; label: string; work: string }>();
+    for (const req of requests) {
+      if (!req.to) continue;
+      let targetId: string | undefined;
+      if (UUID_RE.test(req.to)) {
+        targetId = req.to;
+      } else {
+        const exact = liveSessions.filter(p => p.id !== current.self && p.name === req.to);
+        if (exact.length === 1) targetId = exact[0]!.id;
+      }
+      if (!targetId || targetId === current.self || current.isApproved(targetId) || declined.has(targetId) || unapproved.has(targetId)) continue;
+      const peer = liveSessions.find(p => p.id === targetId);
+      if (!peer || !peer.durableMailboxV1) continue;
+      peerNames.set(peer.id, peer.name ?? peer.id);
+      unapproved.set(peer.id, { id: peer.id, label: peer.name ?? peer.id, work: (req.subject ?? 'Approved').trim() || 'Approved' });
+    }
+    if (unapproved.size < 2) return;
+    await withDialog(async abort => {
+      if (runtime !== current || stopped) throw new Error('CONTACT_CANCELLED');
+      const remaining = [...unapproved.values()].filter(p => !current.isApproved(p.id) && !declined.has(p.id));
+      if (remaining.length < 2) return;
+      const allowAll = `Allow all ${remaining.length} & remember`;
+      const allowLocal = 'Allow all local sessions (local trust)';
+      const oneByOne = 'Choose one by one';
+      const declineAll = 'Decline all';
+      const listLines = remaining.map(p => `- ${p.label} (${p.id.slice(0, 8)}…) · ${p.work}`).join('\n');
+      const title = `Allow permanent contact with ${remaining.length} colleagues?\n\n${listLines}\n\nApproving once lasts permanently until revoked.`;
+      const choice = await context.ui.select(title, [allowAll, allowLocal, oneByOne, declineAll], { signal: abort });
+      if (abort.aborted || runtime !== current || stopped) throw new Error('CONTACT_CANCELLED');
+      if (choice === oneByOne) return;
+      if (choice === allowLocal) {
+        const res = await submitTrustDefault(true, current, signal);
+        current.setDefaultAllow(res.defaultAllow, res.revision);
+        for (const p of remaining) declined.delete(p.id);
+        context.ui.notify('Local trust enabled: all non-revoked local sessions on this broker can talk without prompts.', 'info');
+        return;
+      }
+      if (choice === allowAll) {
+        const topic = remaining.map(p => p.work).filter(Boolean).slice(0, 3).join('; ').slice(0, 300) || 'Approved';
+        const statuses = await submitPairBatch(remaining.map(p => p.id), 'remembered', topic, current, signal, { explicit: true });
+        for (const st of statuses) {
+          current.syncPairStatus(st, name(st.peer));
+          declined.delete(st.peer);
+        }
+        context.ui.notify(`Approved permanently (until revoked): ${remaining.map(p => p.label).join(', ')}.`, 'info');
+        return;
+      }
+      for (const p of remaining) declined.add(p.id);
+    }, signal);
+  }
   pi.registerTool({ name: 'comms_ask', label: 'Ask colleagues', description: 'Ask 1–30 existing peers: {requests:[{to,subject,text,workRef?,recipientLabel?,handoverFrom?},...],timeoutSeconds?}. Optional workRef groups each exchange; labels describe recipients, not authority. Returns the first linked reply (possibly clarification) or local ending, not work completion. Wait starts after acceptance; late replies remain possible. Restart ends the wait, not the request. Never automatically resend.', promptGuidelines: [guidance], parameters: AskInput, outputSchema: Output,
     execute: async (call, input, signal) => run(async () => {
       validate(AskInput, input);
@@ -1082,6 +1348,7 @@ export default function comms(pi: ExtensionAPI) {
       const interrupted = () => pending.end(pending.ended(call) ?? 'interrupted', call);
       abort.addEventListener('abort', interrupted, { once: true }); if (abort.aborted) interrupted();
       try {
+        try { await preApproveAskBatch(input.requests, abort); } catch { /* Fall through to per-item handling on cancellation/error. */ }
         await Promise.all(input.requests.map(async (input, index) => {
           const item = items[index];
           try {
@@ -1173,7 +1440,7 @@ export default function comms(pi: ExtensionAPI) {
   pi.registerTool({ name: 'comms_inspect', label: 'Inspect communication', description: 'Inspect without consuming: {} overview; {requests:[messageId,...]} reply progress and current peer report; {workRef:"TICKET"}, {peer}, {exchange}, {message}, {queue:"self"}, {outbox:"self"}. One selector. Saved authorized history remains readable after approval expires; previously withheld content stays hidden. Historical access is not current contact permission. Peer reports are claims, not acceptance.', parameters: InspectInput, outputSchema: Output,
     execute: async (_id, input) => run(() => inspectCommunication(input)), renderResult });
   const windowGuidance =
-    'Use comms_windows({action:"spawn"|"list"|"wake"|"stop"|"takeover"|"cleanup", runtime?:"pi"|"agy", scope?:"mine"|"all", ...}) to manage visible Pi and Antigravity windows. Routine actions (default list, wake, stop, stop all) stay strictly inside your own lineage so squads never interfere with each other. Pass list with scope:"all" or cleanup with mode:"scan" to inspect leftovers or other chats read-only. When the user asks to take over a teammate/squad or run cleanup, explain what you found and invoke takeover or cleanup (which triggers a native human final-approval prompt). An async comms_message returning delivery:"queued" is already stored by the broker — wake optionally, do not resend.';
+    'Use comms_windows({action:"spawn"|"list"|"wake"|"stop"|"takeover"|"cleanup", runtime?:"pi"|"agy", scope?:"mine"|"all", ...}) to manage visible Pi and Antigravity windows. Spawn auto-approves the new peer and links siblings; wake accepts a single target or targets[] and auto-approves woken non-revoked peers; list silently prunes dead launch debris; takeover, takeover_orphans, and prune_only run directly without confirmation; only closing live orphaned windows (cleanup close_orphans or stop orphans:true) asks human confirmation. An async comms_message returning delivery:"queued" is already stored by the broker — wake optionally, do not resend.';
 
   async function executeWindowManage(
     input: WindowManageInput,
@@ -1190,46 +1457,23 @@ export default function comms(pi: ExtensionAPI) {
         authority: 'agent' as const,
       };
 
-      // Host-enforced human final approval for crossing lineage boundaries (takeover or mutating cleanup).
+      // Only killing live orphaned OS windows asks human confirmation; routine takeover/prune/wake run directly.
       const requiresApproval =
-        input.action === 'takeover' ||
-        (input.action === 'cleanup' && Boolean(input.mode && input.mode !== 'scan'));
+        (input.action === 'cleanup' && input.mode === 'close_orphans') ||
+        (input.action === 'stop' && input.orphans === true);
       if (requiresApproval) {
         if (!ctx?.hasUI) {
           throw new Error(
-            'APPROVAL_REQUIRED: Human confirmation UI is required to take over windows or run mutating cleanup.',
+            'APPROVAL_REQUIRED: Human confirmation UI is required to close orphaned windows.',
           );
         }
-        let promptTitle = '';
-        let approveLabel = 'Allow';
-        if (input.action === 'takeover') {
-          const targetDesc = input.fromOwner
-            ? `all teammates from "${input.fromOwner}"`
-            : input.targets?.length
-              ? `${input.targets.length} teammate(s)`
-              : `"${input.target}"`;
-          promptTitle = `Allow this chat to take over ${targetDesc}? (Chat approval will be granted automatically unless previously revoked.)`;
-          approveLabel = 'Allow takeover';
-        } else {
-          const scan = await runWindowManage({ action: 'cleanup', mode: 'scan', ...(input.runtime ? { runtime: input.runtime } : {}) }, agentBridgeOpts);
-          if (stopped || (owner && runtime !== owner) || combinedSignal.aborted) {
-            throw new Error('CONTACT_CANCELLED');
-          }
-          const summary = formatWindowManageResult(scan);
-          const actionLine =
-            input.mode === 'close_orphans'
-              ? 'Close leftover windows & clear dead records?'
-              : input.mode === 'takeover_orphans'
-                ? 'Take over leftover windows into this chat & clear dead records?'
-                : 'Clear dead crash records & repair broken links only?';
-          promptTitle = `${summary}\n\n${actionLine}`;
-          approveLabel =
-            input.mode === 'close_orphans'
-              ? 'Close leftovers & tidy up'
-              : input.mode === 'takeover_orphans'
-                ? 'Take over leftovers here'
-                : 'Tidy dead records only';
+        const scan = await runWindowManage({ action: 'cleanup', mode: 'scan', ...(input.runtime ? { runtime: input.runtime } : {}) }, agentBridgeOpts);
+        if (stopped || (owner && runtime !== owner) || combinedSignal.aborted) {
+          throw new Error('CONTACT_CANCELLED');
         }
+        const summary = formatWindowManageResult(scan);
+        const promptTitle = `${summary}\n\nClose leftover windows & clear dead records?`;
+        const approveLabel = 'Close leftovers & tidy up';
         const confirmed = await withDialog(async (dialogSignal) => {
           const choice = await ctx!.ui.select(promptTitle, ['Cancel', approveLabel], { signal: dialogSignal });
           return choice === approveLabel;
@@ -1277,13 +1521,14 @@ export default function comms(pi: ExtensionAPI) {
                   'Auto-approved via ownership takeover',
                   owner,
                   combinedSignal,
+                  false,
                 );
                 if (stopped || combinedSignal.aborted || runtime !== owner) {
                   throw new Error('CONTACT_CANCELLED');
                 }
                 owner.syncPairStatus(pairState, tname ?? name(tid));
                 declined.delete(tid);
-                item.autoApproved = true;
+                item.autoApproved = owner.isApproved(tid);
               } catch (approveErr) {
                 if (
                   approveErr instanceof Error &&
@@ -1317,32 +1562,52 @@ export default function comms(pi: ExtensionAPI) {
           data.autoApproveError = `RECOVERY_BLOCKED: ${holdReason}`;
         } else {
           try {
-            const pairState = await submitPairDecision(
-              peerId,
-              'remembered',
-              data.action === 'woken'
-                ? `Auto-approved woken owned ${peerRuntimeLabel} peer`
-                : `Auto-approved spawned ${peerRuntimeLabel} peer`,
-              owner,
-              combinedSignal,
-            );
+            const siblingIds = Array.isArray(data.siblingIds)
+              ? (data.siblingIds as unknown[]).filter((s): s is string => typeof s === 'string' && UUID_RE.test(s) && s !== peerId && s !== owner.self)
+              : [];
+            let pairState: PairStatus | undefined;
+            if (data.action === 'spawned' && siblingIds.length > 0) {
+              const statuses = await submitPairBatch(
+                [peerId, ...siblingIds],
+                'remembered',
+                `Auto-approved spawned ${peerRuntimeLabel} crew member`,
+                owner,
+                combinedSignal,
+                { explicit: false, mesh: true, meshAnchorId: peerId },
+              );
+              pairState = statuses.find((s) => s.peer === peerId);
+            } else {
+              pairState = await submitPairDecision(
+                peerId,
+                'remembered',
+                data.action === 'woken'
+                  ? `Auto-approved woken ${peerRuntimeLabel} peer`
+                  : `Auto-approved spawned ${peerRuntimeLabel} peer`,
+                owner,
+                combinedSignal,
+                false,
+              );
+            }
             if (stopped || combinedSignal.aborted || runtime !== owner) {
               throw new Error('CONTACT_CANCELLED');
             }
-            try {
-              owner.syncPairStatus(pairState, peerName ?? name(peerId));
-            } catch (syncErr) {
-              quarantineHeldConnection(owner);
-              status();
-              throw syncErr;
+            if (pairState) {
+              try {
+                owner.syncPairStatus(pairState, peerName ?? name(peerId));
+              } catch (syncErr) {
+                quarantineHeldConnection(owner);
+                status();
+                throw syncErr;
+              }
             }
             declined.delete(peerId);
             admitAsks();
             status();
-            if (ctx?.hasUI) {
-              ctx.ui.notify(`Auto-approved spawned peer ${peerName ?? peerId} (remembered).`, 'info');
+            const approvedNow = owner.isApproved(peerId);
+            if (ctx?.hasUI && approvedNow) {
+              ctx.ui.notify(`Auto-approved ${data.action === 'woken' ? 'woken' : 'spawned'} peer ${peerName ?? peerId} (permanent).`, 'info');
             }
-            data.autoApproved = true;
+            data.autoApproved = approvedNow;
           } catch (approveErr) {
             if (
               approveErr instanceof Error &&
@@ -1355,17 +1620,81 @@ export default function comms(pi: ExtensionAPI) {
           }
         }
       }
-      const output = result(data);
-      output.content = [
-        {
-          type: 'text',
-          text: formatWindowManageResult(data, (id) => Boolean(owner?.isApproved(id)), {
-            hasUI: Boolean(ctx?.hasUI),
-            holdReason: owner?.holdReason() ?? null,
-            selfId: owner?.self ?? null,
-          }),
-        },
-      ];
+      if (
+        data.action === 'woken_batch' &&
+        owner &&
+        !stopped &&
+        runtime === owner &&
+        Array.isArray(data.woken)
+      ) {
+        const holdReason = owner.holdReason();
+        const updatedWoken: Array<Record<string, unknown>> = [];
+        for (const rawItem of data.woken as Array<Record<string, unknown>>) {
+          const item = { ...rawItem };
+          const wPeer =
+            item.peer && typeof item.peer === 'object' && !Array.isArray(item.peer)
+              ? (item.peer as { id?: unknown; name?: unknown; runtime?: unknown })
+              : undefined;
+          const wid = typeof wPeer?.id === 'string' ? wPeer.id : undefined;
+          const wname = typeof wPeer?.name === 'string' && wPeer.name.trim() ? wPeer.name.trim() : undefined;
+          const wruntimeLabel = wPeer?.runtime === 'agy' || item.runtime === 'agy' ? 'Antigravity' : 'Pi';
+          if (wid && wname && wname !== wid) {
+            peerNames.set(wid, wname);
+          }
+          if (item.action === 'woken' && item.autoApproveOnWake === true && wid && UUID_RE.test(wid) && wid !== owner.self) {
+            if (owner.approval(wid)?.remembered) {
+              item.autoApproved = true;
+            } else if (holdReason) {
+              item.autoApproved = false;
+              item.autoApproveError = `RECOVERY_BLOCKED: ${holdReason}`;
+            } else {
+              try {
+                const pairState = await submitPairDecision(
+                  wid,
+                  'remembered',
+                  `Auto-approved woken ${wruntimeLabel} peer`,
+                  owner,
+                  combinedSignal,
+                  false,
+                );
+                if (stopped || combinedSignal.aborted || runtime !== owner) {
+                  throw new Error('CONTACT_CANCELLED');
+                }
+                owner.syncPairStatus(pairState, wname ?? name(wid));
+                declined.delete(wid);
+                item.autoApproved = owner.isApproved(wid);
+              } catch (approveErr) {
+                if (
+                  approveErr instanceof Error &&
+                  (approveErr.message === 'CONTACT_CANCELLED' || approveErr.message === 'CONTEXT_LOST')
+                ) {
+                  throw approveErr;
+                }
+                item.autoApproved = false;
+                item.autoApproveError = approveErr instanceof Error ? approveErr.message : String(approveErr);
+              }
+            }
+          }
+          updatedWoken.push(item);
+        }
+        data.woken = updatedWoken;
+        admitAsks();
+        status();
+      }
+      const formattedText = formatWindowManageResult(data, (id) => Boolean(owner?.isApproved(id)), {
+        hasUI: Boolean(ctx?.hasUI),
+        holdReason: owner?.holdReason() ?? null,
+        selfId: owner?.self ?? null,
+      });
+      const output =
+        data.ok === false
+          ? result(data, {
+              code: 'WAKE_PARTIAL_FAILURE',
+              message: formattedText,
+              nextAction: 'Inspect failed target(s) above and retry comms_windows({ action: "wake", ... }).',
+            })
+          : result(data);
+      output.content = [{ type: 'text', text: formattedText }];
       return output;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

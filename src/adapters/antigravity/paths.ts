@@ -118,11 +118,8 @@ export function resolveTempRunDir(
     const base = env.TEMP?.trim() || env.TMP?.trim() || env.TMPDIR?.trim() || tmpdir();
     return join(resolve(base), `pc-agy-${agyPid}`);
   }
-  const base = env.TMPDIR?.trim() || tmpdir();
-  const preferred = join(resolve(base), `pc-agy-${agyPid}`);
-  if (Buffer.byteLength(join(preferred, 'ipc.sock'), 'utf8') < 100) {
-    return preferred;
-  }
+  // Use a stable short per-user directory under /tmp on POSIX so hosts/wrappers
+  // (such as Orca per-run TMPDIR sandboxes) never split hook.js and mcp.js.
   const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'u';
   return join('/tmp', `pc-agy-${uid}-${agyPid}`);
 }

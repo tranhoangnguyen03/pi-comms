@@ -59,12 +59,18 @@ export function isIdleRunState(runState?: string): boolean {
   return runState === 'RUN_STATE_IDLE' || runState === 'CASCADE_RUN_STATUS_IDLE';
 }
 
-export async function getConversationMetadata(creds: LiveCreds): Promise<ConversationMetadata | null> {
+export type ConversationMetadataResult =
+  | { status: 'ok'; meta: ConversationMetadata }
+  | { status: 'not_found' }
+  | { status: 'auth_or_transport_error'; reason: string };
+
+export async function getConversationMetadataResult(creds: LiveCreds): Promise<ConversationMetadataResult> {
   const headers = {
     'Content-Type': 'application/json',
     'Connect-Protocol-Version': '1',
     'x-antigravity-csrf-token': creds.csrfToken,
   };
+  let primaryAuthOrTransportError: string | null = null;
   try {
     const res = await fetch(
       `http://${creds.lsAddress}/product.v1.ConversationService/GetConversation`,
@@ -84,13 +90,22 @@ export async function getConversationMetadata(creds: LiveCreds): Promise<Convers
       const summary = data.state?.summary?.trim();
       const runState = data.state?.runState?.trim();
       return {
-        ...(title ? { title } : {}),
-        ...(summary ? { summary } : {}),
-        ...(runState ? { runState } : {}),
+        status: 'ok',
+        meta: {
+          ...(title ? { title } : {}),
+          ...(summary ? { summary } : {}),
+          ...(runState ? { runState } : {}),
+        },
       };
     }
-  } catch {
-    return null;
+    if (res.status === 401 || res.status === 403) {
+      return { status: 'auth_or_transport_error', reason: `HTTP ${res.status}` };
+    }
+  } catch (err) {
+    return {
+      status: 'auth_or_transport_error',
+      reason: err instanceof Error ? err.message : String(err),
+    };
   }
 
   try {
@@ -103,7 +118,14 @@ export async function getConversationMetadata(creds: LiveCreds): Promise<Convers
         signal: AbortSignal.timeout(2000),
       },
     );
-    if (!fallbackRes.ok) return null;
+    if (fallbackRes.status === 401 || fallbackRes.status === 403) {
+      return { status: 'auth_or_transport_error', reason: `HTTP ${fallbackRes.status}` };
+    }
+    if (!fallbackRes.ok) {
+      return primaryAuthOrTransportError
+        ? { status: 'auth_or_transport_error', reason: primaryAuthOrTransportError }
+        : { status: 'not_found' };
+    }
     const data = (await fallbackRes.json()) as {
       trajectorySummaries?: Record<
         string,
@@ -115,18 +137,56 @@ export async function getConversationMetadata(creds: LiveCreds): Promise<Convers
       >;
     };
     const item = data.trajectorySummaries?.[creds.conversationId];
-    if (!item) return null;
+    if (!item) return { status: 'not_found' };
     const summary = item.summary?.trim();
     const title = item.annotations?.title?.trim() || summary;
     const runState = item.status?.trim();
     return {
-      ...(title ? { title } : {}),
-      ...(summary ? { summary } : {}),
-      ...(runState ? { runState } : {}),
+      status: 'ok',
+      meta: {
+        ...(title ? { title } : {}),
+        ...(summary ? { summary } : {}),
+        ...(runState ? { runState } : {}),
+      },
     };
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      status: 'auth_or_transport_error',
+      reason: err instanceof Error ? err.message : String(err),
+    };
   }
+}
+
+export async function getConversationMetadata(creds: LiveCreds): Promise<ConversationMetadata | null> {
+  const res = await getConversationMetadataResult(creds);
+  return res.status === 'ok' ? res.meta : null;
+}
+
+export type WaitIdleResult = 'idle' | 'busy' | 'auth_or_transport_error' | 'aborted';
+
+export async function waitUntilConversationIdleResult(
+  creds: LiveCreds,
+  shouldAbort: () => boolean,
+  maxWaitMs = 3500,
+): Promise<WaitIdleResult> {
+  const deadline = Date.now() + maxWaitMs;
+  let consecutiveTransportErrors = 0;
+  while (Date.now() < deadline) {
+    if (shouldAbort()) return 'aborted';
+    const res = await getConversationMetadataResult(creds);
+    if (shouldAbort()) return 'aborted';
+    if (res.status === 'ok') {
+      consecutiveTransportErrors = 0;
+      if (isIdleRunState(res.meta.runState)) return 'idle';
+    } else if (res.status === 'auth_or_transport_error') {
+      consecutiveTransportErrors++;
+      if (consecutiveTransportErrors >= 2 || res.reason.startsWith('HTTP 401') || res.reason.startsWith('HTTP 403')) {
+        return 'auth_or_transport_error';
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 120));
+  }
+  return 'busy';
 }
 
 export async function waitUntilConversationIdle(
@@ -134,15 +194,8 @@ export async function waitUntilConversationIdle(
   shouldAbort: () => boolean,
   maxWaitMs = 3500,
 ): Promise<boolean> {
-  const deadline = Date.now() + maxWaitMs;
-  while (Date.now() < deadline) {
-    if (shouldAbort()) return false;
-    const meta = await getConversationMetadata(creds);
-    if (shouldAbort()) return false;
-    if (isIdleRunState(meta?.runState)) return true;
-    await new Promise((resolve) => setTimeout(resolve, 120));
-  }
-  return false;
+  const res = await waitUntilConversationIdleResult(creds, shouldAbort, maxWaitMs);
+  return res === 'idle';
 }
 
 export async function injectAgentMessage(

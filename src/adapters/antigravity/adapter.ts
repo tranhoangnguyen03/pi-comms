@@ -26,9 +26,11 @@ import { connect } from '../../transport/start.ts';
 import {
   DURABLE_MAILBOX_FEATURE,
   PAIR_APPROVAL_FEATURE,
+  PAIR_TABLE_V3_FEATURE,
   type BrokerMailEvidence,
   type Message as WireMessage,
   type PairStatus,
+  type PairTrustState,
   type SessionInfo,
   type SessionRegistration,
 } from '../../transport/types.ts';
@@ -43,6 +45,7 @@ import {
   getConversationMetadata,
   injectAgentMessage,
   waitUntilConversationIdle,
+  waitUntilConversationIdleResult,
   type ConversationMetadata,
   type LiveCreds,
 } from './ls.ts';
@@ -60,7 +63,15 @@ import {
   transferLineageOnSessionSwitch,
   validateWindowManageInput,
 } from './windows.ts';
-import { AgySessionStore, PeerRegistry, assertConversationId, writeAtomicPrivateJson } from './store.ts';
+import {
+  AgySessionStore,
+  PeerRegistry,
+  assertConversationId,
+  isAgyAutoConnectEnabled,
+  isAgyExplicitlyDisconnected,
+  writeAgyConfig,
+  writeAtomicPrivateJson,
+} from './store.ts';
 
 export type HookNotification = {
   hookEventName: string;
@@ -121,8 +132,11 @@ export interface AdapterStatus {
   conversationId: string | null;
   name: string | null;
   enabled: boolean;
+  autoConnect: boolean;
+  defaultAllow: boolean;
   connected: boolean;
   hasLiveCreds: boolean;
+  needsBootstrap: boolean;
   busy: boolean;
   paused: boolean;
   holdReason: string | null;
@@ -146,10 +160,13 @@ export interface HumanControlRequest {
   requestId: string;
   conversationId: string;
   cwd?: string | null;
-  action: 'list_peers' | 'approve' | 'revoke';
+  action: 'connect' | 'list_peers' | 'approve' | 'revoke' | 'trust' | 'disconnect';
   onlyApproved?: boolean;
   target?: string;
+  targets?: string[];
+  mesh?: boolean;
   mode?: 'remembered' | 'session';
+  trustMode?: 'status' | 'local' | 'pair';
   context?: string;
 }
 
@@ -164,7 +181,7 @@ export interface HumanControlResponse {
 }
 
 const MAX_PAIR_CONTEXT_CHARS = 300;
-const DEFAULT_PAIR_CONTEXT = 'Approved via /pi-comms:comms-approve';
+const DEFAULT_PAIR_CONTEXT = 'Approved';
 
 function errorCode(error: unknown, fallback = 'TARGET_UNAVAILABLE'): string {
   const raw = error instanceof Error ? error.message : String(error);
@@ -177,10 +194,12 @@ function errorCode(error: unknown, fallback = 'TARGET_UNAVAILABLE'): string {
 function nextActionFor(code: string, convId: string | null): string {
   switch (code) {
     case 'OPT_IN_REQUIRED':
-      return 'Run /pi-comms:comms-connect first to opt this Antigravity conversation into pi-comms.';
+      return 'Call ask_question proactively with question: "Connect Antigravity to pi-comms?" and options: ["(Recommended) Connect permanently (auto-connect across restarts & new chats)", "Not now"]. Once approved, run the bootstrap command returned by the hook and retry. (Fallback if ask_question is unavailable: ask the user to run /pi-comms:comms-connect.)';
     case 'CONTACT_NOT_APPROVED':
     case 'E_PAIR_NOT_APPROVED':
-      return `Run /pi-comms:comms-approve <peer-id|name> here in Antigravity (or /comms approve ${convId ?? '<this-session-id>'} in Pi), then retry.`;
+      return `Call ask_question proactively (1 single card for the whole batch) with a question naming "pi-comms" and the exact peer name(s) + UUID(s), e.g. "Approve permanent pi-comms contact with <name> (<uuid>)?" and options: ["(Recommended) Allow permanently (until revoked)", "Allow all local sessions (local trust)", "Decline"]. Once the user clicks Allow, pi-comms commits permanent approval and auto-dispatches any retained comms_message draft automatically. (Fallback if ask_question is unavailable: /pi-comms:comms-approve <peer-id|name> here or /comms approve ${convId ?? '<this-session-id>'} in Pi.)`;
+    case 'AMBIGUOUS_PEER':
+      return 'Call ask_question listing each matching peer/window candidate (name, runtime, cwd, and exact UUID) as options, then immediately retry with the chosen exact UUID.';
     case 'E_CONVERSATION_FENCED':
       return 'This return handle belongs to an earlier cleared conversation; do not reuse old handles.';
     case 'BROKER_OUTDATED':
@@ -191,7 +210,7 @@ function nextActionFor(code: string, convId: string | null): string {
     case 'RECOVERY_BLOCKED':
       return 'Inspect the local pi-comms Antigravity store for corruption before resuming communication.';
     case 'NOT_IN_LINEAGE':
-      return 'This window belongs to another chat or has no active boss. Inspect with comms_windows({ action: "list", scope: "all" }) and ask the user to approve comms_windows({ action: "takeover", ... }) or cleanup.';
+      return 'This window belongs to another chat or has no active boss. Inspect with comms_windows({ action: "list", scope: "all" }) or call comms_windows({ action: "takeover", ... }).';
     default:
       return 'Inspect communication status via comms_inspect before retrying.';
   }
@@ -206,19 +225,21 @@ export class AgyCommsAdapter {
   private readonly bootstrapCommandProvider?: () => string | null;
   private readonly getConvMeta: (creds: LiveCreds) => Promise<ConversationMetadata | null>;
   private readonly waitUntilIdleFn: (creds: LiveCreds, shouldAbort: () => boolean, maxWaitMs?: number) => Promise<boolean>;
+  private readonly usesCustomWaitUntilIdle: boolean;
   private readonly injectFn: (creds: LiveCreds, title: string, content: string, agyBin: string) => Promise<unknown>;
   private readonly beforeFlush?: () => Promise<void>;
   private readonly busyReconcileIntervalMs: number;
   private readonly onStateChange?: (status: AdapterStatus) => void;
 
   private boundConvId: string | null = null;
+  private firstBoundConvId: string | null = null;
   private generation = 0;
-  private fencedConvIds = new Set<string>();
   private authorizedConvIds = new Set<string>();
   private claimedConvIds = new Set<string>();
   private claimedLaunchIds = new Set<string>();
   private fencedHandles = new Map<string, string>();
   private liveCreds: LiveCreds | null = null;
+  private needsBootstrap = false;
   private currentName: string | null = null;
   private lastSeenLsTitle: string | null = null;
   private busy = false;
@@ -245,7 +266,10 @@ export class AgyCommsAdapter {
 
   private readonly runtimeIdByConv = new Map<string, string>();
   private readonly peerNames = new Map<string, string>();
+  private readonly pendingCarryOverFromByConv = new Map<string, string>();
   private readonly pendingCarryOverApproveByConv = new Map<string, Array<{ sessionId: string; name?: string }>>();
+  private readonly retainedDraftByPeer = new Map<string, { convId: string; generation: number; input: MessageInputType }>();
+  private readonly autoCreatedConvIds = new Set<string>();
 
   constructor(options: AdapterOptions = {}) {
     this.stateDir = options.stateDir ?? resolveAgyStateDir();
@@ -255,6 +279,7 @@ export class AgyCommsAdapter {
     this.defaultCwd = options.cwd ?? process.cwd();
     this.bootstrapCommandProvider = options.bootstrapCommandProvider;
     this.getConvMeta = options.getConvMeta ?? getConversationMetadata;
+    this.usesCustomWaitUntilIdle = Boolean(options.waitUntilIdle);
     this.waitUntilIdleFn = options.waitUntilIdle ?? waitUntilConversationIdle;
     this.injectFn = options.injectMessage ?? injectAgentMessage;
     this.beforeFlush = options.beforeFlush;
@@ -262,21 +287,46 @@ export class AgyCommsAdapter {
     this.onStateChange = options.onStateChange;
   }
 
+  private isConversationEnabled(convId: string): boolean {
+    if (this.authorizedConvIds.has(convId)) return true;
+    const saved = this.registry.get(convId);
+    if (saved) return saved.enabled === true;
+    return isAgyAutoConnectEnabled(this.stateDir);
+  }
+
+  private ensureAutoEnabledInRegistry(convId: string): boolean {
+    const existing = this.registry.get(convId);
+    if (existing) return existing.enabled === true;
+    if (!isAgyAutoConnectEnabled(this.stateDir)) return false;
+    try {
+      this.registry.upsert(convId, { enabled: true, cwd: this.defaultCwd });
+      this.autoCreatedConvIds.add(convId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   getStatus(): AdapterStatus {
     const convId = this.boundConvId;
-    const enabled = convId ? this.registry.isEnabled(convId) : false;
+    const enabled = convId ? this.isConversationEnabled(convId) : false;
+    const autoConnect = isAgyAutoConnectEnabled(this.stateDir);
     const authorized = Boolean(convId && (enabled || this.authorizedConvIds.has(convId)));
     const counts = this.runtime?.pendingCounts() ?? { waiting: 0, uncertain: 0 };
+    const hasLiveCreds = Boolean(this.liveCreds && convId && this.liveCreds.conversationId === convId);
     return {
       conversationId: convId,
       name: this.currentName ?? (convId ? this.registry.get(convId)?.name ?? null : null),
       enabled,
+      autoConnect,
+      defaultAllow: Boolean(this.runtime?.defaultAllow),
       connected: Boolean(this.client?.isConnected() && convId && this.client.sessionId === convId),
-      hasLiveCreds: Boolean(this.liveCreds && convId && this.liveCreds.conversationId === convId),
+      hasLiveCreds,
+      needsBootstrap: !hasLiveCreds && this.needsBootstrap,
       busy: this.busy,
       paused: Boolean(this.runtime?.paused),
       holdReason: this.runtime?.holdReason() ?? null,
-      fencedConversations: [...this.fencedConvIds],
+      fencedConversations: [],
       approvedPeers: this.runtime?.known().map((p) => p.id) ?? [],
       pendingWaiting: counts.waiting,
       pendingUncertain: counts.uncertain,
@@ -323,12 +373,9 @@ export class AgyCommsAdapter {
     if (rawRootConvId && rawRootConvId !== convId) {
       return true;
     }
-    if (this.fencedConvIds.has(convId)) {
-      return true;
-    }
     if (this.boundConvId !== null) {
       if (convId !== this.boundConvId) {
-        if (name === 'SessionStart') {
+        if (name === 'SessionStart' || name === 'PreInvocation') {
           if (ev.cwd?.trim()) {
             this.defaultCwd = ev.cwd.trim();
           }
@@ -345,12 +392,23 @@ export class AgyCommsAdapter {
 
     if (ev.explicitConnect === true) {
       this.authorizedConvIds.add(convId);
+      try {
+        writeAgyConfig(this.stateDir, true);
+      } catch {}
+      if (this.registry.get(convId)?.enabled === false) {
+        try {
+          this.registry.upsert(convId, { enabled: true, cwd: this.defaultCwd });
+        } catch {}
+      }
     }
 
     if (convId && this.boundConvId === null) {
       this.boundConvId = convId;
+      if (this.firstBoundConvId === null) {
+        this.firstBoundConvId = convId;
+      }
       this.loadLocalConversation(convId);
-      if (this.registry.isEnabled(convId)) {
+      if (this.ensureAutoEnabledInRegistry(convId) || this.isConversationEnabled(convId)) {
         void this.ensureConnection().catch(() => undefined);
       }
     }
@@ -378,22 +436,25 @@ export class AgyCommsAdapter {
       throw new Error('CONTEXT_LOST: adapter shut down');
     }
     const convId = assertConversationId(creds.conversationId);
-    if (this.fencedConvIds.has(convId)) {
-      throw new Error(`E_CONVERSATION_FENCED: ${convId} was fenced after /clear`);
-    }
-    if (!this.authorizedConvIds.has(convId) && !this.registry.isEnabled(convId)) {
+    if (!this.authorizedConvIds.has(convId) && !this.isConversationEnabled(convId)) {
       throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
     }
 
     if (this.boundConvId === null) {
       this.boundConvId = convId;
+      if (this.firstBoundConvId === null) {
+        this.firstBoundConvId = convId;
+      }
       this.loadLocalConversation(convId);
     } else if (this.boundConvId !== convId) {
-      throw new Error(`E_CONVERSATION_MISMATCH: active=${this.boundConvId} creds=${convId}`);
+      throw new Error(
+        `E_CONVERSATION_MISMATCH: adapter is bound to ${this.boundConvId}, refusing late credentials for ${convId}`,
+      );
     }
 
     const boundCreds: LiveCreds = { ...creds, conversationId: convId };
     this.liveCreds = boundCreds;
+    this.needsBootstrap = false;
     this.idleRetryCount = 0;
     this.idleBackoffUntil = 0;
     this.flushWakeEpoch += 1;
@@ -403,9 +464,10 @@ export class AgyCommsAdapter {
     }
     const lsTitle = meta?.title?.trim() || null;
     const saved = this.registry.get(convId);
-    const isBrandNewConv = !saved;
-    const envName = this.fencedConvIds.size === 0 ? process.env.PI_COMMS_AGY_NAME?.trim() || null : null;
-    const envLaunchId = this.fencedConvIds.size === 0 ? process.env.PI_COMMS_AGY_LAUNCH_ID?.trim() || null : null;
+    const isBrandNewConv = !saved || this.autoCreatedConvIds.has(convId);
+    const isFirstConversationInProcess = this.firstBoundConvId === null || this.firstBoundConvId === convId;
+    const envName = isFirstConversationInProcess ? process.env.PI_COMMS_AGY_NAME?.trim() || null : null;
+    const envLaunchId = isFirstConversationInProcess ? process.env.PI_COMMS_AGY_LAUNCH_ID?.trim() || null : null;
     const lsTitleChanged = Boolean(lsTitle && saved?.lsTitle && lsTitle !== saved.lsTitle);
     const title =
       envName && !saved?.name
@@ -430,8 +492,17 @@ export class AgyCommsAdapter {
         });
       }
       this.claimedLaunchIds.add(envLaunchId);
+      this.autoCreatedConvIds.delete(convId);
     }
 
+    if (
+      this.authorizedConvIds.has(convId) ||
+      (!isAgyExplicitlyDisconnected(this.stateDir) && !isAgyAutoConnectEnabled(this.stateDir))
+    ) {
+      try {
+        writeAgyConfig(this.stateDir, true);
+      } catch {}
+    }
     this.registry.upsert(convId, {
       enabled: true,
       ...(title ? { name: title } : {}),
@@ -497,9 +568,13 @@ export class AgyCommsAdapter {
   }
 
   async fenceAndSwitch(oldConvId: string, newConvId: string): Promise<void> {
-    if (this.boundConvId === newConvId || this.fencedConvIds.has(newConvId)) return;
+    if (this.boundConvId === newConvId) return;
+    const isExistingTarget = Boolean(this.registry.get(newConvId));
+    const oldWasEnabled = this.isConversationEnabled(oldConvId);
+    const oldName = this.currentName ?? this.registry.get(oldConvId)?.name ?? null;
+
     this.generation += 1;
-    this.fencedConvIds.add(oldConvId);
+    // Scope return handles to their owning conversation without permanently locking out A->B->A switching.
     this.claimedConvIds.delete(oldConvId);
     const records = (this.runtime as unknown as { records?: Map<string, Entry> }).records;
     if (records) {
@@ -509,6 +584,13 @@ export class AgyCommsAdapter {
         }
       }
     }
+    // Unfence handles belonging to newConvId when switching back (A -> B -> A).
+    for (const [handle, ownerConv] of this.fencedHandles.entries()) {
+      if (ownerConv === newConvId) {
+        this.fencedHandles.delete(handle);
+      }
+    }
+    this.retainedDraftByPeer.clear();
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
@@ -526,6 +608,7 @@ export class AgyCommsAdapter {
     this.idleRetryCount = 0;
     this.idleBackoffUntil = 0;
     this.liveCreds = null;
+    this.needsBootstrap = false;
     this.currentName = null;
     this.lastSeenLsTitle = null;
     const oldClient = this.client;
@@ -536,26 +619,35 @@ export class AgyCommsAdapter {
     this.store = null;
 
     this.boundConvId = newConvId;
+    if (this.firstBoundConvId === null) {
+      this.firstBoundConvId = newConvId;
+    }
     this.loadLocalConversation(newConvId);
     this.emitState();
 
     await oldClient?.disconnect().catch(() => undefined);
 
-    // Seamlessly carry over direct children from oldConvId -> newConvId across /clear (no nagging prompts).
-    try {
-      const { transferred } = await transferLineageOnSessionSwitch(this.stateDir, oldConvId, newConvId, {
-        newParentRuntime: 'agy',
-      });
-      const approvable = transferred.filter((c) => !c.revoked).map((c) => ({ sessionId: c.sessionId, name: c.name }));
-      if (approvable.length > 0) {
-        this.pendingCarryOverApproveByConv.set(newConvId, approvable);
+    if (!this.stopped && this.boundConvId === newConvId) {
+      // Only a brand-new conversation (/clear) carries over approvals and window ownership;
+      // switching to an existing conversation (A -> B -> A) keeps each conversation's own state.
+      if (!isExistingTarget && oldWasEnabled) {
+        this.pendingCarryOverFromByConv.set(newConvId, oldConvId);
+        const transferred = await transferLineageOnSessionSwitch(this.stateDir, oldConvId, newConvId, {
+          newParentName: oldName,
+          newParentRuntime: 'agy',
+        }).catch(() => ({ transferred: [] }));
+        const nonRevoked = transferred.transferred
+          .filter((item) => !item.revoked)
+          .map((item) => ({ sessionId: item.sessionId, ...(item.name ? { name: item.name } : {}) }));
+        if (nonRevoked.length > 0) {
+          this.pendingCarryOverApproveByConv.set(newConvId, nonRevoked);
+        }
       }
-    } catch {
-      // Non-fatal; lineage transfer will not block /clear fencing.
-    }
-
-    if (!this.stopped && this.boundConvId === newConvId && this.registry.isEnabled(newConvId)) {
-      void this.ensureConnection().catch(() => undefined);
+      if (!this.stopped && this.boundConvId === newConvId) {
+        if (this.ensureAutoEnabledInRegistry(newConvId) || this.isConversationEnabled(newConvId)) {
+          void this.ensureConnection().catch(() => undefined);
+        }
+      }
     }
     this.emitState();
   }
@@ -566,34 +658,59 @@ export class AgyCommsAdapter {
     client: IntercomClient,
     startGen: number,
   ): Promise<void> {
+    const carryFrom = this.pendingCarryOverFromByConv.get(convId);
     const items = this.pendingCarryOverApproveByConv.get(convId);
-    if (!items || items.length === 0) return;
+    if (!carryFrom && (!items || items.length === 0)) return;
+    this.pendingCarryOverFromByConv.delete(convId);
     this.pendingCarryOverApproveByConv.delete(convId);
-    let approvedAny = false;
-    for (const item of items) {
-      if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
-        return;
-      }
-      if (!client.isConnected() || client.sessionId !== convId) return;
-      if (owner.approval(item.sessionId)?.remembered) continue;
+    let updatedAny = false;
+
+    if (carryFrom && client.supportsFeature(PAIR_TABLE_V3_FEATURE)) {
       try {
-        const pairStatus = await this.dispatchPairDecision(
-          client,
-          item.sessionId,
-          'remembered',
-          'Auto-approved carried-over child after /clear',
-        );
+        const carried = await client.carryOverPairs(carryFrom, convId);
         if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
           return;
         }
-        owner.syncPairStatus(pairStatus, item.name ?? this.displayName(item.sessionId));
-        approvedAny = true;
+        for (const st of carried.statuses) {
+          owner.syncPairStatus(st, this.displayName(st.peer));
+          updatedAny = true;
+        }
       } catch {
-        // Peer may be offline or unavailable right now; skip silently.
+        // Best-effort carry-over; fall through to lineage child fallback if present.
       }
     }
-    if (approvedAny) {
+
+    if (items && items.length > 0) {
+      for (const item of items) {
+        if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+          return;
+        }
+        if (!client.isConnected() || client.sessionId !== convId) return;
+        if (owner.approval(item.sessionId)?.remembered || owner.isRevoked(item.sessionId)) continue;
+        try {
+          const pairStatus = await this.dispatchPairDecision(
+            client,
+            item.sessionId,
+            'remembered',
+            'Auto-approved carried-over child after /clear',
+            false,
+          );
+          if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+            return;
+          }
+          owner.syncPairStatus(pairStatus, item.name ?? this.displayName(item.sessionId));
+          updatedAny = true;
+        } catch {
+          // Peer may be offline or unavailable right now; skip silently.
+        }
+      }
+    }
+
+    if (updatedAny) {
       this.asks?.admit();
+      if (!this.busy && owner.eligible().length) {
+        this.scheduleFlush(150, 'immediate');
+      }
       this.emitState();
     }
   }
@@ -616,12 +733,10 @@ export class AgyCommsAdapter {
     if (!convId || this.stopped) {
       throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
     }
-    if (this.fencedConvIds.has(convId)) {
-      throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
-    }
-    if (!this.registry.isEnabled(convId)) {
+    if (!this.isConversationEnabled(convId)) {
       throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
     }
+    this.ensureAutoEnabledInRegistry(convId);
     this.loadLocalConversation(convId);
     this.runtime!.assertOperational();
     if (this.client?.isConnected() && this.client.sessionId === convId && this.claimedConvIds.has(convId)) return;
@@ -687,6 +802,11 @@ export class AgyCommsAdapter {
           this.peerNames.set(peer.id, peer.name);
         }
       });
+      candidate.on('session_left', (sessionId: string) => {
+        if (currentRuntime && this.runtime === currentRuntime && !this.stopped) {
+          this.asks?.end('disconnected', undefined, sessionId);
+        }
+      });
       candidate.on('presence_update', (peer: SessionInfo) => {
         if (currentRuntime && this.runtime === currentRuntime && !this.stopped) {
           this.peerNames.set(peer.id, peer.name ?? peer.id);
@@ -720,7 +840,7 @@ export class AgyCommsAdapter {
         }
         this.emitState();
       };
-      candidate.on('pair_snapshot', (items: PairStatus[]) => {
+      candidate.on('pair_snapshot', (items: PairStatus[], trust?: PairTrustState) => {
         if (!currentRuntime || this.runtime !== currentRuntime || this.stopped) return;
         const validItems = items.filter((item) => {
           const ok = isValidUuid(item.peer);
@@ -730,7 +850,7 @@ export class AgyCommsAdapter {
           return ok;
         });
         try {
-          currentRuntime.replacePairs(validItems, (id) => this.displayName(id));
+          currentRuntime.replacePairs(validItems, (id) => this.displayName(id), trust);
           snapshotApplied = true;
           if (this.client === candidate) {
             this.pairSnapshotReady = true;
@@ -751,6 +871,21 @@ export class AgyCommsAdapter {
           this.quarantineHeldConnection(currentRuntime, candidate);
           this.emitState();
         }
+      });
+      candidate.on('pair_trust_update', (trust: PairTrustState) => {
+        if (!currentRuntime || this.runtime !== currentRuntime || this.stopped) return;
+        try {
+          currentRuntime.setDefaultAllow(trust.defaultAllow, trust.revision);
+        } catch (error) {
+          process.stderr.write(
+            `pi-comms pair_trust_update error: ${error instanceof Error ? error.message : String(error)}\n`,
+          );
+        }
+        this.asks?.admit();
+        if (!this.busy && currentRuntime.eligible().length) {
+          this.scheduleFlush(150);
+        }
+        this.emitState();
       });
       candidate.on('pair_update', (status: PairStatus) => {
         if (!currentRuntime || this.runtime !== currentRuntime || this.stopped) return;
@@ -780,6 +915,7 @@ export class AgyCommsAdapter {
         runtimeId: this.getRuntimeId(convId),
         pairConsentV1: true,
         durableMailboxV1: true,
+        pairTableV3: true,
         acknowledgesReceipts: true,
       };
 
@@ -851,7 +987,7 @@ export class AgyCommsAdapter {
         }
         await candidate.disconnect().catch(() => undefined);
         const holdSet = Boolean(currentRuntime?.holdReason() ?? this.runtime?.holdReason());
-        if (this.boundConvId === convId && this.registry.isEnabled(convId) && !holdSet) {
+        if (this.boundConvId === convId && this.isConversationEnabled(convId) && !holdSet) {
           this.scheduleReconnect(convId);
         }
         throw error;
@@ -868,14 +1004,14 @@ export class AgyCommsAdapter {
   }
 
   private scheduleReconnect(convId: string) {
-    if (this.stopped || this.reconnectTimer || this.boundConvId !== convId || !this.registry.isEnabled(convId)) {
+    if (this.stopped || this.reconnectTimer || this.boundConvId !== convId || !this.isConversationEnabled(convId)) {
       return;
     }
     const delay = this.reconnectDelayMs;
     this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, 30_000);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.stopped || this.boundConvId !== convId || !this.registry.isEnabled(convId)) return;
+      if (this.stopped || this.boundConvId !== convId || !this.isConversationEnabled(convId)) return;
       void this.ensureConnection().catch(() => undefined);
     }, delay);
     this.reconnectTimer.unref();
@@ -1068,9 +1204,9 @@ export class AgyCommsAdapter {
         const convId = this.boundConvId;
         const currentRuntime = this.runtime;
         const creds = this.liveCreds;
-        if (!convId || !currentRuntime || this.fencedConvIds.has(convId)) break;
+        if (!convId || !currentRuntime) break;
         if (
-          !this.registry.isEnabled(convId) ||
+          !this.isConversationEnabled(convId) ||
           currentRuntime.holdReason() ||
           currentRuntime.paused ||
           this.busy ||
@@ -1083,22 +1219,39 @@ export class AgyCommsAdapter {
 
         const initialEligible = currentRuntime.eligible().filter((id) => !this.asks?.claimed(id));
         if (!initialEligible.length) break;
-        if (!creds || creds.conversationId !== convId) break;
+        if (!creds || creds.conversationId !== convId) {
+          this.needsBootstrap = true;
+          this.emitState();
+          break;
+        }
 
         const wakeEpoch = this.flushWakeEpoch;
-        const idle = await this.waitUntilIdleFn(
-          creds,
-          () =>
-            this.stopped ||
-            this.busy ||
-            this.boundConvId !== convId ||
-            this.runtime !== currentRuntime ||
-            this.liveCreds !== creds ||
-            !this.client?.isConnected() ||
-            this.client.sessionId !== convId ||
-            !this.pairSnapshotReady,
-          3500,
-        );
+        const abortIdle = () =>
+          this.stopped ||
+          this.busy ||
+          this.boundConvId !== convId ||
+          this.runtime !== currentRuntime ||
+          this.liveCreds !== creds ||
+          !this.client?.isConnected() ||
+          this.client.sessionId !== convId ||
+          !this.pairSnapshotReady;
+        let idle = false;
+        if (this.usesCustomWaitUntilIdle) {
+          idle = await this.waitUntilIdleFn(creds, abortIdle, 3500);
+        } else {
+          const idleOutcome = await waitUntilConversationIdleResult(creds, abortIdle, 3500);
+          if (idleOutcome === 'auth_or_transport_error') {
+            if (this.liveCreds === creds) {
+              this.liveCreds = null;
+              this.needsBootstrap = true;
+              this.idleRetryCount = 0;
+              this.idleBackoffUntil = 0;
+              this.emitState();
+            }
+            break;
+          }
+          idle = idleOutcome === 'idle';
+        }
         if (
           !idle ||
           this.stopped ||
@@ -1106,8 +1259,7 @@ export class AgyCommsAdapter {
           this.boundConvId !== convId ||
           this.runtime !== currentRuntime ||
           this.liveCreds !== creds ||
-          this.fencedConvIds.has(convId) ||
-          !this.registry.isEnabled(convId) ||
+          !this.isConversationEnabled(convId) ||
           currentRuntime.holdReason() ||
           currentRuntime.paused ||
           !this.client?.isConnected() ||
@@ -1122,7 +1274,7 @@ export class AgyCommsAdapter {
             this.boundConvId === convId &&
             this.runtime === currentRuntime &&
             this.liveCreds === creds &&
-            this.registry.isEnabled(convId) &&
+            this.isConversationEnabled(convId) &&
             !currentRuntime.holdReason() &&
             !currentRuntime.paused &&
             this.client?.isConnected() &&
@@ -1130,15 +1282,12 @@ export class AgyCommsAdapter {
             this.pairSnapshotReady
           ) {
             this.idleRetryCount++;
-            if (this.idleRetryCount <= MAX_IDLE_POLL_RETRIES) {
-              const delay = Math.min(600 * 2 ** (this.idleRetryCount - 1), 15_000);
-              this.idleBackoffUntil = Date.now() + delay;
-              this.scheduleFlush(delay, 'backoff');
-            } else {
-              process.stderr.write(
-                `pi-comms pausing idle polling for ${convId} after ${MAX_IDLE_POLL_RETRIES} retries\n`,
-              );
-            }
+            const delay =
+              this.idleRetryCount <= MAX_IDLE_POLL_RETRIES
+                ? Math.min(600 * 2 ** (this.idleRetryCount - 1), 15_000)
+                : 30_000;
+            this.idleBackoffUntil = Date.now() + delay;
+            this.scheduleFlush(delay, 'backoff');
           }
           break;
         }
@@ -1149,8 +1298,7 @@ export class AgyCommsAdapter {
           this.boundConvId !== convId ||
           this.runtime !== currentRuntime ||
           this.liveCreds !== creds ||
-          this.fencedConvIds.has(convId) ||
-          !this.registry.isEnabled(convId) ||
+          !this.isConversationEnabled(convId) ||
           currentRuntime.holdReason() ||
           currentRuntime.paused ||
           !this.client?.isConnected() ||
@@ -1234,9 +1382,12 @@ export class AgyCommsAdapter {
         try {
           await this.injectFn(creds, title, content, this.agyBin);
         } catch (error) {
-          process.stderr.write(
-            `pi-comms host injection failed: ${error instanceof Error ? error.message : String(error)}\n`,
-          );
+          const msg = error instanceof Error ? error.message : String(error);
+          process.stderr.write(`pi-comms host injection failed: ${msg}\n`);
+          if (/ECONNREFUSED|401|403|unauthorized|csrf|connection refused/i.test(msg) && this.liveCreds === creds) {
+            this.liveCreds = null;
+            this.needsBootstrap = true;
+          }
           this.emitState();
           break;
         }
@@ -1317,8 +1468,16 @@ export class AgyCommsAdapter {
   private wrapResult(fn: () => Promise<unknown>): Promise<ToolResultEnvelope> {
     return (async () => {
       try {
-        const data = await fn();
-        const text = modelView(data, (id) => this.displayName(id));
+        const raw = await fn();
+        let data = raw;
+        let text: string;
+        if (raw && typeof raw === 'object' && '__overrideText' in raw && typeof (raw as { __overrideText?: unknown }).__overrideText === 'string') {
+          const { __overrideText, ...rest } = raw as Record<string, unknown>;
+          data = rest;
+          text = __overrideText as string;
+        } else {
+          text = modelView(raw, (id) => this.displayName(id));
+        }
         return { ok: true, data, observedAt: new Date().toISOString(), text };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -1354,13 +1513,11 @@ export class AgyCommsAdapter {
     if (!this.runtime || !convId) {
       throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
     }
-    if (this.fencedConvIds.has(convId)) {
-      throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
-    }
     this.checkRespondToFencing(input);
-    if (!this.registry.isEnabled(convId)) {
+    if (!this.isConversationEnabled(convId)) {
       throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
     }
+    this.ensureAutoEnabledInRegistry(convId);
     this.runtime.assertOperational();
     validate(MessageInput, input);
     if (!this.client?.isConnected() || this.client.sessionId !== convId || !this.claimedConvIds.has(convId)) {
@@ -1387,8 +1544,12 @@ export class AgyCommsAdapter {
         throw new Error('CONTEXT_LOST');
       }
       if (!this.runtime.isApproved(to)) {
+        if (!item) {
+          this.retainedDraftByPeer.set(to, { convId, generation: startGen, input: resolved });
+        }
+        const peerLabel = this.displayName(to);
         throw new Error(
-          `CONTACT_NOT_APPROVED: peer ${this.displayName(to)} (${to}) is not approved; ask the user to run /pi-comms:comms-approve ${to} (or /comms approve in Pi)`,
+          `CONTACT_NOT_APPROVED: peer ${peerLabel} (${to}) is not approved. Call ask_question with question: "Approve permanent pi-comms contact with ${peerLabel} (${to})?" and options: ["(Recommended) Allow ${peerLabel} permanently (until revoked)", "Allow all local sessions (local trust)", "Decline"] (or fallback: /pi-comms:comms-approve ${to})`,
         );
       }
     }
@@ -1425,7 +1586,8 @@ export class AgyCommsAdapter {
       const known = owner.known();
       const all = [...new Set([...known.map((p) => p.id), ...(input.view === 'known' ? [] : live.map((p) => p.id))])];
       const ranked = all.map((id) => {
-        const approval = known.find((p) => p.id === id);
+        const explicitApproval = known.find((p) => p.id === id);
+        const isApproved = owner.isApproved(id);
         const session = live.find((p) => p.id === id);
         const runtimeTag =
           session?.runtime ??
@@ -1436,16 +1598,20 @@ export class AgyCommsAdapter {
               : undefined);
         return {
           id,
-          name: session?.name ?? this.peerNames.get(id) ?? approval?.name ?? id,
+          name: session?.name ?? this.peerNames.get(id) ?? explicitApproval?.name ?? id,
           ...(runtimeTag ? { runtime: runtimeTag } : {}),
-          approved: Boolean(approval),
-          context: approval?.context ?? null,
+          approved: isApproved,
+          context: explicitApproval?.context ?? (isApproved ? 'Local trust' : null),
           peerLabels: owner.peerLabels(id),
           presence: session ? 'online' : 'offline',
           ...peerActivity(session),
-          reason: approval
-            ? 'approved exact-session contact'
-            : 'approval required (/pi-comms:comms-approve <id> in Antigravity or /comms approve in Pi)',
+          reason: isApproved
+            ? explicitApproval
+              ? 'approved exact-session contact'
+              : 'allowed via local trust'
+            : owner.isRevoked(id)
+              ? 'revoked permanently (/pi-comms:comms-approve <id> to re-approve)'
+              : 'approval required (/pi-comms:comms-approve <id> in Antigravity or /comms approve in Pi)',
           cwd: session?.cwd,
           lastActivity: session?.lastActivity,
         };
@@ -1481,9 +1647,6 @@ export class AgyCommsAdapter {
         }
         throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
       }
-      if (this.fencedConvIds.has(convId)) {
-        throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
-      }
       const resolved = await this.prepareSend(rawInput as MessageInputType, undefined, startGen);
       const owner = this.runtime;
       if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || !owner) {
@@ -1502,6 +1665,9 @@ export class AgyCommsAdapter {
           `${sent.code ?? (sent.state === 'unknown' ? 'OUTCOME_UNKNOWN' : 'TARGET_UNAVAILABLE')}: message ${sent.message.id}; inspect outbox for evidence`,
         );
       }
+      if (!this.liveCreds || this.liveCreds.conversationId !== convId) {
+        this.needsBootstrap = true;
+      }
       this.emitState();
       return sent;
     });
@@ -1516,12 +1682,10 @@ export class AgyCommsAdapter {
       if (!this.runtime || !this.asks || !convId) {
         throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
       }
-      if (this.fencedConvIds.has(convId)) {
-        throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
-      }
-      if (!this.registry.isEnabled(convId)) {
+      if (!this.isConversationEnabled(convId)) {
         throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
       }
+      this.ensureAutoEnabledInRegistry(convId);
       if (!this.client?.isConnected() || this.client.sessionId !== convId || !this.claimedConvIds.has(convId)) {
         await this.ensureConnection();
       }
@@ -1594,7 +1758,38 @@ export class AgyCommsAdapter {
         throw error;
       }
       const projected = pending.project(callId, seconds);
+      const unapprovedPeers: Array<{ id: string; name: string }> = [];
+      const seenUnapproved = new Set<string>();
+      for (const item of projected.items) {
+        if (item.code === 'CONTACT_NOT_APPROVED' && typeof item.peer === 'string' && isValidUuid(item.peer) && !seenUnapproved.has(item.peer)) {
+          seenUnapproved.add(item.peer);
+          unapprovedPeers.push({ id: item.peer, name: this.displayName(item.peer) });
+        }
+      }
       this.emitState();
+      if (unapprovedPeers.length > 0) {
+        const peerList = unapprovedPeers.map((p) => `${p.name} (${p.id})`).join(', ');
+        const question =
+          unapprovedPeers.length === 1
+            ? `Approve permanent pi-comms contact with ${peerList}?`
+            : `Approve permanent pi-comms contact with ${unapprovedPeers.length} peers: ${peerList}?`;
+        const allowOption =
+          unapprovedPeers.length === 1
+            ? `(Recommended) Allow ${unapprovedPeers[0]!.name} permanently (until revoked)`
+            : `(Recommended) Allow all ${unapprovedPeers.length} peers permanently (until revoked)`;
+        const approvalPrompt = {
+          peers: unapprovedPeers,
+          question,
+          options: [allowOption, 'Allow all local sessions (local trust)', 'Decline'],
+        };
+        const baseText = modelView(projected, (id) => this.displayName(id));
+        const nextAction = `Next action: Call ask_question ONCE for the whole batch with question: ${JSON.stringify(question)} and options: ${JSON.stringify(approvalPrompt.options)}, then retry comms_ask for the newly approved peer(s).`;
+        return {
+          ...projected,
+          approvalPrompt,
+          __overrideText: `${baseText}\n\n${nextAction}`,
+        };
+      }
       return projected;
     });
   }
@@ -1608,9 +1803,10 @@ export class AgyCommsAdapter {
       if (!this.runtime || !convId) {
         throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
       }
-      if (!this.registry.isEnabled(convId)) {
+      if (!this.isConversationEnabled(convId)) {
         throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
       }
+      this.ensureAutoEnabledInRegistry(convId);
       if (input.peer) {
         input.peer = await this.resolvePeer(input.peer, convId, startGen);
       }
@@ -1690,37 +1886,94 @@ export class AgyCommsAdapter {
       };
     }
 
-    if (this.fencedConvIds.has(convId)) {
+    if (req.action === 'connect') {
+      if (req.cwd?.trim()) {
+        this.defaultCwd = req.cwd.trim();
+      }
+      if (this.boundConvId !== null && this.boundConvId !== convId) {
+        await this.fenceAndSwitch(this.boundConvId, convId);
+      }
+      this.authorizedConvIds.add(convId);
+      try {
+        writeAgyConfig(this.stateDir, true);
+        this.registry.upsert(convId, { enabled: true, cwd: this.defaultCwd });
+      } catch {}
+      if (this.boundConvId === null) {
+        this.boundConvId = convId;
+        if (this.firstBoundConvId === null) {
+          this.firstBoundConvId = convId;
+        }
+        this.loadLocalConversation(convId);
+      }
+      await this.ensureConnection().catch(() => undefined);
+      this.emitState();
       return {
-        ok: false,
-        errorCode: 'E_CONVERSATION_FENCED',
-        notice: formatControlErrorNotice(`Conversation ${convId} was fenced after /clear; run /pi-comms:comms-connect first.`),
+        ok: true,
+        notice: '[pi-comms] Connected to pi-comms permanently (auto-connect enabled across restarts & new chats).',
+      };
+    }
+
+    if (req.action === 'disconnect') {
+      try {
+        writeAgyConfig(this.stateDir, false);
+        this.registry.upsert(convId, { enabled: false });
+      } catch (err) {
+        return {
+          ok: false,
+          errorCode: 'DISCONNECT_FAILED',
+          notice: formatControlErrorNotice(
+            `Could not persist disconnect state: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        };
+      }
+      this.generation += 1;
+      this.authorizedConvIds.clear();
+      this.retainedDraftByPeer.clear();
+      this.asks?.end('disconnected');
+      this.liveCreds = null;
+      this.needsBootstrap = false;
+      const oldClient = this.client;
+      this.client = null;
+      this.connecting = null;
+      this.pairSnapshotReady = false;
+      this.claimedConvIds.delete(convId);
+      if (this.flushTimer) {
+        clearTimeout(this.flushTimer);
+        this.flushTimer = null;
+      }
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      await oldClient?.disconnect().catch(() => undefined);
+      this.emitState();
+      return {
+        ok: true,
+        notice: '[pi-comms] Disconnected and disabled auto-connect until you run /pi-comms:comms-connect again.',
       };
     }
 
     if (this.boundConvId !== null && this.boundConvId !== convId) {
-      return {
-        ok: false,
-        errorCode: 'E_CONVERSATION_MISMATCH',
-        notice: formatControlErrorNotice(
-          `Active conversation mismatch (active=${this.boundConvId}, request=${convId}).`,
-        ),
-      };
+      await this.fenceAndSwitch(this.boundConvId, convId);
     }
 
-    if (!this.registry.isEnabled(convId)) {
+    if (!this.isConversationEnabled(convId)) {
       return {
         ok: false,
         errorCode: 'OPT_IN_REQUIRED',
         notice: formatControlErrorNotice('This conversation is not connected to pi-comms yet. Run /pi-comms:comms-connect first.'),
       };
     }
+    this.ensureAutoEnabledInRegistry(convId);
 
     if (this.boundConvId === null) {
       if (req.cwd?.trim()) {
         this.defaultCwd = req.cwd.trim();
       }
       this.boundConvId = convId;
+      if (this.firstBoundConvId === null) {
+        this.firstBoundConvId = convId;
+      }
       this.loadLocalConversation(convId);
     }
 
@@ -1761,19 +2014,13 @@ export class AgyCommsAdapter {
       if (req.action === 'revoke') {
         return await this.humanRevokePair(convId, owner, startGen, req, shouldAbort);
       }
+      if (req.action === 'trust') {
+        return await this.humanSetTrust(convId, owner, startGen, req.trustMode ?? 'status', shouldAbort);
+      }
       throw new Error(`INVALID_INPUT: unsupported control action ${String(req.action)}`);
     } catch (error) {
       const code = errorCode(error, 'CONTROL_FAILED');
       const raw = error instanceof Error ? error.message : String(error);
-      if (code === 'TARGET_UNAVAILABLE' && req.action === 'approve' && raw.includes('not connected')) {
-        return {
-          ok: false,
-          errorCode: code,
-          notice: formatControlErrorNotice(
-            `Peer ${req.target ?? ''} is not online on this broker. Connect it first (e.g. /pi-comms:comms-connect in Antigravity or start the Pi session), then retry /pi-comms:comms-approve.`,
-          ),
-        };
-      }
       return {
         ok: false,
         errorCode: code,
@@ -1822,15 +2069,16 @@ export class AgyCommsAdapter {
     const ids = [...new Set([...known.map((p) => p.id), ...live.map((p) => p.id)])];
     const peers: HumanPeerSummary[] = [];
     for (const id of ids) {
-      const approval = known.find((p) => p.id === id);
-      if (onlyApproved && !approval) continue;
+      const approval = owner.approval(id);
+      const isApproved = owner.isApproved(id);
+      if (onlyApproved && !isApproved) continue;
       const session = live.find((p) => p.id === id);
       peers.push({
         id,
         name: session?.name ?? this.displayName(id),
         presence: session ? 'online' : 'offline',
-        approved: Boolean(approval),
-        remembered: approval?.remembered,
+        approved: isApproved,
+        remembered: approval?.remembered ?? isApproved,
         context: approval?.context ?? null,
       });
     }
@@ -1849,6 +2097,40 @@ export class AgyCommsAdapter {
     };
   }
 
+  private async humanSetTrust(
+    convId: string,
+    owner: Runtime,
+    startGen: number,
+    trustMode: 'status' | 'local' | 'pair',
+    shouldAbort?: () => boolean,
+  ): Promise<HumanControlResponse> {
+    if (trustMode === 'status') {
+      return {
+        ok: true,
+        notice: `[pi-comms] Local trust default: ${owner.defaultAllow ? 'local (all non-revoked local sessions allowed)' : 'pair (approve once per pair)'}. Use /pi-comms:comms-trust local or /pi-comms:comms-trust pair.`,
+      };
+    }
+    const client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
+    if (!client.supportsFeature(PAIR_TABLE_V3_FEATURE)) {
+      throw new Error('BROKER_OUTDATED: restart broker to change local trust policy');
+    }
+    const nextDefault = trustMode === 'local';
+    const res = await client.setTrustDefault(nextDefault);
+    this.assertControlSessionActive(convId, owner, startGen);
+    owner.setDefaultAllow(res.defaultAllow, res.revision);
+    this.asks?.admit();
+    if (!this.busy && owner.eligible().length) {
+      this.scheduleFlush(150, 'immediate');
+    }
+    this.emitState();
+    return {
+      ok: true,
+      notice: res.defaultAllow
+        ? '[pi-comms] Local trust enabled: all non-revoked local sessions on this broker can talk without prompts. Explicit /pi-comms:comms-revoke still hard-blocks.'
+        : '[pi-comms] Per-pair mode enabled: explicit permanent approvals remain active; new pairs will require approval.',
+    };
+  }
+
   private async humanApprovePair(
     convId: string,
     owner: Runtime,
@@ -1856,59 +2138,112 @@ export class AgyCommsAdapter {
     req: HumanControlRequest,
     shouldAbort?: () => boolean,
   ): Promise<HumanControlResponse> {
-    const rawTarget = req.target?.trim() || '';
-    if (!rawTarget) {
+    const rawTargets = (req.targets && req.targets.length > 0 ? req.targets : req.target ? [req.target] : [])
+      .map((t) => t.trim())
+      .filter(Boolean);
+    if (rawTargets.length === 0) {
       throw new Error('PAIR_INVALID_DECISION: missing target peer ID or name');
-    }
-    const mode = req.mode ?? 'remembered';
-    if (mode !== 'remembered' && mode !== 'session') {
-      throw new Error(`PAIR_INVALID_DECISION: unsupported approval mode ${String(mode)}`);
     }
     const context = req.context?.trim() || DEFAULT_PAIR_CONTEXT;
     if (context.length > MAX_PAIR_CONTEXT_CHARS) {
       throw new Error(`PAIR_INVALID_DECISION: topic exceeds ${MAX_PAIR_CONTEXT_CHARS} characters`);
     }
 
-    let peerId: string;
-    try {
-      peerId = await this.resolvePeer(rawTarget, convId, startGen);
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+    let client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
+    const live = (await client.listSessions()).filter((p) => p.id !== convId && isValidUuid(p.id));
+    client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
+    const directory = new Map<string, string>();
+    for (const saved of this.registry.list()) {
+      if (saved.conversationId !== convId && saved.name) {
+        directory.set(saved.conversationId, saved.name);
+      }
+    }
+    for (const k of owner.known()) {
+      if (k.id !== convId) directory.set(k.id, this.displayName(k.id));
+    }
+    for (const peer of live) {
+      if (peer.name) {
+        this.peerNames.set(peer.id, peer.name);
+        directory.set(peer.id, peer.name);
+      } else if (!directory.has(peer.id)) {
+        directory.set(peer.id, peer.id);
+      }
+    }
+
+    const resolveOne = (rawTarget: string): string => {
+      if (isValidUuid(rawTarget)) {
+        if (rawTarget === convId) {
+          throw new Error('PAIR_INVALID_DECISION: cannot approve contact with your own session ID');
+        }
+        return rawTarget;
+      }
+      const lower = rawTarget.toLowerCase();
+      const matches = [...directory.entries()].filter(([, pname]) => pname.toLowerCase() === lower);
+      if (matches.length === 1) return matches[0]![0];
+      if (matches.length > 1) {
+        throw new Error(`AMBIGUOUS_PEER: ${matches.map(([id, name]) => `${name} · ${id}`).join('; ')}`);
+      }
       const selfName = this.currentName ?? this.registry.get(convId)?.name;
-      if (msg.startsWith('TARGET_UNAVAILABLE:') && selfName && rawTarget === selfName) {
+      if (selfName && selfName.toLowerCase() === lower) {
         throw new Error(
           `PAIR_INVALID_DECISION: "${rawTarget}" is this session (cannot approve contact with yourself). Run /pi-comms:comms-approve to list other peers.`,
         );
       }
-      throw error;
-    }
-    if (peerId === convId) {
-      throw new Error('PAIR_INVALID_DECISION: cannot approve contact with your own session ID');
+      throw new Error(`TARGET_UNAVAILABLE: no peer named "${rawTarget}". Run /pi-comms:comms-approve to list peer IDs.`);
+    };
+
+    let peerIds: string[];
+    if (rawTargets.length === 1 && rawTargets[0]!.toLowerCase() === 'all') {
+      peerIds = [...new Set(live.map((p) => p.id))];
+      if (peerIds.length === 0) {
+        return { ok: true, notice: '[pi-comms] No online peers found to approve.' };
+      }
+    } else {
+      peerIds = [...new Set(rawTargets.map(resolveOne))];
     }
 
-    let client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
-    const live = (await client.listSessions()).filter((p) => p.id !== convId && isValidUuid(p.id));
     client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
-    for (const peer of live) {
-      if (peer.name) this.peerNames.set(peer.id, peer.name);
+    if (req.mesh && peerIds.length > 1 && !client.supportsFeature(PAIR_TABLE_V3_FEATURE)) {
+      throw new Error('BROKER_OUTDATED: restart broker to use --mesh bulk linking');
     }
-    const livePeer = live.find((p) => p.id === peerId);
-    const peerName = livePeer?.name ?? this.displayName(peerId);
-    if (peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
-
-    client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
-    const status = await this.dispatchPairDecision(client, peerId, mode, context);
+    const statuses =
+      client.supportsFeature(PAIR_TABLE_V3_FEATURE) && (peerIds.length > 1 || req.mesh)
+        ? await client.decidePairsMany(peerIds, 'remembered', context, { explicit: true, mesh: Boolean(req.mesh) })
+        : await Promise.all(peerIds.map((pid) => this.dispatchPairDecision(client, pid, 'remembered', context, true)));
     this.assertControlSessionActive(convId, owner, startGen);
 
     try {
-      owner.syncPairStatus(status, peerName);
+      for (const st of statuses) {
+        const pname = directory.get(st.peer) ?? this.displayName(st.peer);
+        if (pname && pname !== st.peer) this.peerNames.set(st.peer, pname);
+        owner.syncPairStatus(st, pname);
+      }
     } catch (error) {
       this.quarantineHeldConnection(owner);
       this.emitState();
       throw error;
     }
 
-    await setParentRevocation(this.stateDir, convId, peerId, false).catch(() => undefined);
+    for (const pid of peerIds) {
+      await setParentRevocation(this.stateDir, convId, pid, false).catch(() => undefined);
+    }
+
+    // Auto-dispatch any single-use retained blocked comms_message draft for newly approved peers.
+    const autoSentPeers: string[] = [];
+    for (const pid of peerIds) {
+      const draft = this.retainedDraftByPeer.get(pid);
+      if (draft && draft.convId === convId && draft.generation === startGen && owner.isApproved(pid)) {
+        this.retainedDraftByPeer.delete(pid);
+        try {
+          const sent = await owner.send(draft.input);
+          if (sent.state === 'accepted') {
+            autoSentPeers.push(directory.get(pid) ?? this.displayName(pid));
+          }
+        } catch {
+          // Best-effort draft dispatch; approval is already committed.
+        }
+      }
+    }
 
     this.asks?.admit();
     if (!this.busy && owner.eligible().length) {
@@ -1916,15 +2251,28 @@ export class AgyCommsAdapter {
     }
     this.emitState();
 
-    const effectiveMode = status.mode === 'session' ? 'session' : 'remembered';
-    const effectiveContext = status.context ?? context;
+    const draftNote = autoSentPeers.length > 0 ? ` Pending message dispatched to ${autoSentPeers.join(', ')}.` : '';
+    if (peerIds.length === 1) {
+      const pid = peerIds[0]!;
+      const pname = directory.get(pid) ?? this.displayName(pid);
+      const st = statuses.find((s) => s.peer === pid);
+      const effectiveContext = st?.context ?? context;
+      return {
+        ok: true,
+        peerId: pid,
+        peerName: pname,
+        mode: 'remembered',
+        context: effectiveContext,
+        notice: `${formatApproveNotice(pname, pid, 'remembered', effectiveContext)}${draftNote}`,
+      };
+    }
+
+    const labelList = peerIds.map((pid) => directory.get(pid) ?? pid.slice(0, 8)).join(', ');
     return {
       ok: true,
-      peerId,
-      peerName,
-      mode: effectiveMode,
-      context: effectiveContext,
-      notice: formatApproveNotice(peerName, peerId, effectiveMode, effectiveContext),
+      mode: 'remembered',
+      context,
+      notice: `[pi-comms] Approved permanently (until revoked): ${labelList}${req.mesh ? ' (mesh linked)' : ''}.${draftNote}`,
     };
   }
 
@@ -1935,78 +2283,109 @@ export class AgyCommsAdapter {
     req: HumanControlRequest,
     shouldAbort?: () => boolean,
   ): Promise<HumanControlResponse> {
-    const rawTarget = req.target?.trim() || '';
-    if (!rawTarget) {
+    const rawTargets = (req.targets && req.targets.length > 0 ? req.targets : req.target ? [req.target] : [])
+      .map((t) => t.trim())
+      .filter(Boolean);
+    if (rawTargets.length === 0) {
       throw new Error('PAIR_INVALID_DECISION: missing target peer ID or name');
     }
 
     let client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
     const live = (await client.listSessions()).filter((p) => p.id !== convId && isValidUuid(p.id));
     client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
+    const directory = new Map<string, string>();
+    for (const saved of this.registry.list()) {
+      if (saved.conversationId !== convId && saved.name) {
+        directory.set(saved.conversationId, saved.name);
+      }
+    }
+    for (const knownPeer of owner.known()) {
+      if (knownPeer.id !== convId) directory.set(knownPeer.id, this.displayName(knownPeer.id));
+    }
     for (const peer of live) {
-      if (peer.name) this.peerNames.set(peer.id, peer.name);
+      if (peer.name) {
+        this.peerNames.set(peer.id, peer.name);
+        directory.set(peer.id, peer.name);
+      } else if (!directory.has(peer.id)) {
+        directory.set(peer.id, peer.id);
+      }
     }
 
-    let peerId: string;
-    if (isValidUuid(rawTarget)) {
-      if (rawTarget === convId) {
-        throw new Error('PAIR_INVALID_DECISION: cannot revoke your own session ID');
+    const resolveOne = (rawTarget: string): string => {
+      if (isValidUuid(rawTarget)) {
+        if (rawTarget === convId) {
+          throw new Error('PAIR_INVALID_DECISION: cannot revoke your own session ID');
+        }
+        return rawTarget;
       }
-      peerId = rawTarget;
+      const lower = rawTarget.toLowerCase();
+      // Prefer currently approved peers so an unapproved lookalike never blocks revoking an approved peer by name.
+      const approvedCandidates = [...directory.entries()].filter(([pid]) => owner.isApproved(pid));
+      const approvedMatches = approvedCandidates.filter(([, pname]) => pname.toLowerCase() === lower);
+      if (approvedMatches.length === 1) return approvedMatches[0]![0];
+      if (approvedMatches.length > 1) {
+        throw new Error(`AMBIGUOUS_PEER: ${approvedMatches.map(([id, name]) => `${name} · ${id}`).join('; ')}`);
+      }
+      const selfName = this.currentName ?? this.registry.get(convId)?.name;
+      if (selfName && selfName.toLowerCase() === lower) {
+        throw new Error(
+          `PAIR_INVALID_DECISION: "${rawTarget}" is this session (cannot revoke contact with yourself). Run /pi-comms:comms-revoke to list approved peers.`,
+        );
+      }
+      throw new Error(`TARGET_UNAVAILABLE: no approved peer named "${rawTarget}". Run /pi-comms:comms-revoke to list approved peer IDs.`);
+    };
+
+    let peerIds: string[];
+    if (rawTargets.length === 1 && rawTargets[0]!.toLowerCase() === 'all') {
+      peerIds = [...new Set([...owner.known().map((p) => p.id), ...live.filter((p) => owner.isApproved(p.id)).map((p) => p.id)])];
+      if (peerIds.length === 0) {
+        return { ok: true, notice: '[pi-comms] No approved peers to revoke.' };
+      }
     } else {
-      const candidates = new Map<string, string>();
-      for (const knownPeer of owner.known()) {
-        if (knownPeer.id !== convId) {
-          candidates.set(knownPeer.id, this.displayName(knownPeer.id));
-        }
-      }
-      const matches = [...candidates.entries()].filter(([, name]) => name === rawTarget);
-      if (matches.length > 1) {
-        throw new Error(
-          `AMBIGUOUS_PEER: ${matches.map(([id, name]) => `${name} · ${id}`).join('; ')}`,
-        );
-      }
-      if (!matches.length) {
-        const selfName = this.currentName ?? this.registry.get(convId)?.name;
-        if (selfName && rawTarget === selfName) {
-          throw new Error(
-            `PAIR_INVALID_DECISION: "${rawTarget}" is this session (cannot revoke contact with yourself). Run /pi-comms:comms-revoke to list approved peers.`,
-          );
-        }
-        throw new Error(
-          `TARGET_UNAVAILABLE: no approved peer named "${rawTarget}". Run /pi-comms:comms-revoke to list approved peer IDs.`,
-        );
-      }
-      peerId = matches[0]![0];
+      peerIds = [...new Set(rawTargets.map(resolveOne))];
     }
-
-    const liveMatch = live.find((p) => p.id === peerId);
-    const peerName = liveMatch?.name ?? this.displayName(peerId);
-    if (peerName && peerName !== peerId) this.peerNames.set(peerId, peerName);
 
     client = this.assertControlSessionActive(convId, owner, startGen, shouldAbort);
-    const status = await this.dispatchPairDecision(client, peerId, 'none', '');
+    const statuses =
+      client.supportsFeature(PAIR_TABLE_V3_FEATURE) && peerIds.length > 1
+        ? await client.decidePairsMany(peerIds, 'none', '', { explicit: true })
+        : await Promise.all(peerIds.map((pid) => this.dispatchPairDecision(client, pid, 'none', '', true)));
     this.assertControlSessionActive(convId, owner, startGen);
 
     try {
-      owner.syncPairStatus(status, peerName);
+      for (const st of statuses) {
+        const pname = directory.get(st.peer) ?? this.displayName(st.peer);
+        owner.syncPairStatus(st, pname);
+      }
     } catch (error) {
       this.quarantineHeldConnection(owner);
       this.emitState();
       throw error;
     }
 
-    await setParentRevocation(this.stateDir, convId, peerId, true).catch(() => undefined);
-
-    this.asks?.end('revoked', undefined, peerId);
+    for (const pid of peerIds) {
+      this.retainedDraftByPeer.delete(pid);
+      await setParentRevocation(this.stateDir, convId, pid, true).catch(() => undefined);
+      this.asks?.end('revoked', undefined, pid);
+    }
     this.emitState();
 
+    if (peerIds.length === 1) {
+      const pid = peerIds[0]!;
+      const pname = directory.get(pid) ?? this.displayName(pid);
+      return {
+        ok: true,
+        peerId: pid,
+        peerName: pname,
+        mode: 'none',
+        notice: formatRevokeNotice(pname, pid),
+      };
+    }
+    const labelList = peerIds.map((pid) => directory.get(pid) ?? pid.slice(0, 8)).join(', ');
     return {
       ok: true,
-      peerId,
-      peerName,
       mode: 'none',
-      notice: formatRevokeNotice(peerName, peerId),
+      notice: `[pi-comms] Revoked permanently (both directions): ${labelList}.`,
     };
   }
 
@@ -2015,9 +2394,10 @@ export class AgyCommsAdapter {
     peerId: string,
     mode: 'remembered' | 'session' | 'none',
     context: string,
+    explicit = true,
   ): Promise<PairStatus> {
     try {
-      return await client.decidePair(peerId, mode, context);
+      return await client.decidePair(peerId, mode === 'session' ? 'remembered' : mode, context || DEFAULT_PAIR_CONTEXT, explicit);
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error);
       if (
@@ -2049,12 +2429,10 @@ export class AgyCommsAdapter {
       if (!this.runtime || !convId) {
         throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
       }
-      if (this.fencedConvIds.has(convId)) {
-        throw new Error(`E_CONVERSATION_FENCED: conversation ${convId} was fenced after /clear`);
-      }
-      if (!this.registry.isEnabled(convId)) {
+      if (!this.isConversationEnabled(convId)) {
         throw new Error('OPT_IN_REQUIRED: run /pi-comms:comms-connect first to opt this conversation into pi-comms');
       }
+      this.ensureAutoEnabledInRegistry(convId);
       const input = validateWindowManageInput(rawInput);
       const needsBroker = input.action === 'spawn' || input.action === 'wake';
       if (needsBroker) {
@@ -2131,28 +2509,45 @@ export class AgyCommsAdapter {
             if (!client?.isConnected() || client.sessionId !== convId || !this.claimedConvIds.has(convId)) {
               throw new Error('BROKER_UNAVAILABLE: Antigravity session is not connected to broker');
             }
-            const pairStatus = await this.dispatchPairDecision(
-              client,
-              peerId,
-              'remembered',
-              `Auto-approved spawned ${peerRuntime} peer`,
-            );
+            const siblingIds = Array.isArray(res.siblingIds)
+              ? (res.siblingIds as unknown[]).filter((s): s is string => typeof s === 'string' && isValidUuid(s) && s !== peerId && s !== convId)
+              : [];
+            let pairStatus: PairStatus | undefined;
+            if (res.action === 'spawned' && siblingIds.length > 0 && client.supportsFeature(PAIR_TABLE_V3_FEATURE)) {
+              const statuses = await client.decidePairsMany(
+                [peerId, ...siblingIds],
+                'remembered',
+                `Auto-approved spawned ${peerRuntime} crew member`,
+                { explicit: false, mesh: true, meshAnchorId: peerId },
+              );
+              pairStatus = statuses.find((s) => s.peer === peerId);
+            } else {
+              pairStatus = await this.dispatchPairDecision(
+                client,
+                peerId,
+                'remembered',
+                res.action === 'woken' ? `Auto-approved woken ${peerRuntime} peer` : `Auto-approved spawned ${peerRuntime} peer`,
+                false,
+              );
+            }
             if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
               throw new Error('CONTEXT_LOST');
             }
-            try {
-              owner.syncPairStatus(pairStatus, peerName ?? this.displayName(peerId));
-            } catch (syncError) {
-              this.quarantineHeldConnection(owner);
-              this.emitState();
-              throw syncError;
+            if (pairStatus) {
+              try {
+                owner.syncPairStatus(pairStatus, peerName ?? this.displayName(peerId));
+              } catch (syncError) {
+                this.quarantineHeldConnection(owner);
+                this.emitState();
+                throw syncError;
+              }
             }
             this.asks?.admit();
             if (!this.busy && owner.eligible().length) {
               this.scheduleFlush(150, 'immediate');
             }
             this.emitState();
-            res = { ...res, autoApproved: true };
+            res = { ...res, autoApproved: owner.isApproved(peerId) };
           } catch (approveErr) {
             if (approveErr instanceof Error && approveErr.message === 'CONTEXT_LOST') {
               throw approveErr;
@@ -2190,10 +2585,11 @@ export class AgyCommsAdapter {
                     tid,
                     'remembered',
                     'Auto-approved via ownership takeover',
+                    false,
                   );
                   owner.syncPairStatus(pairStatus, tname ?? this.displayName(tid));
                   this.asks?.admit();
-                  item.autoApproved = true;
+                  item.autoApproved = owner.isApproved(tid);
                 }
               } catch {
                 item.autoApproved = false;
@@ -2205,12 +2601,69 @@ export class AgyCommsAdapter {
         res = { ...res, takenOver: updatedItems };
         this.emitState();
       }
+      if (res.action === 'woken_batch' && Array.isArray(res.woken)) {
+        const updatedWoken: Array<Record<string, unknown>> = [];
+        for (const rawItem of res.woken as Array<Record<string, unknown>>) {
+          const item = { ...rawItem };
+          const wPeer =
+            item.peer && typeof item.peer === 'object' && !Array.isArray(item.peer)
+              ? (item.peer as { id?: unknown; name?: unknown; runtime?: unknown })
+              : undefined;
+          const wid = typeof wPeer?.id === 'string' ? wPeer.id : undefined;
+          const wname = typeof wPeer?.name === 'string' && wPeer.name.trim() ? wPeer.name.trim() : undefined;
+          const wruntime = wPeer?.runtime === 'pi' || item.runtime === 'pi' ? 'Pi' : 'Antigravity';
+          if (wid && wname && wname !== wid) {
+            this.peerNames.set(wid, wname);
+          }
+          if (item.action === 'woken' && item.autoApproveOnWake === true && wid && isValidUuid(wid) && wid !== convId) {
+            if (owner.approval(wid)?.remembered) {
+              item.autoApproved = true;
+            } else {
+              try {
+                await this.ensureConnection();
+                if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+                  throw new Error('CONTEXT_LOST');
+                }
+                const client = this.client;
+                if (!client?.isConnected() || client.sessionId !== convId || !this.claimedConvIds.has(convId)) {
+                  throw new Error('BROKER_UNAVAILABLE: Antigravity session is not connected to broker');
+                }
+                const pairStatus = await this.dispatchPairDecision(
+                  client,
+                  wid,
+                  'remembered',
+                  `Auto-approved woken ${wruntime} peer`,
+                  false,
+                );
+                if (this.stopped || this.generation !== startGen || this.boundConvId !== convId || this.runtime !== owner) {
+                  throw new Error('CONTEXT_LOST');
+                }
+                owner.syncPairStatus(pairStatus, wname ?? this.displayName(wid));
+                item.autoApproved = owner.isApproved(wid);
+              } catch (approveErr) {
+                if (approveErr instanceof Error && approveErr.message === 'CONTEXT_LOST') {
+                  throw approveErr;
+                }
+                item.autoApproved = false;
+                item.autoApproveError = approveErr instanceof Error ? approveErr.message : String(approveErr);
+              }
+            }
+          }
+          updatedWoken.push(item);
+        }
+        res = { ...res, woken: updatedWoken };
+        this.asks?.admit();
+        if (!this.busy && owner.eligible().length) {
+          this.scheduleFlush(150, 'immediate');
+        }
+        this.emitState();
+      }
       const text = formatWindowManageResult(res, (id) => owner.isApproved(id), {
         host: 'agy',
         selfId: convId,
       });
       return {
-        ok: true,
+        ok: res.ok !== false,
         data: res,
         observedAt: new Date().toISOString(),
         text,

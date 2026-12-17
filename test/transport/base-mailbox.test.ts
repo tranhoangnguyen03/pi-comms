@@ -256,25 +256,28 @@ test('F12 broker auto-upgrade leaves previously acknowledged offline message int
 });
 
 
-test('F12 real broker: session-only approval expires before queued mail is offered to restarted runtime', async () => {
+test('F12 real broker: durable approval delivers queued mail to restarted runtime until explicitly revoked', async () => {
   const aId = randomUUID(), bId = randomUUID(), mid = randomUUID();
   let broker: ChildProcess | undefined, a: InstanceType<typeof IntercomClient> | undefined,
     b: InstanceType<typeof IntercomClient> | undefined;
   try {
     broker = await start(); a = await peer(aId, 'A kept running'); b = await peer(bId, 'B first runtime');
-    await a.decidePair(bId, 'session', 'Review while a peer briefly disconnects');
-    (b as any).socket.destroy(); // same-runtime socket loss is not session expiry
+    await a.decidePair(bId, 'remembered', 'Durable review across restart');
+    (b as any).socket.destroy();
     await waitFor(async () => !(await a!.listSessions()).some(s => s.id === bId), 'B socket drop');
-    assert.equal((await a.listPairs()).find(s => s.peer === bId)?.mode, 'session');
-    assert.equal((await a.sendExact(bId, undefined, { messageId: mid, text: 'must not reach a restarted runtime' }, 'async')).delivery, 'queued');
+    assert.equal((await a.listPairs()).find(s => s.peer === bId)?.mode, 'remembered');
+    assert.equal((await a.sendExact(bId, undefined, { messageId: mid, text: 'reaches restarted runtime' }, 'async')).delivery, 'queued');
     const arrivals: string[] = [];
     b = new IntercomClient(); b.on('error', () => undefined);
-    b.on('message', (_: unknown, msg: { id: string }) => arrivals.push(msg.id));
-    await b.connect(reg('B after restart'), bId); // new runtimeId expires A-B session-only approval
+    b.on('message', (_: unknown, msg: { id: string }) => {
+      arrivals.push(msg.id);
+      b!.sendMessageReceipt({ messageId: msg.id, status: 'receiver_recorded', timestamp: Date.now() });
+    });
+    await b.connect(reg('B after restart'), bId);
     await b.listPairs();
-    await waitFor(async () => (await a!.mailboxEvidence([mid]))[0].state === 'contact_ended',
-      'queued item must reach terminal consent outcome');
-    assert.deepEqual(arrivals, [], 'no mailbox payload reaches a restarted runtime after temporary approval expired');
+    await waitFor(() => arrivals.includes(mid), 'queued item must reach restarted runtime');
+    await waitFor(async () => (await a!.mailboxEvidence([mid]))[0].state === 'receiver_recorded',
+      'queued item must reach receiver_recorded');
   } finally {
     await Promise.all([a,b].filter(Boolean).map(x => x!.disconnect().catch(() => undefined)));
     await stop(broker);

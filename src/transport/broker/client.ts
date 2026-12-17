@@ -79,10 +79,12 @@ function parsePairStatus(input: unknown): PairStatus {
   const v = input as Record<string, unknown>;
   if (typeof v.peer !== "string" || !["session", "remembered", "none"].includes(String(v.mode)) ||
       !Number.isSafeInteger(v.revision) || (v.context !== undefined && typeof v.context !== "string") ||
+      (v.revoked !== undefined && typeof v.revoked !== "boolean") ||
       (v.reason !== undefined && v.reason !== "ended" && v.reason !== "expired"))
     throw Error("Invalid pair status");
   return { peer: v.peer, mode: v.mode as PairStatus["mode"], revision: v.revision as number,
     ...(typeof v.context === "string" ? { context: v.context } : {}),
+    ...(typeof v.revoked === "boolean" ? { revoked: v.revoked } : {}),
     ...(v.reason ? { reason: v.reason as "ended" | "expired" } : {}) };
 }
 
@@ -95,7 +97,12 @@ export class IntercomClient extends EventEmitter {
   private pendingLists = new Map<string, { resolve: (sessions: SessionInfo[]) => void; reject: (e: Error) => void }>();
   private pendingPairLists = new Map<string, { resolve: (items: PairStatus[]) => void; reject: (e: Error) => void }>();
   private pendingPairDecisions = new Map<string, { resolve: (status: PairStatus) => void; reject: (e: Error) => void }>();
+  private pendingPairBatches = new Map<string, { resolve: (statuses: PairStatus[]) => void; reject: (e: Error) => void }>();
+  private pendingPairCarryOvers = new Map<string, { resolve: (result: { statuses: PairStatus[]; copied: number }) => void; reject: (e: Error) => void }>();
+  private pendingPairTrusts = new Map<string, { resolve: (trust: { defaultAllow: boolean; revision: number }) => void; reject: (e: Error) => void }>();
   private pendingMailEvidence = new Map<string, { resolve: (items: BrokerMailEvidence[]) => void; reject: (e: Error) => void }>();
+  private _defaultAllow = false;
+  private _trustRevision = -1;
   private nextSenderSequence = 1;
   private disconnecting = false;
   private disconnectError: Error | null = null;
@@ -115,8 +122,22 @@ export class IntercomClient extends EventEmitter {
     this.pendingPairLists.clear();
     for (const pending of this.pendingPairDecisions.values()) pending.reject(error);
     this.pendingPairDecisions.clear();
+    for (const pending of this.pendingPairBatches.values()) pending.reject(error);
+    this.pendingPairBatches.clear();
+    for (const pending of this.pendingPairCarryOvers.values()) pending.reject(error);
+    this.pendingPairCarryOvers.clear();
+    for (const pending of this.pendingPairTrusts.values()) pending.reject(error);
+    this.pendingPairTrusts.clear();
     for (const pending of this.pendingMailEvidence.values()) pending.reject(error);
     this.pendingMailEvidence.clear();
+  }
+
+  get defaultAllow(): boolean {
+    return this._defaultAllow;
+  }
+
+  get trustRevision(): number {
+    return this._trustRevision;
   }
 
   get sessionId(): string | null {
@@ -425,9 +446,15 @@ export class IntercomClient extends EventEmitter {
         let items: PairStatus[];
         try { items = brokerMessage.items.map(parsePairStatus); }
         catch (error) { pending.reject(toError(error)); break; }
+        const defaultAllow = typeof brokerMessage.defaultAllow === "boolean" ? brokerMessage.defaultAllow : false;
+        const trustRevision = typeof brokerMessage.trustRevision === "number" && Number.isSafeInteger(brokerMessage.trustRevision)
+          ? brokerMessage.trustRevision
+          : Math.max(this._trustRevision, 0);
+        this._defaultAllow = defaultAllow;
+        this._trustRevision = trustRevision;
         // Emit synchronously so listeners apply the snapshot in wire order with
-        // pair_update; a promise continuation could run after a later update.
-        this.emit("pair_snapshot", items);
+        // pair_update and pair_trust_update; a promise continuation could run after a later update.
+        this.emit("pair_snapshot", items, { defaultAllow, revision: trustRevision });
         pending.resolve(items);
         break;
       }
@@ -439,6 +466,55 @@ export class IntercomClient extends EventEmitter {
         if (typeof brokerMessage.error === "string") { pending.reject(Error(brokerMessage.error)); break; }
         try { pending.resolve(parsePairStatus(brokerMessage.status)); }
         catch (error) { pending.reject(toError(error)); }
+        break;
+      }
+      case "pair_batch_result": {
+        const requestId = brokerMessage.requestId;
+        if (typeof requestId !== "string") throw Error("Invalid pair batch response");
+        const pending = this.pendingPairBatches.get(requestId); if (!pending) break;
+        this.pendingPairBatches.delete(requestId);
+        if (typeof brokerMessage.error === "string") { pending.reject(Error(brokerMessage.error)); break; }
+        if (!Array.isArray(brokerMessage.statuses)) { pending.reject(Error("Invalid pair batch statuses")); break; }
+        try { pending.resolve(brokerMessage.statuses.map(parsePairStatus)); }
+        catch (error) { pending.reject(toError(error)); }
+        break;
+      }
+      case "pair_carry_over_result": {
+        const requestId = brokerMessage.requestId;
+        if (typeof requestId !== "string") throw Error("Invalid pair carry-over response");
+        const pending = this.pendingPairCarryOvers.get(requestId); if (!pending) break;
+        this.pendingPairCarryOvers.delete(requestId);
+        if (typeof brokerMessage.error === "string") { pending.reject(Error(brokerMessage.error)); break; }
+        if (!Array.isArray(brokerMessage.statuses) || typeof brokerMessage.copied !== "number") {
+          pending.reject(Error("Invalid pair carry-over payload"));
+          break;
+        }
+        try { pending.resolve({ statuses: brokerMessage.statuses.map(parsePairStatus), copied: brokerMessage.copied }); }
+        catch (error) { pending.reject(toError(error)); }
+        break;
+      }
+      case "pair_trust_result": {
+        const requestId = brokerMessage.requestId;
+        if (typeof requestId !== "string") throw Error("Invalid pair trust response");
+        const pending = this.pendingPairTrusts.get(requestId); if (!pending) break;
+        this.pendingPairTrusts.delete(requestId);
+        if (typeof brokerMessage.error === "string") { pending.reject(Error(brokerMessage.error)); break; }
+        if (typeof brokerMessage.defaultAllow !== "boolean" || typeof brokerMessage.revision !== "number") {
+          pending.reject(Error("Invalid pair trust payload"));
+          break;
+        }
+        this._defaultAllow = brokerMessage.defaultAllow;
+        this._trustRevision = brokerMessage.revision;
+        pending.resolve({ defaultAllow: brokerMessage.defaultAllow, revision: brokerMessage.revision });
+        break;
+      }
+      case "pair_trust_update": {
+        if (typeof brokerMessage.defaultAllow !== "boolean" || typeof brokerMessage.revision !== "number") {
+          throw Error("Invalid pair_trust_update");
+        }
+        this._defaultAllow = brokerMessage.defaultAllow;
+        this._trustRevision = brokerMessage.revision;
+        this.emit("pair_trust_update", { defaultAllow: brokerMessage.defaultAllow, revision: brokerMessage.revision });
         break;
       }
       case "mailbox_evidence_result": {
@@ -753,8 +829,46 @@ export class IntercomClient extends EventEmitter {
     return this.requestPair(id => ({ type: "pair_list", requestId: id }), this.pendingPairLists);
   }
 
-  decidePair(peerId: string, mode: PairMode, context: string): Promise<PairStatus> {
-    return this.requestPair(id => ({ type: "pair_decide", requestId: id, peerId, mode, context }), this.pendingPairDecisions);
+  decidePair(peerId: string, mode: PairMode, context: string, explicit = true): Promise<PairStatus> {
+    return this.requestPair(
+      id => ({ type: "pair_decide", requestId: id, peerId, mode, context, ...(explicit ? {} : { explicit: false }) }),
+      this.pendingPairDecisions,
+    );
+  }
+
+  decidePairsMany(
+    peerIds: string[],
+    mode: PairMode,
+    context = "Approved",
+    options: { explicit?: boolean; mesh?: boolean; meshAnchorId?: string } = {},
+  ): Promise<PairStatus[]> {
+    return this.requestPair(
+      id => ({
+        type: "pair_decide_many",
+        requestId: id,
+        peerIds,
+        mode,
+        context,
+        ...(options.explicit === false ? { explicit: false } : {}),
+        ...(options.mesh ? { mesh: true } : {}),
+        ...(options.meshAnchorId ? { meshAnchorId: options.meshAnchorId } : {}),
+      }),
+      this.pendingPairBatches,
+    );
+  }
+
+  carryOverPairs(fromSessionId: string, toSessionId: string): Promise<{ statuses: PairStatus[]; copied: number }> {
+    return this.requestPair(
+      id => ({ type: "pair_carry_over", requestId: id, fromSessionId, toSessionId }),
+      this.pendingPairCarryOvers,
+    );
+  }
+
+  setTrustDefault(defaultAllow: boolean): Promise<{ defaultAllow: boolean; revision: number }> {
+    return this.requestPair(
+      id => ({ type: "pair_trust_set", requestId: id, defaultAllow }),
+      this.pendingPairTrusts,
+    );
   }
 
   mailboxEvidence(ids: string[]): Promise<BrokerMailEvidence[]> {

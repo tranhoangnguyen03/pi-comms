@@ -204,8 +204,19 @@ function isHumanControlRequest(value: unknown): value is HumanControlRequest {
     rec.kind === 'control_request' &&
     typeof rec.requestId === 'string' &&
     typeof rec.conversationId === 'string' &&
-    (rec.action === 'list_peers' || rec.action === 'approve' || rec.action === 'revoke')
+    (rec.action === 'connect' ||
+      rec.action === 'list_peers' ||
+      rec.action === 'approve' ||
+      rec.action === 'revoke' ||
+      rec.action === 'trust' ||
+      rec.action === 'disconnect')
   );
+}
+
+function isPingRequest(value: unknown): value is { kind: 'ping'; requestId: string } {
+  if (!value || typeof value !== 'object') return false;
+  const rec = value as Record<string, unknown>;
+  return rec.kind === 'ping' && typeof rec.requestId === 'string';
 }
 
 function sendControlSocketResponse(sock: net.Socket, requestId: string, resp: HumanControlResponse): void {
@@ -325,7 +336,40 @@ function setupIpcSocket(): Promise<void> {
         if (!line) continue;
         try {
           const parsed = JSON.parse(line) as unknown;
-          if (isHumanControlRequest(parsed)) {
+          if (isPingRequest(parsed)) {
+            const replyPing = async () => {
+              if (startupReady) {
+                await reconcileHookStateFromDisk().catch(() => undefined);
+              }
+              if (sock.destroyed || !sock.writable) return;
+              try {
+                sock.end(
+                  JSON.stringify({
+                    kind: 'ping_response',
+                    requestId: parsed.requestId,
+                    ok: true,
+                    pid: process.pid,
+                    ...adapter.getStatus(),
+                  }) + '\n',
+                );
+              } catch {}
+            };
+            void enqueueHookTask(replyPing).catch(() => {
+              if (!sock.destroyed && sock.writable) {
+                try {
+                  sock.end(
+                    JSON.stringify({
+                      kind: 'ping_response',
+                      requestId: parsed.requestId,
+                      ok: true,
+                      pid: process.pid,
+                      ...adapter.getStatus(),
+                    }) + '\n',
+                  );
+                } catch {}
+              }
+            });
+          } else if (isHumanControlRequest(parsed)) {
             if (!startupReady) {
               queuedIpcItems.push({ kind: 'control', req: parsed, sock });
             } else {
@@ -442,7 +486,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'comms_windows',
     description:
-      'Open, list, wake, close, take over, or clean up visible Pi and Antigravity windows: {action:"spawn"|"list"|"wake"|"stop"|"takeover"|"cleanup", runtime?:"pi"|"agy", scope?:"mine"|"all", name?, target?, targets?, fromOwner?, mode?:"scan"|"close_orphans"|"takeover_orphans"|"prune_only", all?, cwd?, model?, fresh?, askPermissions?, timeoutSeconds?}. Routine actions (list default, wake, stop, stop all) stay strictly inside your own lineage; pass list with scope:"all" or cleanup with mode:"scan" to inspect leftovers/other owners read-only. Takeover and mutating cleanup trigger a native human final-approval prompt before changing ownership or closing leftovers.',
+      'Open, list, wake, close, take over, or clean up visible Pi and Antigravity windows: {action:"spawn"|"list"|"wake"|"stop"|"takeover"|"cleanup", runtime?:"pi"|"agy", scope?:"mine"|"all", name?, target?, targets?, fromOwner?, mode?:"scan"|"close_orphans"|"takeover_orphans"|"prune_only", all?, orphans?, cwd?, model?, fresh?, askPermissions?, timeoutSeconds?}. Spawn auto-approves the new peer and links siblings; wake accepts single target or targets[] and auto-approves woken non-revoked peers; list auto-prunes dead launch debris; takeover, takeover_orphans, and prune_only run directly without confirmation; only closing live orphaned windows (cleanup close_orphans or stop orphans:true) asks human confirmation.',
     inputSchema: WindowManageInput,
   },
 ];

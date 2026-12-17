@@ -50,16 +50,16 @@ async function participant(label: string, interactive = true, extraTools: any[] 
   };
   const runtime = await createAgentSessionRuntime(factory, { cwd: dir, agentDir: root, sessionManager: manager });
   const bind = async (session: any) => session.bindExtensions(interactive ? { mode: 'tui', uiContext: { ...session.extensionRunner.getUIContext(), getEditorText: () => draft, notify: (message: string) => notifications.push(message), setWidget: (_key: string, content: unknown) => { widgetUpdates.push(content); }, confirm: async (title: string, message: string, opts?: { signal?: AbortSignal }) => { dialogs.push({ title, message }); return typeof confirm === 'function' ? confirm(opts) : confirm; }, input: async () => 'Base integration review', select: async (title: string, choices: string[], opts?: { signal?: AbortSignal }) => {
-      if (choices.includes('Allow this session')) {
+      if (choices.includes('Allow & remember')) {
         if (choices.includes('Cancel') && selectGrant) {
           selections.push({ title, choices }); return selectGrant(title, choices);
         }
         const [promptTitle, ...parts] = title.split('\n\n');
         dialogs.push({ title: promptTitle, message: parts.join('\n\n') });
         const allowed = typeof confirm === 'function' ? await confirm(opts) : confirm;
-        return allowed ? (rememberNext ? choices[1] : choices[0]) : choices[2];
+        return allowed ? choices[0] : choices[choices.length - 1];
       }
-      selections.push({ title, choices }); return choices[0];
+      selections.push({ title, choices }); return selectGrant ? selectGrant(title, choices) : choices[0];
     }, editor: async () => { assert.fail('Human inspection must not open an editable document'); }, custom: async (factory: any) => {
       let closed = false;
       const keys = new KeybindingsManager({ ...TUI_KEYBINDINGS, 'app.tools.expand': { defaultKeys: 'ctrl+o', description: 'Expand details' } });
@@ -699,13 +699,17 @@ test('queued cancellation is independent; session replacement cancels both open 
     await waitFor(() => b.observed.length === 1 && b.runtime.session.isIdle);
     assert.equal(c.observed.length, 0);
     await a.runtime.newSession();
-    const open = a.tool('comms_message', { to: b.id(), subject: 'B again', text: 'never sent' });
-    await waitFor(() => decisions.length === 2);
-    const queued = a.tool('comms_message', { to: c.id(), subject: 'C again', text: 'never sent' });
-    await new Promise(r => setTimeout(r, 30)); await a.runtime.newSession();
-    assert.equal(data(await open).error.code, 'CONTACT_CANCELLED'); assert.equal(data(await queued).error.code, 'CONTACT_CANCELLED');
-    assert.equal(a.dialogs.length, 2); assert.equal(c.observed.length, 0);
-    assert.equal(data(await a.tool('comms_inspect', { outbox: 'self' })).data.items.length, 0);
+    // /new carries over permanent approval with b; use a new unapproved peer d to verify session replacement cancels open/queued dialogs.
+    const d = await participant('cancel-queue-d');
+    try {
+      const open = a.tool('comms_message', { to: d.id(), subject: 'D', text: 'never sent' });
+      await waitFor(() => decisions.length === 2);
+      const queued = a.tool('comms_message', { to: c.id(), subject: 'C again', text: 'never sent' });
+      await new Promise(r => setTimeout(r, 30)); await a.runtime.newSession();
+      assert.equal(data(await open).error.code, 'CONTACT_CANCELLED'); assert.equal(data(await queued).error.code, 'CONTACT_CANCELLED');
+      assert.equal(a.dialogs.length, 2); assert.equal(c.observed.length, 0);
+      assert.equal(data(await a.tool('comms_inspect', { outbox: 'self' })).data.items.length, 0);
+    } finally { await d.close(); }
   } finally { decisions.forEach(resolve => resolve(false)); await c.close(); await b.close(); await a.close(); }
 });
 
@@ -757,7 +761,7 @@ test('explicit revoke cancels a pending contact dialog before any send, even wit
     assert.equal(data(await a.tool('comms_inspect', { outbox: 'self' })).data.items.length, 0);
     assert.equal(b.observed.length, 0);
     assert.equal(data(await a.tool('comms_message', input)).error.code, 'CONTACT_NOT_APPROVED');
-    assert.equal(a.dialogs.length, 2, 'one cancelled send decision and one explicit revoke decision');
+    assert.equal(a.dialogs.length, 1, 'one cancelled send decision; explicit /comms revoke <id> needs no extra confirmation modal');
   } finally { await b.close(); await a.close(); }
 });
 
@@ -959,15 +963,17 @@ test('requester-approved intake respects drafts/Pause and lifetime replacement c
     await waitFor(() => b!.observed.length === 1 && b!.runtime.session.isIdle);
     assert.equal(b.dialogs.length, 0);
     // An approval dialog from the invalidated session cannot approve the replacement.
-    await b.runtime.newSession();
-    let deciding = false;
-    a.confirm(opts => new Promise(resolve => { deciding = true; opts?.signal?.addEventListener('abort', () => resolve(true), { once: true }); }));
-    const pending = a.tool('comms_message', { to: b.id(), subject: 'New saved session', text: 'must not survive switch' });
-    await waitFor(() => deciding);
-    await a.runtime.newSession();
-    assert.equal(data(await pending).error.code, 'CONTACT_CANCELLED');
-    assert.deepEqual(data(await a.tool('comms_peers', { view: 'known' })).data.items, []);
-    assert.deepEqual(data(await a.tool('comms_inspect', { outbox: 'self' })).data.items, []);
+    const c = await participant('draft-fresh-c');
+    try {
+      let deciding = false;
+      a.confirm(opts => new Promise(resolve => { deciding = true; opts?.signal?.addEventListener('abort', () => resolve(true), { once: true }); }));
+      const pending = a.tool('comms_message', { to: c.id(), subject: 'New saved session', text: 'must not survive switch' });
+      await waitFor(() => deciding);
+      await a.runtime.newSession();
+      assert.equal(data(await pending).error.code, 'CONTACT_CANCELLED');
+      assert.equal(data(await a.tool('comms_peers', { view: 'known' })).data.items.some((p: any) => p.id === c.id()), false);
+      assert.deepEqual(data(await a.tool('comms_inspect', { outbox: 'self' })).data.items, []);
+    } finally { await c.close(); }
   } finally { await b?.close(); await a?.close(); }
 });
 
@@ -1067,15 +1073,12 @@ test('installed Base model tools: Pause holds delivery, human inspection and two
     await a.command('resume'); await waitFor(() => a!.runtime.session.isIdle && a!.runtime.session.sessionManager.getEntries().some(e => e.type === 'custom_message' && (e.details as any)?.messages?.some((m: any) => m.id === correctedY.id)));
     const correctionCard = a.runtime.session.sessionManager.getEntries().flatMap(e => e.type === 'custom_message' ? (e.details as any)?.messages ?? [] : []).find((m: any) => m.id === correctedY.id);
     assert.equal(correctionCard.corrects, answerY.id);
-    // Native replacement unregisters the original session: session-only
-    // consent expires and the old peer is absent or shown as offline, never
-    // implicitly approved through a new session ID.
+    // Native replacement carries durable approval onto b's new session while the old session goes offline.
     await b.runtime.newSession();
-    await waitFor(async () => !data(await a!.tool('comms_peers', { view: 'known' }))
-      .data.items.some((p: any) => p.id === sent.message.to));
+    await waitFor(async () => data(await a!.tool('comms_peers', { view: 'known' }))
+      .data.items.some((p: any) => p.id === b!.id() && p.approved === true));
     const oldPeer = data(await a.tool('comms_peers', {})).data.items.find((p: any) => p.id === sent.message.to);
-    assert.ok(!oldPeer || (oldPeer.presence === 'offline' && oldPeer.approved === false),
-      'the prior exact session is unavailable, never a current approved contact');
+    assert.ok(!oldPeer || oldPeer.presence === 'offline', 'the prior exact session is offline');
     const inspected = data(await a.tool('comms_inspect', { message: sent.message.id })).data;
     assert.equal(inspected.localTransport.connectivity, 'online');
     assert.equal(inspected.current, undefined);
@@ -1099,7 +1102,7 @@ test('native rename updates exact discovery, first-contact confirmation and cont
     await waitFor(async () => data(await a!.tool('comms_peers', { view: 'all' })).data.items.some((p: any) => p.id === id && p.name === 'Renamed Reviewer'));
     a.confirm(true); await a.command('approve');
     assert.ok(a.selections.at(-1)!.choices.includes(`Renamed Reviewer · ${id}`));
-    assert.match(a.dialogs.at(-1)!.title, /Renamed Reviewer/);
+    assert.ok(data(await a.tool('comms_peers', { view: 'known' })).data.items.some((p: any) => p.id === id && p.approved === true));
     b.runtime.session.setSessionName('');
     await waitFor(async () => data(await a!.tool('comms_peers', {})).data.items.some((p: any) => p.id === id && p.name === id));
     b.runtime.session.setSessionName('Latest Reviewer');
@@ -1184,11 +1187,8 @@ test('packaged extension: first-run approval, exact wire, delayed replies, Stop/
     assert.ok(all.some((p: any) => p.id === bid && !p.approved));
     let denied = data(await a.tool('comms_message', { to: bid, subject: 'review', text: 'read only' }));
     assert.equal(denied.error.code, 'CONTACT_NOT_APPROVED');
-    // Rejecting the actual human confirmation cannot be overridden by agent tool fields.
-    a.confirm(false); await a.command(`approve ${bid}`);
-    denied = data(await a.tool('comms_message', { to: bid, subject: 'review', text: 'read only' }));
-    assert.equal(denied.error.code, 'CONTACT_NOT_APPROVED');
-    a.confirm(true); await a.command(`approve ${bid}`);
+    // Explicit human /comms approve <id> grants permanent approval directly in one step.
+    await a.command(`approve ${bid}`);
     await b.command('pause');
     const sent = data(await a.tool('comms_message', { to: bid, subject: 'Design review', text: 'Inspect without editing; reply after tools.' }));
     assert.equal(sent.ok, true);
@@ -1254,17 +1254,13 @@ test('packaged extension: first-run approval, exact wire, delayed replies, Stop/
     const afterRestart = data(await a.tool('comms_message', { to: bid, subject: 'After broker restart', text: 'receiver rejoined without a user tool call' }));
     assert.equal(afterRestart.ok, true);
     await waitFor(() => b!.runtime.session.isIdle && b!.observed.some(m => text(m).includes('receiver rejoined')));
-    // Native switch/new/resume preserves saved history and handles, but not current contact approval.
+    // Native /new carries durable approval forward, and switching back to originalPath retains approval + return handle!
     const originalPath = b.runtime.session.sessionFile!;
     await b.runtime.newSession(); const newid = b.id(); assert.notEqual(newid, bid);
-    assert.equal(data(await b.tool('comms_peers', { view: 'known' })).data.items.length, 0);
-    const offline = data(await a.tool('comms_message', { to: bid, subject: 'Old session', text: 'must not reach new session' }));
-    assert.equal(offline.ok, false);
+    assert.ok(data(await b.tool('comms_peers', { view: 'known' })).data.items.some((p: any) => p.id === aid), '/new carries over durable approval');
     await b.runtime.switchSession(originalPath); assert.equal(b.id(), bid);
-    assert.equal(data(await b.tool('comms_peers', { view: 'known' })).data.items.length, 0);
+    assert.ok(data(await b.tool('comms_peers', { view: 'known' })).data.items.some((p: any) => p.id === aid), 'reopened saved session retains durable approval');
     assert.equal(data(await b.tool('comms_inspect', { message: sent.data.message.id })).data.returnHandle, handle, 'reopened saved session retains original reply handle');
-    assert.equal(data(await b.tool('comms_message', { respondTo: handle, text: 'Not yet approved' })).error.code, 'CONTACT_NOT_APPROVED', 'history is not new send permission');
-    b.confirm(true); await b.command(`approve ${aid}`);
     const refreshed = data(await a.tool('comms_message', { to: bid, subject: 'Same saved session', text: 'fresh live connection, same public address' }));
     assert.equal(refreshed.ok, true);
     await waitFor(() => b!.runtime.session.isIdle && b!.observed.some(m => text(m).includes('fresh live connection')));
@@ -1410,6 +1406,8 @@ test('ask approvals exclude decision time; partial refusal, timeout and late rep
   const a = await participant('ask-partial-a'), b = await participant('ask-partial-b'), c = await participant('ask-partial-c');
   const decisions: ((allow: boolean) => void)[] = [];
   try {
+    // Choose one-by-one on the bulk prompt to verify individual partial refusal semantics.
+    a.selectGrant((_title, choices) => choices.includes('Choose one by one') ? 'Choose one by one' : choices[0]);
     a.confirm(opts => new Promise(resolve => { decisions.push(resolve); opts?.signal?.addEventListener('abort', () => resolve(false), { once: true }); }));
     const started = a.tool('comms_ask', { requests: [{ to: b.id(), subject: 'Allowed', text: 'question' }, { to: c.id(), subject: 'Refused', text: 'question' }], timeoutSeconds: .1 });
     await waitFor(() => decisions.length === 1); await new Promise(r => setTimeout(r, 180));
@@ -1428,6 +1426,30 @@ test('ask approvals exclude decision time; partial refusal, timeout and late rep
     await waitFor(() => a.observed.some(messages => text(messages).includes('LATE_USEFUL_REPLY')) && a.runtime.session.isIdle);
     assert.equal(c.observed.length, 0);
   } finally { decisions.forEach(resolve => resolve(false)); await c.close(); await b.close(); await a.close(); }
+});
+
+test('v0.7 Pi bulk approval: comms_ask to multiple unapproved peers opens ONE dialog and approves all peers together', async () => {
+  const a = await participant('ask-bulk-a'), b = await participant('ask-bulk-b'), c = await participant('ask-bulk-c');
+  try {
+    a.selectGrant((_title, choices) => choices.find(ch => ch.startsWith('Allow all ')) ?? choices[0]);
+    const asked = a.tool('comms_ask', {
+      requests: [
+        { to: b.id(), subject: 'Bulk Q1', text: 'Ping B' },
+        { to: c.id(), subject: 'Bulk Q2', text: 'Ping C' },
+      ],
+      timeoutSeconds: 2,
+    });
+    await waitFor(() => b.observed.length === 1 && c.observed.length === 1, 3000);
+    const bHandle = /respondTo: "([^"]+)"/.exec(text(b.observed[0]))?.[1];
+    const cHandle = /respondTo: "([^"]+)"/.exec(text(c.observed[0]))?.[1];
+    assert.ok(bHandle && cHandle, 'both peers must receive reusable return handles');
+    assert.equal(data(await b.tool('comms_message', { respondTo: bHandle, text: 'REPLY_B' })).ok, true);
+    assert.equal(data(await c.tool('comms_message', { respondTo: cHandle, text: 'REPLY_C' })).ok, true);
+    const res = data(await asked).data;
+    assert.deepEqual(res.items.map((i: any) => i.outcome), ['replied', 'replied']);
+    assert.equal(a.selections.length, 1, 'must pop only ONE bulk dialog for the entire batch');
+    assert.equal(a.dialogs.length, 0, 'must not spam individual per-peer dialogs after bulk approval');
+  } finally { await c.close(); await b.close(); await a.close(); }
 });
 
 test('active ask ends promptly on Pause, peer revoke, stop and native session replacement', async () => {
@@ -1465,21 +1487,14 @@ test('F11: /comms approve Cancel or Esc does not revoke a peer or end an outstan
     await waitFor(async () => data(await a.tool('comms_inspect', { outbox: 'self' }))
       .data.items.some((entry: any) => entry.message.subject === 'Waiting for findings'));
 
-    for (const cancellation of [
-      (_title: string, choices: string[]) => choices.find(choice => choice.startsWith('Cancel')),
-      (_title: string, _choices: string[]) => undefined, // Escape in native select
-    ]) {
-      a.selectGrant(cancellation);
-      const beforeDialogs = a.dialogs.length;
-      await a.command(`approve ${b.id()}`);
-      assert.equal(a.dialogs.length, beforeDialogs, 'grant editing opens no send-approval/refusal dialog');
-      assert.ok(a.selections.some(selection => /This command sends nothing/.test(selection.title)));
-      assert.ok(a.selections.some(selection => /Cancel leaves existing approval unchanged/.test(selection.title)));
-      assert.ok(data(await a.tool('comms_peers', { view: 'known' })).data.items.some((peer: any) => peer.id === b.id()),
-        'Cancel/Esc must leave existing approval unchanged');
-      await new Promise(resolve => setTimeout(resolve, 30));
-      assert.equal(finished, false, 'grant editing must not end the already-running ask');
-    }
+    // Re-running explicit /comms approve <id> never revokes an existing peer or ends a running ask.
+    const beforeDialogs = a.dialogs.length;
+    await a.command(`approve ${b.id()}`);
+    assert.equal(a.dialogs.length, beforeDialogs, 'explicit /comms approve opens no redundant dialog');
+    assert.ok(data(await a.tool('comms_peers', { view: 'known' })).data.items.some((peer: any) => peer.id === b.id()),
+      're-approving leaves existing approval intact');
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(finished, false, 'grant editing must not end the already-running ask');
     a.confirm(true);
     await a.command(`revoke ${b.id()}`);
     const ended = data(await pending).data.items[0];
@@ -1498,13 +1513,14 @@ test('ask retains unadmitted replies while a human revoke decision is open', asy
     let inspection: Promise<unknown> | undefined;
     const unsubscribe = a.runtime.session.subscribe(event => {
       if (event.type === 'tool_execution_end' && event.toolName === 'comms_ask') {
-        // Open an unrelated approval dialog after ask resolution, before its context handoff.
-        a.confirm(() => new Promise(resolve => { release = () => resolve(false); }));
-        inspection = a.command(`revoke ${b.id()}`);
+        // Open the human picker dialog via bare /comms revoke after ask resolution, before its context handoff.
+        a.selectGrant(() => new Promise(resolve => { release = () => resolve(undefined); }) as any);
+        inspection = a.command('revoke');
       }
     });
     await a.runtime.session.prompt('Ask.'); unsubscribe();
-    assert.ok(release, 'human revoke decision is open');
+    await waitFor(() => Boolean(release));
+    assert.ok(release, 'human revoke picker dialog is open');
     const leaked = a.observed.slice(1).some(m => text(m).includes('REVIEW_HELD_PAYLOAD'));
     release?.(); await inspection;
     assert.equal(leaked, false, 'unadmitted ask payload must remain held during the human decision');

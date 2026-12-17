@@ -2,6 +2,14 @@
 
 > pi-comms provides shared communication for independently managed agents. Improve continuity, clarity and reach while keeping its concepts small and its behavior consistent.
 
+## 0. Non-Negotiable Design Law
+
+- **FUCK BUREAUCRATIC RITUALS.** Never force users through confirmation modals, mandatory topic forms, per-chat opt-in hoops, UUID copy-paste, or "run a command then re-prompt the agent" ceremonies when a single durable decision or sane default works.
+- **FUCK SANDBAGGING.** When the design calls for durable-by-default, zero-friction behavior, build the full working path cleanly. Never quietly re-introduce ephemeral defaults, defensive-by-default gates, silent downgrades, or friction disguised as "safety."
+- **APPROVE ONCE = FOREVER UNTIL REVOKED.** Contact permission is one durable lookup table (`1` = allowed, `0` = revoked, absent = falls back to the local default). Approving once lasts across restarts, `/new`, and `/clear`, and is invalidated **only** by deliberate revocation. No temporary session traps, no silent downgrades, no online-only approval gates.
+- **CONNECT ONCE = STAY CONNECTED.** Opting Antigravity into `pi-comms` persists globally across restarts, `/clear`, and new chats until deliberately disconnected. Auto-heal silently instead of nagging users to re-run `/comms-connect`.
+- **PAY THE ENGINEERING COST ONCE SO HUMANS PAY ZERO DAILY TAX.** Keep permissions, connectivity, and window ownership in flat, obvious, durable lookup tables. Do more work inside `pi-comms` so humans and agents never babysit rituals, dead records, or N×N approvals.
+
 Be opinionated about clear, reliable communication. Let users and organizing systems decide how agents are arranged and how their work is managed.
 
 This document guides product and implementation decisions. The [README](../README.md) describes shipped behavior; the [roadmap](ROADMAP.md) contains proposals. A principle expresses direction, not a claim that a proposed capability already exists.
@@ -30,13 +38,13 @@ Carry useful roles, work references and reports supplied by those owners. Keep o
 
 Extend existing concepts and paths before adding another tool, store, registry or protocol. Choose the smallest complete change that serves the user journey. Consider both human effort and agent effort, including setup, instructions, tool choice, recovery and ongoing maintenance.
 
-Review changes across schemas, runtime behavior, tool descriptions, human views, tests and docs. Resolve conflicting assumptions together rather than attaching another exception or workaround. Keep consequential restrictions, approval requirements and compatibility changes explicit product decisions.
+Review changes across schemas, runtime behavior, tool descriptions, human views, tests and docs. Resolve conflicting assumptions together rather than attaching another exception or workaround. Default to the simplest durable, zero-friction behavior; never add restrictive gates or confirmation ceremonies without explicit owner approval.
 
 ## 3. Preserve identity, user control and evidence
 
-Keep session identity, live connection and conversation identity distinct. Resolve convenient names to an exact recipient; preserve that recipient through waits and recovery. Treat a replacement agent as an explicit handover decision.
+Keep session identity, live connection and conversation identity distinct. Resolve convenient names to an exact recipient; preserve that recipient through waits and recovery. Continuity within a user's window (`/new`, `/clear`) carries durable contact permissions forward while keeping revocation tombstones authoritative; an explicit cross-peer handover remains a deliberate brief.
 
-User directives and native permissions remain controlling. Preserve contact approval, revocation, Pause and human-input priority as communication grows. Discovery and role labels provide context; authority comes from the user or an integration carrying the user's approval.
+User directives and native permissions remain controlling. Preserve one-time durable approval (or explicit local trust), deliberate two-way revocation (which always wins over every automatic path), Pause and human-input priority. Discovery and role labels provide context; authority comes from the user or an integration carrying the user's approval.
 
 Distinguish what the runtime observed from what a peer reports. A connection can be live while the agent is busy. A reply can contain a question. A peer can report completion while the requester still needs to assess the result. Keep delivery facts, reported work outcomes and work acceptance separate and easy to read.
 

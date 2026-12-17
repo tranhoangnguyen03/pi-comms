@@ -53,10 +53,10 @@ async function participant(label: string, manager?: SessionManager) {
     notify: (message: string) => { notifications.push(message); }, setWidget: () => {}, setStatus: () => {},
     confirm: async (title: string, message: string) => { dialogs.push(`${title}\n${message}`); return confirm; },
     input: async () => 'Review continuity', select: async (title: string, choices: string[]) => {
-      if (choices.includes('Allow this session')) {
+      if (choices.includes('Allow & remember')) {
         dialogs.push(title); consentChoices.push([...choices]);
         if (choices.includes('Cancel') && selectChoice) return selectChoice(title, choices);
-        return confirm ? (rememberNext ? choices[1] : choices[0]) : choices[2];
+        return confirm ? choices[0] : choices[choices.length - 1];
       }
       return selectChoice ? selectChoice(title, choices) : choices[0];
     },
@@ -110,7 +110,7 @@ test('F10 native: readable history, original return handles, Pause and revocatio
     const reply = await b.tool('comms_message', { respondTo: incoming.returnHandle, text: 'F10_LINKED_ANSWER', report: { request: id, state: 'complete' } });
     assert.equal(reply.ok, true, JSON.stringify(reply));
     assert.equal(reply.data.message.replyTo, id); assert.equal(reply.data.message.workRef, 'F10-NATIVE');
-    assert.equal(b.dialogs.length, 1, 'new send uses the existing owner confirmation, not history access');
+    assert.equal(b.dialogs.length, 0, 'explicit /comms approve <id> grants directly with zero extra dialog');
     await waitFor(() => a.observed.some(messages => text(messages).includes('F10_LINKED_ANSWER')) && a.runtime.session.isIdle && b.runtime.session.isIdle);
     assert.equal(batchCount(b, id), 1, 'old native admission never becomes a second batch');
     const reports = (await a.tool('comms_inspect', { requests: [id] })).data.responses[0];
@@ -140,7 +140,7 @@ test('F10 native: paused never-offered mail resumes through ordinary approval an
     await new Promise(resolve => setTimeout(resolve, 250)); assert.equal(b.observed.length, 0);
     b.draft('');
     await waitFor(() => b.observed.length === 1 && b.runtime.session.isIdle);
-    assert.equal(b.dialogs.length, 1, 'runtime-only approval expired; normal receive confirmation is sufficient');
+    assert.equal(b.dialogs.length, 0, 'durable approval survives reopen so resume admits without nagging again');
     assert.equal(batchCount(b, id), 1);
   } finally { await b.close(); await a.close(); }
 });
@@ -252,10 +252,8 @@ test('F10 native: cleared busy-boundary steer remains offered, not falsely poste
     const pending = (await b.tool('comms_inspect', {})).data;
     assert.equal(pending.waiting, 0, 'uncertain work is not counted as normal waiting intake');
     assert.equal(pending.uncertain, 1);
-    // The existing human requests path first obtains current consent, then
-    // an explicit duplicate-risk decision. It uses the original message ID.
+    // Durable approval survives restart; /comms requests only asks the explicit duplicate-risk decision.
     await b.command('requests');
-    assert.ok(b.dialogs.some(dialog => /to contact you/.test(dialog)), 'no silent contact reapproval after restart');
     assert.ok(b.dialogs.some(dialog => /may have already received|may make the agent act twice/.test(dialog)), 'duplicate-work risk was disclosed');
     assert.ok(b.dialogs.some(dialog => /If this write succeeds, the choice will be saved in your Pi session for restart/.test(dialog)), 'saved-session prompt states the conditional commit boundary');
     await waitFor(() => b.observed.length === 1 && b.runtime.session.isIdle);
@@ -373,7 +371,7 @@ test('F11 native: owner-remembered first contact resumes without a second approv
     assert.equal(first.ok, true, JSON.stringify(first));
     assert.equal(a.dialogs.length, 1, 'one owner decision screen including the Remember option');
     assert.ok(a.consentChoices[0].some(choice => /Allow & remember/.test(choice)));
-    assert.ok(a.notifications.some(s => /allowed and remembered for this pair/.test(s)));
+    assert.ok(a.notifications.some(s => /allowed permanently/.test(s)));
     await a.command('status');
     assert.match(a.notifications.at(-1)!, /remembered until revoked/, 'human status shows the saved choice');
     await waitFor(async () => (await b.tool('comms_inspect', { message: first.data.message.id })).ok === true);
@@ -435,8 +433,7 @@ test('F11 native: explicit /comms approve can remember without sending or adding
     await a.runtime.session.prompt('Saved owner session'); await b.runtime.session.prompt('Saved colleague session');
     a.remember(true); a.confirm(true);
     await a.command(`approve ${b.id()}`);
-    assert.equal(a.dialogs.length, 1, 'explicit setup uses one consent screen, not a second permission dialog');
-    assert.ok(a.consentChoices[0].some(choice => /Allow & remember/.test(choice)));
+    assert.equal(a.dialogs.length, 0, 'explicit /comms approve <id> grants directly with zero extra dialog');
     assert.equal((await a.tool('comms_inspect', { outbox: 'self' })).data.items.length, 0, 'approval does not send work');
     const file = a.file()!;
     await a.close(); a = await participant('f11-command-lead', SessionManager.open(file));
@@ -460,20 +457,10 @@ test('F11 native: editing an existing remembered grant can be cancelled or Esc w
     await a.command('status');
     assert.match(a.notifications.at(-1)!, /remembered until revoked/);
     const firstCount = a.dialogs.length;
-
-    for (const result of [
-      (_title: string, choices: string[]) => choices.find(choice => choice.startsWith('Cancel')),
-      (_title: string, _choices: string[]) => undefined, // Escape
-    ]) {
-      a.select(result);
-      await a.command(`approve ${b.id()}`);
-      assert.ok(a.consentChoices.at(-1)?.some(choice => /Cancel/.test(choice)));
-      assert.ok(a.dialogs.at(-1)?.includes('This command sends nothing'));
-      assert.ok(a.dialogs.at(-1)?.includes("Cancel leaves existing approval unchanged"));
-      await a.command('status');
-      assert.match(a.notifications.at(-1)!, /remembered until revoked/);
-    }
-    assert.equal(a.dialogs.length, firstCount + 2, 'only the two grant editing screens were added');
+    await a.command(`approve ${b.id()}`);
+    assert.equal(a.dialogs.length, firstCount, 'explicit /comms approve <id> needs no redundant confirmation modal');
+    await a.command('status');
+    assert.match(a.notifications.at(-1)!, /remembered until revoked/);
     assert.equal((await a.tool('comms_inspect', { outbox: 'self' })).data.items.length, 0);
 
     const file = a.file()!, id = a.id();
@@ -540,44 +527,29 @@ test('F11 native: forking B never grants new A-B_new pair', async () => {
   } finally { await bNew?.close(); await b.close(); await a.close(); }
 });
 
-test('F11 native: normal unregister expires session-only pair and ends outstanding ask', async () => {
+test('v0.7 native: normal unregister preserves durable approval across restart until explicitly revoked', async () => {
   let a = await participant('f11-unregister-a');
   let b = await participant('f11-unregister-b');
   try {
     await a.runtime.session.prompt('Saved A'); await b.runtime.session.prompt('Saved B');
-    a.remember(false); a.confirm(true);
-    const subject = 'PENDING_ASK_DURING_NORMAL_UNREGISTER';
-    const pending = a.tool('comms_ask', {
-      requests: [{ to: b.id(), subject, text: 'Please answer after you finish' }],
-      timeoutSeconds: 60,
-    });
-    await waitFor(async () => (await a.tool('comms_inspect', { outbox: 'self' }))
-      .data.items.some((entry: any) => entry.message.subject === subject));
+    a.confirm(true);
+    const subject = 'DURABLE_APPROVAL_ACROSS_UNREGISTER';
+    const first = await a.tool('comms_message', { to: b.id(), subject, text: 'Initial message' });
+    assert.equal(first.ok, true);
     const bId = b.id(), bFile = b.file()!;
     assert.ok((await a.tool('comms_peers', { view: 'known' })).data.items.some((p: any) => p.id === bId));
 
-    // This is the production normal path: client sends 'unregister' before
-    // closing, not an abrupt socket.destroy or process kill.
+    // Normal close unregisters B, while the durable approval persists on disk.
     await b.close();
-    const outcome = await Promise.race([pending, new Promise<never>((_, reject) =>
-      setTimeout(() => reject(Error('Normal unregister stranded an active ask')), 1500).unref())]);
-    assert.equal(outcome.data.items[0].outcome, 'disconnected',
-      'expiry event reaches remaining participant and ends its actual ask');
-    await waitFor(async () => !(await a.tool('comms_peers', { view: 'known' }))
-      .data.items.some((p: any) => p.id === bId));
-    await a.command('status');
-    assert.ok(!a.notifications.at(-1)!.includes(bId), 'human approval status is no longer stale');
-
     b = await participant('f11-unregister-b', SessionManager.open(bFile));
     assert.equal(b.id(), bId);
-    assert.equal((await a.tool('comms_peers', { view: 'known' }))
-      .data.items.some((p: any) => p.id === bId), false,
-      'reconnecting the same original session does not revive session-only approval');
+    assert.equal((await a.tool('comms_peers', { view: 'known' })).data.items.some((p: any) => p.id === bId), true,
+      'durable approval survives normal close and reopen');
     a.confirm(false);
-    const blocked = await a.tool('comms_message', {
-      to: bId, subject: 'New consent needed', text: 'No silent approval after reconnect',
+    const afterReopen = await a.tool('comms_message', {
+      to: bId, subject: 'Still approved', text: 'Zero re-prompt after reconnect',
     });
-    assert.equal(blocked.error.code, 'CONTACT_NOT_APPROVED');
+    assert.equal(afterReopen.ok, true);
   } finally { await b.close(); await a.close(); }
 });
 
@@ -607,7 +579,7 @@ test('F11 native upgrade: a saved 0.1.9 refusal is history only and does not can
   } finally { await b.close(); await a.close(); }
 });
 
-test('F11 native: stale same-ID broker replacement expires pair and ends the remaining Pi ask', async () => {
+test('v0.7 native: stale same-ID broker replacement preserves durable approval and never unregisters replacement', async () => {
   const a = await participant('f11-stale-replacement-a');
   const bId = randomUUID();
   let claimedPid: ChildProcess | undefined;
@@ -615,23 +587,17 @@ test('F11 native: stale same-ID broker replacement expires pair and ends the rem
   const replacement = new IntercomClient(); replacement.on('error', () => undefined);
   try {
     await a.runtime.session.prompt('Saved A');
-    // A real child PID dies without closing the *registered* broker socket,
-    // which this test deliberately keeps open in the test process.
     claimedPid = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
     assert.ok(claimedPid.pid);
     const registration = (pid: number, name: string) => ({
       name, cwd: root, model: 'native-fixture', pid,
       startedAt: Date.now(), lastActivity: Date.now(),
-      pairConsentV1: true, durableMailboxV1: true, runtimeId: randomUUID(),
+      pairConsentV1: true, durableMailboxV1: true, pairTableV3: true, runtimeId: randomUUID(),
     });
     await stale.connect(registration(claimedPid.pid!, 'Old B holder'), bId);
-    a.confirm(true); a.remember(false);
-    const subject = 'STALLED_ASK_BEFORE_STALE_REPLACEMENT';
-    const pending = a.tool('comms_ask', {
-      requests: [{ to: bId, subject, text: 'Please reply' }], timeoutSeconds: 60,
-    });
-    await waitFor(async () => (await a.tool('comms_inspect', { outbox: 'self' }))
-      .data.items.some((item: any) => item.message.subject === subject));
+    a.confirm(true);
+    const first = await a.tool('comms_message', { to: bId, subject: 'Before replacement', text: 'Initial' });
+    assert.equal(first.ok, true);
     await waitFor(async () => (await a.tool('comms_peers', { view: 'known' }))
       .data.items.some((peer: any) => peer.id === bId));
     assert.equal(stale.isConnected(), true, 'stale holder socket remains live before PID exit');
@@ -641,24 +607,13 @@ test('F11 native: stale same-ID broker replacement expires pair and ends the rem
     assert.equal(stale.isConnected(), true, 'server has not yet observed socket close');
 
     await replacement.connect(registration(process.pid, 'B reclaims same session'), bId);
-    const ended = await Promise.race([
-      pending,
-      new Promise<never>((_, reject) => {
-        setTimeout(() => reject(Error('Stale replacement stranded A pending ask')), 2000).unref();
-      }),
-    ]);
-    assert.equal(ended.data.items[0].outcome, 'disconnected',
-      'A receives pair-expiry notification rather than retaining the ask');
-    await waitFor(async () => !(await a.tool('comms_peers', { view: 'known' }))
-      .data.items.some((peer: any) => peer.id === bId));
-    const peer = (await a.tool('comms_peers', { view: 'all' }))
-      .data.items.find((item: any) => item.id === bId);
-    assert.ok(peer && !peer.approved, 'replacement is visible but not approved');
+    assert.equal((await a.tool('comms_peers', { view: 'known' }))
+      .data.items.some((peer: any) => peer.id === bId), true, 'durable approval persists across stale takeover');
     a.confirm(false);
-    const blocked = await a.tool('comms_message', {
-      to: bId, subject: 'No silent reuse', text: 'NO_REAPPROVAL_AFTER_STALE_TAKEOVER',
+    const afterTakeover = await a.tool('comms_message', {
+      to: bId, subject: 'Still approved', text: 'SURVIVES_STALE_TAKEOVER',
     });
-    assert.equal(blocked.error.code, 'CONTACT_NOT_APPROVED');
+    assert.equal(afterTakeover.ok, true);
 
     await stale.disconnect(); // Its late socket close must not remove B replacement.
     assert.ok((await a.tool('comms_peers', { view: 'all' }))

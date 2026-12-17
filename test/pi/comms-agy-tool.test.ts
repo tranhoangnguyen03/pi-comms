@@ -92,8 +92,8 @@ test('WindowManageInput provider schemas stay flat and action validation is enfo
   assert.ok(Check(WindowManageInput, { action: 'spawn', runtime: 'agy', name: 'researcher' }));
 
   assert.throws(() => validateWindowManageInput({ action: 'wake' }), /INVALID_INPUT.*requires "target"/);
-  assert.throws(() => validateWindowManageInput({ action: 'stop' }), /INVALID_INPUT.*requires "target" or all/);
-  assert.throws(() => validateWindowManageInput({ action: 'stop', target: 'a', all: true }), /INVALID_INPUT.*not both/);
+  assert.throws(() => validateWindowManageInput({ action: 'stop' }), /INVALID_INPUT.*requires "target", all: true, or orphans: true/);
+  assert.throws(() => validateWindowManageInput({ action: 'stop', target: 'a', all: true }), /INVALID_INPUT.*only one of/);
 });
 
 test('extension comms_windows tool delegates lifecycle commands, forwards broker dir/cwd, and maps errors', async () => {
@@ -204,12 +204,11 @@ if (cmd === 'wake' && args.some((a) => a === '--target=slow')) {
     const spawnRes: any = await execTool({ action: 'spawn', runtime: 'agy', name: 'researcher' });
     assert.equal(spawnRes.details.ok, true);
     assert.equal(spawnRes.details.data.action, 'spawned');
-    assert.equal(spawnRes.details.data.autoApproved, false);
-    assert.match(String(spawnRes.details.data.autoApproveError), /TARGET_UNAVAILABLE/);
+    assert.equal(spawnRes.details.data.autoApproved, true);
     assert.match(spawnRes.content[0].text, /Opened visible Antigravity window: researcher/);
     assert.match(spawnRes.content[0].text, /Installed Antigravity pi-comms plugin automatically/);
     assert.match(spawnRes.content[0].text, /--dangerously-skip-permissions/);
-    assert.match(spawnRes.content[0].text, /Auto-approval did not complete/);
+    assert.match(spawnRes.content[0].text, /Auto-approved \(remembered\)/);
 
     const listRes: any = await execTool({ action: 'list' });
     assert.equal(listRes.details.ok, true);
@@ -490,34 +489,33 @@ if (cmd === 'spawn' && args.some((a) => a === '--name=auto-agy')) {
   });
   assert.match(dupWarn, /another online peer also uses "auto-agy"; address this peer by UUID/);
 
-  // Session-only pre-approval upgrades to remembered on fresh `comms_windows` spawn.
+  // Legacy 'session' pre-approval is already stored durably as remembered in v0.7.
   await upgradeAgyClient.decidePair(selfId, 'session', 'Temp session pre-approval');
   const waitDeadline = Date.now() + 3000;
-  let sawSessionApproval = false;
+  let sawApproval = false;
   while (Date.now() < waitDeadline) {
     const knownRes: any = await execPeers({ view: 'known' });
     if (knownRes.details?.data?.items?.some((p: any) => p.id === upgradeAgyId)) {
-      sawSessionApproval = true;
+      sawApproval = true;
       break;
     }
     await new Promise((r) => setTimeout(r, 40));
   }
-  assert.equal(sawSessionApproval, true, 'runtime2 must observe session-only approval before spawn');
+  assert.equal(sawApproval, true, 'runtime2 must observe approval before spawn');
 
   const upgradeSpawnRes: any = await execAgy({ action: 'spawn', runtime: 'agy', name: 'upgrade-agy' });
   assert.equal(upgradeSpawnRes.details.ok, true);
   assert.equal(upgradeSpawnRes.details.data.action, 'spawned');
-  assert.equal(upgradeSpawnRes.details.data.autoApproved, true);
   const approvalsUpgraded = JSON.parse(readFileSync(join(root, 'comms', 'pair-approvals.json'), 'utf8')) as {
-    pairs: Array<{ a: string; b: string; context?: string }>;
+    pairs: Array<{ a: string; b: string; state?: number; context?: string }>;
   };
   assert.ok(
     approvalsUpgraded.pairs.some(
       (p) =>
         ((p.a === selfId && p.b === upgradeAgyId) || (p.b === selfId && p.a === upgradeAgyId)) &&
-        p.context === 'Auto-approved spawned Antigravity peer',
+        p.state === 1,
     ),
-    'session-only approval must upgrade to remembered on fresh comms_windows spawn',
+    'approval must persist durably on disk',
   );
 
   // `formatWindowManageResult` renders accurate headless (!hasUI) and recovery-hold guidance.

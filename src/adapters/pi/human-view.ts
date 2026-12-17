@@ -12,8 +12,8 @@ export const CONTACT_SESSION = 'Allow this session';
 export const CONTACT_REMEMBER = 'Allow & remember';
 export const CONTACT_REFUSE = 'Decline';
 export const CONTACT_CANCEL = 'Cancel';
-export const CONTACT_CHOICES = [CONTACT_SESSION, CONTACT_REMEMBER, CONTACT_REFUSE];
-export const CONTACT_GRANT_CHOICES = [CONTACT_SESSION, CONTACT_REMEMBER, CONTACT_CANCEL];
+export const CONTACT_CHOICES = [CONTACT_REMEMBER, CONTACT_REFUSE];
+export const CONTACT_GRANT_CHOICES = [CONTACT_REMEMBER, CONTACT_CANCEL];
 
 function contactLabel(colleague: string): string {
   // An unnamed native session may be shown as its entire UUID. The approval
@@ -23,7 +23,7 @@ function contactLabel(colleague: string): string {
 }
 
 export function contactDecisionTitle(title: string, message: string): string {
-  return `${title}\n\n${message}\n\nRemember keeps this contact across restarts. Either session can revoke it.`;
+  return `${title}\n\n${message}\n\nApproving lasts across restarts until either session revokes it.`;
 }
 
 /** Explicit /comms approve edits a grant; it never sends or refuses. */

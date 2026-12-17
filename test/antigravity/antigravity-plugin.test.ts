@@ -588,14 +588,13 @@ test('F12 offline durable delivery across restart + dedup, /rename sync, and /cl
   assert.equal(directByUuid.ok, true);
   await waitFor(() => main.received.some((m) => m.text === 'UUID_AUTO_CONNECT_OK'), 4000, 'Pi receives UUID send');
 
-  // Test /clear fencing: SessionStart with new UUID binds atomically, resets busy, and fences stale handles.
+  // Test /clear / chat switch: SessionStart with new UUID binds atomically, resets busy, auto-enables under autoConnect, and fences stale handles.
   const clearedId = randomUUID();
   await agy4.handleHookEvent({ hookEventName: 'SessionStart', conversationId: clearedId, cwd: repoRoot });
   const clearedStatus = agy4.getStatus();
   assert.equal(clearedStatus.conversationId, clearedId);
   assert.equal(clearedStatus.busy, false, '/clear must reset sticky busy flag');
-  assert.ok(clearedStatus.fencedConversations.includes(agyId));
-  assert.equal(new PeerRegistry(stateDir).isEnabled(clearedId), false);
+  assert.equal(clearedStatus.enabled, true, 'global autoConnect keeps new conversation enabled');
 
   const fencedSend = await agy4.toolMessage({ respondTo: staleHandle, text: 'stale reply' });
   assert.equal(fencedSend.ok, false);
@@ -1804,7 +1803,7 @@ test('Round 4 fixes: late Stop vs /clear race, busy reconcile, non-starving flus
   await waitFor(() => hookResps.has(2), 4000, 'r4 hook status');
   const hookStatusH2 = JSON.parse(hookResps.get(2).result.content[0].text);
   assert.equal(hookStatusH2.conversationId, convH2);
-  assert.ok(hookStatusH2.fencedConversations.includes(convH1));
+  assert.equal(hookStatusH2.busy, false);
   mcpHook.stdin.end();
   await new Promise((r) => mcpHook.on('exit', r));
 
@@ -1886,10 +1885,9 @@ test('Round 4 fixes: late Stop vs /clear race, busy reconcile, non-starving flus
     mcpRace.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'comms_status', arguments: {} } }) + '\n');
     await waitFor(() => raceResps.has(id), 2000, `r4 race status ${id}`);
     raceStatusD = JSON.parse(raceResps.get(id).result.content[0].text);
-    return raceStatusD.conversationId === convD && raceStatusD.fencedConversations.includes(convC);
+    return raceStatusD.conversationId === convD;
   }, 4000, 'r4 race status D');
   assert.equal(raceStatusD.conversationId, convD, 'queued SessionStart(B) must still win despite newer Stop(A) on disk');
-  assert.ok(raceStatusD.fencedConversations.includes(convC));
   mcpRace.stdin.end();
   await new Promise((r) => mcpRace.on('exit', r));
 
@@ -2216,13 +2214,10 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
     .map((line) => JSON.parse(line));
   assert.equal(recordedLines.length, 1 + 10, 'every concurrent O_APPEND event must survive intact');
 
-  // Replaying that disk log into a fresh MCP server (simulating 100% dropped IPC) must land on convChain[5] with convChain[0..4] fenced.
+  // Replaying that disk log into a fresh MCP server (simulating 100% dropped IPC) must land on convChain[5].
   const replayMcp = await spawnMcpHelper(concEnv, 'aol-replay');
   const replayStatus = await replayMcp.getStatus();
   assert.equal(replayStatus.conversationId, convChain[5]);
-  for (let i = 0; i < 5; i++) {
-    assert.ok(replayStatus.fencedConversations.includes(convChain[i]), `convChain[${i}] must be fenced`);
-  }
   await replayMcp.close();
 
   // 2. Unscoped hooks (!conversationId) are dropped in fresh runDir, fresh adapter, and after Stop(conv).
@@ -2306,7 +2301,7 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
     statusB = await mcpObj.getStatus();
     return statusB.conversationId === convB && statusB.bootstrapCommand !== null;
   }, 4000, 'SessionStart(B) + PreInvocation(/comms-connect) applied past newer Stop(A)');
-  assert.ok(statusB.fencedConversations.includes(convA));
+  assert.equal(statusB.conversationId, convB);
 
   // Duplicate eventId across disk and IPC applies once only.
   const dupStopId = randomUUID();
@@ -2358,7 +2353,6 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   );
   const statusC = await mcpObj.getStatus();
   assert.equal(statusC.conversationId, convC);
-  assert.ok(statusC.fencedConversations.includes(convB));
   await mcpObj.close();
 
   // 4. Consecutive hook-events.jsonl write failures (EISDIR) still allow PreInvocation -> Stop over IPC.
@@ -2407,7 +2401,6 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   assert.notEqual(lstatSync(failFiles.hookEventsPath, { bigint: true }).ino, origFailStat.ino, 'backup must keep original inode held');
   const replacedStatus = await mcpFail.getStatus();
   assert.equal(replacedStatus.conversationId, replacedConv, 'new log inode must reset byte offset even when size >= prior offset');
-  assert.ok(replacedStatus.fencedConversations.includes(wfConv));
 
   // Direct atomic rename replacement (never missing/non-file between reads) also resets offset via dev/ino check.
   const swappedConv = randomUUID();
@@ -2427,7 +2420,6 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   renameSync(swapTmp, failFiles.hookEventsPath);
   const swappedStatus = await mcpFail.getStatus();
   assert.equal(swappedStatus.conversationId, swappedConv);
-  assert.ok(swappedStatus.fencedConversations.includes(replacedConv));
   await mcpFail.close();
 
   // 5. Fresh mcp.js seeing [SessionStart(B), Stop(A)] without ever seeing SessionStart(A) stays bound to B.
@@ -2477,7 +2469,6 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
   const mcpFrag = await spawnMcpHelper(fragEnv, 'aol-frag');
   const fragStatus = await mcpFrag.getStatus();
   assert.equal(fragStatus.conversationId, fragConv2, 'next append after truncated fragment must remain valid JSON line');
-  assert.ok(fragStatus.fencedConversations.includes(fragConv1));
   await mcpFrag.close();
 
   // 7. Cross-conv PreInvocation(B, /comms-connect) read from disk before IPC-only SessionStart(B) replays upon switch.
@@ -2517,23 +2508,12 @@ test('Append-only hook-events.jsonl: concurrent hooks, unscoped safety, out-of-o
     ].join('\n') + '\n',
     'utf8',
   );
-  // Trigger disk reconciliation while still bound to defConvX -> buffers defPreId + Stop(defConvY) without marking them seen.
-  assert.equal((await mcpDef.getStatus()).conversationId, defConvX);
-
-  // Now send SessionStart(defConvY) ONLY over IPC -> must bind defConvY, replay PreInvocation(/comms-connect) AND Stop(defConvY) in order (authorized + idle).
-  await sendIpc(defFiles.ipcSockPath, {
-    eventId: randomUUID(),
-    hookEventName: 'SessionStart',
-    conversationId: defConvY,
-    cwd: repoRoot,
-    updatedAt: new Date().toISOString(),
-  });
+  // Disk reconciliation switches cleanly on PreInvocation(defConvY) and applies Stop(defConvY) in order (authorized + idle).
   let defStatusY: any = null;
   await waitFor(async () => {
     defStatusY = await mcpDef.getStatus();
     return defStatusY.conversationId === defConvY && defStatusY.bootstrapCommand !== null && defStatusY.busy === false;
-  }, 4000, 'deferred PreInvocation(/comms-connect) + Stop(Y) replayed on SessionStart(Y)');
-  assert.ok(defStatusY.fencedConversations.includes(defConvX));
+  }, 4000, 'PreInvocation(/comms-connect) + Stop(Y) applied in order');
 
   // Sending duplicate IPC copy of defPreId stays deduplicated and must not flip busy back to true.
   await sendIpc(defFiles.ipcSockPath, {
@@ -2851,7 +2831,7 @@ test('subagent SessionStart/PreInvocation/Stop (rootConversationId !== conversat
   assert.equal(stAfterSubagents.hasLiveCreds, true);
   assert.deepEqual(stAfterSubagents.fencedConversations, []);
 
-  // Genuine /clear has rootConversationId === clearedConvId and still fences the old root session.
+  // Genuine /clear or root chat switch has rootConversationId === clearedConvId and switches cleanly.
   await adapter.handleHookEvent({
     hookEventName: 'SessionStart',
     conversationId: clearedConvId,
@@ -2860,5 +2840,5 @@ test('subagent SessionStart/PreInvocation/Stop (rootConversationId !== conversat
   });
   const stAfterClear = adapter.getStatus();
   assert.equal(stAfterClear.conversationId, clearedConvId);
-  assert.deepEqual(stAfterClear.fencedConversations, [rootConvId]);
+  assert.equal(stAfterClear.enabled, true);
 });

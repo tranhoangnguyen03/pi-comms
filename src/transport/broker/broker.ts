@@ -18,7 +18,7 @@ import {
   type BrokerConnectTarget,
 } from "./paths.ts";
 import { getAskTimeoutMs } from "../config.ts";
-import { PAIR_APPROVAL_FEATURE, DURABLE_MAILBOX_FEATURE, EXACT_SEND_FEATURE, EXTENSION_BUS_FEATURE, SESSION_HELD_ERROR_CODE } from "../types.ts";
+import { PAIR_APPROVAL_FEATURE, PAIR_TABLE_V3_FEATURE, DURABLE_MAILBOX_FEATURE, EXACT_SEND_FEATURE, EXTENSION_BUS_FEATURE, SESSION_HELD_ERROR_CODE } from "../types.ts";
 import type { DeliveryState, SessionInfo, Message, BrokerMessage, ExtensionCapability, MessageControl, MessageReceiptStatus } from "../types.ts";
 import { ExtensionStateManager } from "./extension-state.ts";
 import { PairApprovalStore } from "./pair-approvals.ts";
@@ -465,9 +465,6 @@ class IntercomBroker {
     for (const offerKey of this.offeredMail) {
       if (offerKey.endsWith(endedEndpoint)) this.offeredMail.delete(offerKey);
     }
-    for (const peer of this.pairApprovals.expireSession(existing.scopeId, existing.info.id, keepRuntime)) {
-      this.publishPair(existing.scopeId, existing.info.id, peer, "expired");
-    }
     this.broadcast({ type: "session_left", sessionId: existing.info.id }, existing.key, existing.scopeId);
     this.recomputeNamespaceOwners();
     this.scheduleShutdownCheck();
@@ -497,8 +494,25 @@ class IntercomBroker {
     for (const [id, peer] of [[a, b], [b, a]]) {
       const session = this.sessions.get(scopedSessionKey(scope, id));
       if (!session?.info.pairConsentV1) continue;
-      const status = this.pairApprovals.state(scope, id, peer);
-      writeMessage(session.socket, { type: "pair_update", status: { ...status, ...(reason && status.mode === "none" ? { reason } : {}) } });
+      const explicitStatus = this.pairApprovals.explicitState(scope, id, peer);
+      const status = explicitStatus ?? this.pairApprovals.state(scope, id, peer);
+      const wireStatus = session.info.pairTableV3
+        ? { ...status, ...(reason && status.mode === "none" ? { reason } : {}) }
+        : {
+            peer: status.peer,
+            mode: status.mode,
+            revision: status.revision,
+            ...(status.context !== undefined ? { context: status.context } : {}),
+            ...(reason && status.mode === "none" ? { reason } : {}),
+          };
+      writeMessage(session.socket, { type: "pair_update", status: wireStatus });
+    }
+  }
+
+  private publishTrustUpdate(defaultAllow: boolean, revision: number): void {
+    for (const session of this.sessions.values()) {
+      if (!session.info.pairTableV3) continue;
+      writeMessage(session.socket, { type: "pair_trust_update", defaultAllow, revision });
     }
   }
 
@@ -596,13 +610,7 @@ class IntercomBroker {
           socket.end();
           break;
         }
-        // A different runtime of this session (reload, restart, replacement)
-        // ends the session-only pairs of the previous one, even when the old
-        // socket never closed. The same runtime reconnecting keeps them.
         if (previous) this.removeRegisteredSession(previous, session.runtimeId);
-        else for (const peer of this.pairApprovals.expireSession(scopeId, id, session.runtimeId)) {
-          this.publishPair(scopeId, id, peer, "expired");
-        }
         if (previous) previous.socket.end(); // Its later close must not clean up the replacement.
         setKey(key);
         const info: SessionInfo = {
@@ -622,6 +630,7 @@ class IntercomBroker {
           trustedLocal: typeof LISTEN_TARGET === "string" && process.platform !== "win32",
           ...(session.pairConsentV1 === true ? { pairConsentV1: true } : {}),
           ...(session.durableMailboxV1 === true ? { durableMailboxV1: true } : {}),
+          ...(session.pairTableV3 === true ? { pairTableV3: true } : {}),
         };
 
         const connectedSession: ConnectedSession = {
@@ -652,7 +661,7 @@ class IntercomBroker {
         writeMessage(socket, {
           type: "registered",
           sessionId: id,
-          features: [EXTENSION_BUS_FEATURE, EXACT_SEND_FEATURE, PAIR_APPROVAL_FEATURE, DURABLE_MAILBOX_FEATURE],
+          features: [EXTENSION_BUS_FEATURE, EXACT_SEND_FEATURE, PAIR_APPROVAL_FEATURE, DURABLE_MAILBOX_FEATURE, PAIR_TABLE_V3_FEATURE],
           packageVersion: INTERCOM_PACKAGE_VERSION,
           pid: process.pid,
           startedAt: BROKER_STARTED_AT,
@@ -1156,7 +1165,21 @@ class IntercomBroker {
         if (!session || !session.info.pairConsentV1 || typeof clientMessage.requestId !== "string") {
           throw Error("Invalid pair list request");
         }
-        writeMessage(socket, { type: "pair_list_result", requestId: clientMessage.requestId, items: this.pairApprovals.list(session.scopeId, session.info.id) });
+        const allItems = this.pairApprovals.list(session.scopeId, session.info.id);
+        if (session.info.pairTableV3) {
+          writeMessage(socket, {
+            type: "pair_list_result",
+            requestId: clientMessage.requestId,
+            items: allItems,
+            defaultAllow: this.pairApprovals.defaultAllow,
+            trustRevision: this.pairApprovals.currentRevision,
+          });
+        } else {
+          const legacyItems = allItems
+            .filter((item) => item.mode !== "none")
+            .map(({ revoked: _revoked, ...rest }) => rest);
+          writeMessage(socket, { type: "pair_list_result", requestId: clientMessage.requestId, items: legacyItems });
+        }
         this.flushMailboxForSession(session);
         break;
       }
@@ -1168,42 +1191,195 @@ class IntercomBroker {
         }
         const peerId = clientMessage.peerId;
         const mode = clientMessage.mode;
-        const context = clientMessage.context;
+        const context = typeof clientMessage.context === "string" ? clientMessage.context : "";
+        const explicit = clientMessage.explicit !== false;
         if (typeof peerId !== "string" || !isSessionId(peerId) || peerId === session.info.id ||
             (mode !== "session" && mode !== "remembered" && mode !== "none") ||
-            typeof context !== "string" || context.length > 300 || (mode !== "none" && !context.trim())) {
+            context.length > 300) {
           writeMessage(socket, { type: "pair_decision_result", requestId: clientMessage.requestId, error: "PAIR_INVALID_DECISION" });
           break;
         }
         if (mode !== "none") {
-          const peer = this.sessions.get(scopedSessionKey(session.scopeId, peerId));
-          if (!peer) {
-            writeMessage(socket, { type: "pair_decision_result", requestId: clientMessage.requestId, error: "TARGET_UNAVAILABLE: the colleague is not connected" });
+          if (!session.info.durableMailboxV1) {
+            writeMessage(socket, { type: "pair_decision_result", requestId: clientMessage.requestId,
+              error: "PEER_OUTDATED: both sessions need the durable-mailbox-v1 protocol to approve new contact" });
             break;
           }
-          if (!peer.info.pairConsentV1 || !peer.info.durableMailboxV1 || !session.info.durableMailboxV1) {
+          const onlinePeer = this.sessions.get(scopedSessionKey(session.scopeId, peerId));
+          if (onlinePeer && (!onlinePeer.info.pairConsentV1 || !onlinePeer.info.durableMailboxV1)) {
             writeMessage(socket, { type: "pair_decision_result", requestId: clientMessage.requestId,
               error: "PEER_OUTDATED: both sessions need the durable-mailbox-v1 protocol to approve new contact" });
             break;
           }
         }
         try {
-          // A revoke can commit to pair-approvals.json while its mailbox
-          // terminal write fails. On a later approval, finish that prior mail
-          // first or refuse the grant: reapproval must not revive old payloads.
-          if (mode !== "none" &&
-              this.pairApprovals.state(session.scopeId, session.info.id, peerId).mode === "none") {
-            this.mailbox.endPendingPair(session.scopeId ?? null, session.info.id, peerId);
-          }
-          const status = this.pairApprovals.decide(session.scopeId, session.info.id, peerId, mode, context,
-            id => this.pairRuntime(session.scopeId, id));
+          const status = this.pairApprovals.decide(
+            session.scopeId,
+            session.info.id,
+            peerId,
+            mode,
+            context.trim() || "Approved",
+            {
+              explicit,
+              beforeGrant: (a, b) => this.mailbox.endPendingPair(session.scopeId ?? null, a, b),
+            },
+          );
           this.pruneMailboxMessages(); // revocation ends undelivered mail before acknowledgment
-          this.publishPair(session.scopeId, session.info.id, peerId, "ended");
-          writeMessage(socket, { type: "pair_decision_result", requestId: clientMessage.requestId, status });
+          this.publishPair(session.scopeId, session.info.id, peerId, mode === "none" ? "ended" : undefined);
+          const wireStatus = session.info.pairTableV3
+            ? status
+            : { peer: status.peer, mode: status.mode, revision: status.revision, ...(status.context !== undefined ? { context: status.context } : {}) };
+          writeMessage(socket, { type: "pair_decision_result", requestId: clientMessage.requestId, status: wireStatus });
         } catch (error) {
           // Only this decision fails; earlier approvals and other pairs are unchanged.
           const text = error instanceof Error ? error.message : String(error);
           writeMessage(socket, { type: "pair_decision_result", requestId: clientMessage.requestId, error: text.startsWith("MAILBOX_UNREADABLE:") || text.startsWith("PAIR_SAVE_FAILED:") ? text : `PAIR_SAVE_FAILED: ${text}` });
+        }
+        break;
+      }
+
+      case "pair_decide_many": {
+        const session = currentKey ? this.sessions.get(currentKey) : undefined;
+        if (!session || !session.info.pairConsentV1 || typeof clientMessage.requestId !== "string") {
+          throw Error("Invalid pair batch request");
+        }
+        const rawPeerIds = clientMessage.peerIds;
+        const mode = clientMessage.mode;
+        const context = typeof clientMessage.context === "string" ? clientMessage.context : "Approved";
+        const explicit = clientMessage.explicit !== false;
+        const mesh = clientMessage.mesh === true;
+        const meshAnchorId = typeof clientMessage.meshAnchorId === "string" && isSessionId(clientMessage.meshAnchorId)
+          ? clientMessage.meshAnchorId
+          : undefined;
+        if (
+          !Array.isArray(rawPeerIds) ||
+          rawPeerIds.length === 0 ||
+          rawPeerIds.length > 200 ||
+          rawPeerIds.some((id) => typeof id !== "string" || !isSessionId(id)) ||
+          (mode !== "session" && mode !== "remembered" && mode !== "none") ||
+          context.length > 300
+        ) {
+          writeMessage(socket, { type: "pair_batch_result", requestId: clientMessage.requestId, error: "PAIR_INVALID_DECISION" });
+          break;
+        }
+        const peerIds = rawPeerIds as string[];
+        if (mode !== "none") {
+          if (!session.info.durableMailboxV1) {
+            writeMessage(socket, { type: "pair_batch_result", requestId: clientMessage.requestId,
+              error: "PEER_OUTDATED: both sessions need the durable-mailbox-v1 protocol to approve new contact" });
+            break;
+          }
+          let outdatedFound = false;
+          for (const peerId of peerIds) {
+            const onlinePeer = this.sessions.get(scopedSessionKey(session.scopeId, peerId));
+            if (onlinePeer && (!onlinePeer.info.pairConsentV1 || !onlinePeer.info.durableMailboxV1)) {
+              outdatedFound = true;
+              break;
+            }
+          }
+          if (outdatedFound) {
+            writeMessage(socket, { type: "pair_batch_result", requestId: clientMessage.requestId,
+              error: "PEER_OUTDATED: both sessions need the durable-mailbox-v1 protocol to approve new contact" });
+            break;
+          }
+        }
+        try {
+          const { statuses, affectedPairs } = this.pairApprovals.decideMany(
+            session.scopeId,
+            session.info.id,
+            peerIds,
+            mode,
+            context.trim() || "Approved",
+            {
+              explicit,
+              mesh,
+              ...(meshAnchorId ? { meshAnchorId } : {}),
+              beforeGrant: (a, b) => this.mailbox.endPendingPair(session.scopeId ?? null, a, b),
+            },
+          );
+          this.pruneMailboxMessages();
+          for (const [a, b] of affectedPairs) {
+            this.publishPair(session.scopeId, a, b, mode === "none" ? "ended" : undefined);
+          }
+          writeMessage(socket, { type: "pair_batch_result", requestId: clientMessage.requestId, statuses });
+        } catch (error) {
+          const text = error instanceof Error ? error.message : String(error);
+          writeMessage(socket, { type: "pair_batch_result", requestId: clientMessage.requestId, error: text.startsWith("MAILBOX_UNREADABLE:") || text.startsWith("PAIR_SAVE_FAILED:") ? text : `PAIR_SAVE_FAILED: ${text}` });
+        }
+        break;
+      }
+
+      case "pair_carry_over": {
+        const session = currentKey ? this.sessions.get(currentKey) : undefined;
+        if (!session || !session.info.pairConsentV1 || typeof clientMessage.requestId !== "string") {
+          throw Error("Invalid pair carry-over request");
+        }
+        const fromSessionId = clientMessage.fromSessionId;
+        const toSessionId = clientMessage.toSessionId;
+        if (
+          typeof fromSessionId !== "string" ||
+          !isSessionId(fromSessionId) ||
+          typeof toSessionId !== "string" ||
+          !isSessionId(toSessionId) ||
+          (toSessionId !== session.info.id && fromSessionId !== session.info.id)
+        ) {
+          writeMessage(socket, { type: "pair_carry_over_result", requestId: clientMessage.requestId, error: "PAIR_INVALID_DECISION" });
+          break;
+        }
+        try {
+          const { statuses, affectedPairs, copied } = this.pairApprovals.carryOver(
+            session.scopeId,
+            fromSessionId,
+            toSessionId,
+            {
+              beforeGrant: (a, b) => this.mailbox.endPendingPair(session.scopeId ?? null, a, b),
+            },
+          );
+          this.pruneMailboxMessages();
+          for (const [a, b] of affectedPairs) {
+            this.publishPair(session.scopeId, a, b);
+          }
+          writeMessage(socket, { type: "pair_carry_over_result", requestId: clientMessage.requestId, statuses, copied });
+        } catch (error) {
+          const text = error instanceof Error ? error.message : String(error);
+          writeMessage(socket, { type: "pair_carry_over_result", requestId: clientMessage.requestId, error: text.startsWith("MAILBOX_UNREADABLE:") || text.startsWith("PAIR_SAVE_FAILED:") ? text : `PAIR_SAVE_FAILED: ${text}` });
+        }
+        break;
+      }
+
+      case "pair_trust_set": {
+        const session = currentKey ? this.sessions.get(currentKey) : undefined;
+        if (!session || !session.info.pairConsentV1 || typeof clientMessage.requestId !== "string") {
+          throw Error("Invalid pair trust request");
+        }
+        if (typeof clientMessage.defaultAllow !== "boolean") {
+          writeMessage(socket, { type: "pair_trust_result", requestId: clientMessage.requestId, error: "PAIR_INVALID_DECISION" });
+          break;
+        }
+        try {
+          const result = this.pairApprovals.setDefaultAllow(clientMessage.defaultAllow, {
+            beforeEnable: () => {
+              // Ensure no stale denied/unapproved pending mail is revived when turning local trust on.
+              for (const item of [...this.mailbox.pending]) {
+                if (this.pairApprovals.state(item.scope ?? undefined, item.from.id, item.targetId).mode === "none") {
+                  this.mailbox.endPendingPair(item.scope, item.from.id, item.targetId);
+                }
+              }
+            },
+          });
+          this.pruneMailboxMessages();
+          if (result.changed) {
+            this.publishTrustUpdate(result.defaultAllow, result.revision);
+          }
+          writeMessage(socket, {
+            type: "pair_trust_result",
+            requestId: clientMessage.requestId,
+            defaultAllow: result.defaultAllow,
+            revision: result.revision,
+          });
+        } catch (error) {
+          const text = error instanceof Error ? error.message : String(error);
+          writeMessage(socket, { type: "pair_trust_result", requestId: clientMessage.requestId, error: text.startsWith("MAILBOX_UNREADABLE:") || text.startsWith("PAIR_SAVE_FAILED:") ? text : `PAIR_SAVE_FAILED: ${text}` });
         }
         break;
       }
@@ -1444,7 +1620,7 @@ class IntercomBroker {
           item.scope !== (session.scopeId ?? null) || item.expiresAt <= now) continue;
       // An expired payload is held if its terminal outcome could not be saved.
       const permission = this.pairApprovals.state(session.scopeId, item.from.id, session.info.id);
-      if (permission.mode === "none" || !session.info.durableMailboxV1) {
+      if (permission.mode === "none" || !session.info.durableMailboxV1 || !session.info.pairConsentV1) {
         try { this.mailbox.settle(item.fromKey, item.message.id, permission.mode === "none" ? "contact_ended" : "peer_outdated"); }
         catch (error) { console.error("Mailbox terminal save failed:", error); }
         continue;

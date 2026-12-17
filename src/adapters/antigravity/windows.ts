@@ -55,7 +55,7 @@ export const WindowManageInput = Type.Object(
       ],
       {
         description:
-          'Window lifecycle action: spawn opens a new visible window owned by this chat, list shows windows (defaults to your own descendants; pass scope:"all" to inspect all windows and owners read-only), wake reopens your saved offline descendant window, stop closes your live managed descendant window(s), takeover moves ownership of an orphaned or another chat\'s teammate/subtree to this chat (requires human final approval), cleanup scans (default mode:"scan") or sweeps orphaned windows and stale/broken records (mutating modes require human final approval).',
+          'Window lifecycle action: spawn opens a new visible window owned by this chat (auto-approved with siblings), list shows windows (defaults to your own descendants; pass scope:"all" to inspect all windows and owners read-only), wake reopens saved offline window(s) (pass target or targets[]), stop closes live managed window(s) (target, all:true, or orphans:true), takeover moves ownership of an orphaned or another chat\'s teammate/subtree to this chat directly, cleanup scans (default mode:"scan") or sweeps orphaned windows and stale/broken records (only close_orphans asks human confirmation).',
       },
     ),
     runtime: Type.Optional(
@@ -86,7 +86,7 @@ export const WindowManageInput = Type.Object(
       Type.Array(NonEmptyText, {
         minItems: 1,
         maxItems: 50,
-        description: 'For takeover: list of window names or exact UUIDs to take over together (for example, all seats of a squad).',
+        description: 'For wake or takeover: list of window names or exact UUIDs to wake or take over together.',
       }),
     ),
     fromOwner: Type.Optional(
@@ -112,7 +112,13 @@ export const WindowManageInput = Type.Object(
     all: Type.Optional(
       Type.Boolean({
         description:
-          'For stop: close all live managed windows in your lineage (or all live managed windows globally when invoked from a human surface).',
+          'For stop: close all live managed windows owned by this chat (or all globally when run from CLI without a caller).',
+      }),
+    ),
+    orphans: Type.Optional(
+      Type.Boolean({
+        description:
+          'For stop: close live managed windows whose original owner is confirmed offline/dead (requires broker liveness).',
       }),
     ),
     cwd: Type.Optional(
@@ -192,14 +198,14 @@ export function validateWindowManageInput(rawInput: Record<string, unknown>): Wi
   }
   validate(WindowManageInput, rawInput);
   const input = rawInput as WindowManageInput;
-  if (input.action === 'wake' && !input.target) {
-    throw new Error('INVALID_INPUT: action "wake" requires "target" (window name or exact UUID).');
+  if (input.action === 'wake' && !input.target && !input.targets?.length) {
+    throw new Error('INVALID_INPUT: action "wake" requires "target" or "targets" (window name or exact UUID).');
   }
-  if (input.action === 'stop' && !input.target && !input.all) {
-    throw new Error('INVALID_INPUT: action "stop" requires "target" or all: true.');
+  if (input.action === 'stop' && !input.target && !input.all && !input.orphans) {
+    throw new Error('INVALID_INPUT: action "stop" requires "target", all: true, or orphans: true.');
   }
-  if (input.action === 'stop' && input.target && input.all) {
-    throw new Error('INVALID_INPUT: action "stop" accepts either "target" or all: true, not both.');
+  if (input.action === 'stop' && [Boolean(input.target), Boolean(input.all), Boolean(input.orphans)].filter(Boolean).length > 1) {
+    throw new Error('INVALID_INPUT: action "stop" accepts only one of "target", all: true, or orphans: true.');
   }
   if (input.action === 'takeover' && !input.target && !input.targets?.length && !input.fromOwner) {
     throw new Error(
@@ -595,6 +601,12 @@ export async function manageWindows(
               ? 'ask'
               : 'autonomous'
             : undefined;
+        const preSpawnStore = readLineageStore(opts.stateDir);
+        const siblingIds = callerId
+          ? Object.values(preSpawnStore.nodes)
+              .filter((n) => n.parentId === callerId && n.sessionId !== peer.id && UUID_RE.test(n.sessionId))
+              .map((n) => n.sessionId)
+          : [];
         await recordSpawnLineage(opts.stateDir, {
           sessionId: peer.id,
           parentId: callerId,
@@ -610,16 +622,22 @@ export async function manageWindows(
           ...(callerId ? { parentId: callerId, ownerId: callerId, ownership: 'mine', directChild: true } : {}),
           ...(permMode ? { permissionMode: permMode } : {}),
         };
+        if (siblingIds.length > 0) {
+          decorated.siblingIds = siblingIds;
+        }
       }
     }
     return decorated;
   }
 
   if (input.action === 'list') {
+    // Silently auto-prune confirmed-dead launch debris without touching durable saved offline windows.
     const staleBeforeList = scanStaleInstances(opts.stateDir);
-    const { brokerOnline, allPeers } = await listBothRuntimes(opts, { skipPrune: true });
-    const store = readLineageStore(opts.stateDir);
-    const brokenLinks = findBrokenLinks(store);
+    if (staleBeforeList.length > 0) {
+      removeStaleInstances(staleBeforeList);
+    }
+    await repairBrokenLinks(opts.stateDir).catch(() => undefined);
+    const { brokerOnline, allPeers } = await listBothRuntimes(opts);
     const effectiveScope: 'mine' | 'all' = input.scope ?? (agentScoped ? 'mine' : 'all');
 
     let peers = input.runtime ? allPeers.filter((p) => p.runtime === input.runtime) : allPeers;
@@ -627,7 +645,9 @@ export async function manageWindows(
       peers = peers.filter((p) => p.ownership === 'mine');
     }
 
-    const orphanedLiveCount = allPeers.filter((p) => p.managed && p.status === 'online' && p.ownership === 'orphan').length;
+    const orphanedLiveCount = brokerOnline
+      ? allPeers.filter((p) => p.managed && p.status === 'online' && p.ownership === 'orphan').length
+      : 0;
     return {
       ok: true,
       action: 'listed',
@@ -637,71 +657,126 @@ export async function manageWindows(
       peers,
       leftoverSummary: {
         orphanedLiveCount,
-        staleDeadCount: staleBeforeList.length,
-        brokenLinkCount: brokenLinks.length,
+        staleDeadCount: 0,
+        brokenLinkCount: 0,
       },
     };
   }
 
   if (input.action === 'wake') {
-    const query = input.target!.trim();
-    const { allPeers } = await listBothRuntimes(opts);
-    const allMatches = resolvePeerQuery(allPeers, query, input.runtime);
+    const rawQueries = (
+      input.targets && input.targets.length > 0
+        ? input.targets
+        : (input.target ?? '').split(',')
+    )
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (rawQueries.length === 0) {
+      throw new Error('INVALID_INPUT: action "wake" requires at least one window name or UUID.');
+    }
 
-    let candidates = allMatches;
-    if (agentScoped && callerId) {
-      const ownedMatches = allMatches.filter((p) => p.ownership === 'mine');
-      if (ownedMatches.length === 0 && allMatches.length > 0) {
-        const first = allMatches[0];
+    const { allPeers } = await listBothRuntimes(opts);
+    const wakeOne = async (query: string) => {
+      const allMatches = resolvePeerQuery(allPeers, query, input.runtime);
+      const ownedMatches = callerId ? allMatches.filter((p) => p.ownership === 'mine') : [];
+      const candidates = ownedMatches.length > 0 ? ownedMatches : allMatches;
+      if (candidates.length === 0) {
         throw new Error(
-          `NOT_IN_LINEAGE: "${first.name || first.id}" (${runtimeDisplayLabel(first.runtime)}) is ${formatOwnerPhrase(first)}, not in your lineage. Ask the user to approve taking it over with comms_windows({ action: "takeover", target: "${first.id}" }).`,
+          `PEER_NOT_FOUND: no saved or online ${input.runtime ? runtimeDisplayLabel(input.runtime) : 'Pi or Antigravity'} window matching "${query}". Run comms_windows({ action: "list", scope: "all" }) to inspect all windows.`,
         );
       }
-      candidates = ownedMatches;
-    }
-
-    if (candidates.length === 0) {
-      throw new Error(
-        `PEER_NOT_FOUND: no saved or online ${input.runtime ? runtimeDisplayLabel(input.runtime) : 'Pi or Antigravity'} window matching "${query}"${agentScoped ? ' in your lineage' : ''}. Run comms_windows({ action: "list", scope: "all" }) to inspect all windows.`,
-      );
-    }
-    if (candidates.length > 1) {
-      const ordered = [...candidates].sort((a, b) => (a.runtime === 'pi' ? 0 : 1) - (b.runtime === 'pi' ? 0 : 1));
-      throw new Error(
-        `AMBIGUOUS_PEER: multiple windows match "${query}": ${ordered.map(formatCandidate).join('; ')}. Pass an exact UUID or runtime ("pi" or "agy").`,
-      );
-    }
-
-    const chosen = candidates[0];
-    const store = readLineageStore(opts.stateDir);
-    const savedPermMode = store.nodes[chosen.id]?.permissionMode;
-    const resolvedInput: WindowManageInput = {
-      ...input,
-      target: chosen.id,
-      ...(chosen.runtime === 'agy' && input.askPermissions === undefined && savedPermMode === 'ask'
-        ? { askPermissions: true }
-        : {}),
+      if (candidates.length > 1) {
+        const ordered = [...candidates].sort((a, b) => (a.runtime === 'pi' ? 0 : 1) - (b.runtime === 'pi' ? 0 : 1));
+        throw new Error(
+          `AMBIGUOUS_PEER: multiple windows match "${query}": ${ordered.map(formatCandidate).join('; ')}. Pass an exact UUID or runtime ("pi" or "agy").`,
+        );
+      }
+      const chosen = candidates[0]!;
+      const store = readLineageStore(opts.stateDir);
+      const savedPermMode = store.nodes[chosen.id]?.permissionMode;
+      const resolvedInput: WindowManageInput = {
+        ...input,
+        target: chosen.id,
+        targets: undefined,
+        ...(chosen.runtime === 'agy' && input.askPermissions === undefined && savedPermMode === 'ask'
+          ? { askPermissions: true }
+          : {}),
+      };
+      const raw =
+        chosen.runtime === 'pi'
+          ? await runPiAction(resolvedInput, opts)
+          : await runAgyAction(resolvedInput, opts);
+      const decorated = decorateSingleResult(raw, chosen.runtime);
+      // Only reparent when actually waking an offline window that is NOT owned by another active chat.
+      // Never steal ownership of a live chat's active worker or an already-online window via wake.
+      if (decorated.action === 'woken' && callerId && chosen.id !== callerId && chosen.ownership !== 'other') {
+        await reparentTargets(
+          opts.stateDir,
+          [{ sessionId: chosen.id, runtime: chosen.runtime, name: chosen.name, cwd: chosen.cwd }],
+          callerId,
+          {
+            newParentName: opts.callerName,
+            newParentRuntime: opts.defaultRuntime,
+          },
+        ).catch(() => undefined);
+      }
+      if (decorated.action === 'woken' && callerId && chosen.ownership !== 'other' && !isParentRevoked(store, callerId, chosen.id)) {
+        decorated.autoApproveOnWake = true;
+      }
+      return decorated;
     };
-    const raw =
-      chosen.runtime === 'pi'
-        ? await runPiAction(resolvedInput, opts)
-        : await runAgyAction(resolvedInput, opts);
-    const decorated = decorateSingleResult(raw, chosen.runtime);
-    if (
-      decorated.action === 'woken' &&
-      agentScoped &&
-      callerId &&
-      chosen.directChild &&
-      !isParentRevoked(store, callerId, chosen.id)
-    ) {
-      decorated.autoApproveOnWake = true;
+
+    if (rawQueries.length === 1 && !input.targets) {
+      return wakeOne(rawQueries[0]!);
     }
-    return decorated;
+
+    const woken: Array<Record<string, unknown>> = [];
+    const errors: string[] = [];
+    for (const q of rawQueries) {
+      try {
+        woken.push(await wakeOne(q));
+      } catch (err) {
+        errors.push(`${q}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (woken.length === 0 && errors.length > 0) {
+      throw new Error(errors.join('; '));
+    }
+    return {
+      ok: errors.length === 0,
+      action: 'woken_batch',
+      woken,
+      ...(errors.length > 0 ? { errors } : {}),
+    };
   }
 
   if (input.action === 'stop') {
-    const { allPeers } = await listBothRuntimes(opts);
+    const { brokerOnline, allPeers } = await listBothRuntimes(opts);
     const store = readLineageStore(opts.stateDir);
+
+    if (input.orphans) {
+      if (!brokerOnline) {
+        throw new Error('BROKER_UNAVAILABLE: cannot confirm orphaned window owners while broker is offline.');
+      }
+      const orphanLive = allPeers.filter(
+        (p) =>
+          p.managed &&
+          p.status === 'online' &&
+          p.ownership === 'orphan' &&
+          (!input.runtime || p.runtime === input.runtime),
+      );
+      const { stopped, errors } = await stopResolvedList(orphanLive, opts);
+      if (errors.length > 0) {
+        throw new Error(`STOP_FAILED: ${errors.join('; ')}`);
+      }
+      return {
+        ok: true,
+        action: 'stopped',
+        ...(input.runtime ? { runtime: input.runtime } : {}),
+        scope: 'orphans',
+        stopped,
+      };
+    }
 
     if (input.all) {
       if (agentScoped && callerId) {
@@ -1140,9 +1215,28 @@ export function formatWindowManageResult(
     return `${verb}: ${label}${peer.cwd ? ` [${peer.cwd}]` : ''}.${pluginNote}${permNote}${transcriptNote}${approvalNote}${duplicateNote}`;
   }
 
+  if (obj.action === 'woken_batch') {
+    const wokenList = Array.isArray((obj as { woken?: unknown }).woken)
+      ? ((obj as { woken: Array<Record<string, unknown>> }).woken)
+      : [];
+    const errors = Array.isArray((obj as { errors?: unknown }).errors)
+      ? ((obj as { errors: string[] }).errors)
+      : [];
+    const lines = wokenList.map((item) => `- ${formatWindowManageResult(item, isApprovedPeer, opts)}`);
+    for (const err of errors) {
+      lines.push(`- Error: ${err}`);
+    }
+    return `Wake batch (${wokenList.length} succeeded${errors.length ? `, ${errors.length} failed` : ''}):\n${lines.join('\n')}`;
+  }
+
   if (obj.action === 'stopped') {
     const list = obj.stopped ?? [];
     if (list.length === 0) {
+      if ((obj.scope as string | undefined) === 'orphans') {
+        return obj.runtime
+          ? `No running orphaned ${runtimeDisplayLabel(obj.runtime)} windows.`
+          : 'No running orphaned windows.';
+      }
       if (obj.scope === 'mine') {
         return obj.runtime
           ? `No running managed ${runtimeDisplayLabel(obj.runtime)} windows in your lineage.`

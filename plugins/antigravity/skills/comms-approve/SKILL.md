@@ -1,19 +1,15 @@
 ---
 name: comms-approve
-description: Human-only slash command to approve exact peer contact for Antigravity ↔ Antigravity and Antigravity ↔ Pi communication.
+description: Human-only slash command to permanently approve one or more peers for Antigravity ↔ Antigravity and Antigravity ↔ Pi communication.
 ---
 
 # Approve pi-comms Contact
 <!-- pi-comms:comms-approve -->
 
-This command is intercepted locally by the `pi-comms` `PreInvocation` hook before reaching the model so contact approval stays strictly under human control.
-
-Requirements:
-- Run `/pi-comms:comms-connect` first (or launch with `pi-comms-agy`).
-- The target peer must be **online** on the shared broker to create an approval; wrap names containing spaces in quotes (for example, `"Reviewer A"`), or pass the exact UUID shown by `/pi-comms:comms-approve`.
+Intercepted locally by the `pi-comms` `PreInvocation` hook before reaching the model (0 LLM calls). Approvals are durable forever across restarts until deliberately revoked via `/pi-comms:comms-revoke`, and work for both online and offline peers. If a `comms_message` send was just blocked on approval, approving automatically dispatches the pending message.
 
 Usage:
-
 - `/pi-comms:comms-approve` — list visible peers and current approval status
-- `/pi-comms:comms-approve <peer-id|name> [topic]` — approve and remember across restarts (default; `--remember` is accepted explicitly)
-- `/pi-comms:comms-approve <peer-id|name> --session [topic]` — approve for this session only
+- `/pi-comms:comms-approve <peer-id|name> [topic]` — approve permanently until revoked
+- `/pi-comms:comms-approve alice, bob, carol [--mesh] [topic]` — bulk-approve multiple peers (`--mesh` also connects them to each other)
+- `/pi-comms:comms-approve all [--mesh]` — approve all online peers permanently

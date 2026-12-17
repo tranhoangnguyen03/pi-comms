@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.7.0] - 2026-12-17
+
+- **Unified flat broker pair lookup table (`pair-approvals.json` v3):**
+  - Every pair approval is now permanent on disk (`1`) forever across peer reloads, normal exits, and broker restarts until deliberately revoked (`0`) from either side — eliminating ephemeral session-only expiry, online-only approval gates, and mandatory topic prompts.
+  - Deliberate revocations persist as durable `0` tombstones (including idempotent import of legacy `lineage.json` `revokedParents`) that always override automatic spawn/wake grants, bulk `--mesh`, and local trust until explicit human re-approval.
+  - Add broker-wide local trust policy toggle (`/comms trust local|pair` in Pi, `/pi-comms:comms-trust local|pair` in Antigravity) with persisted `trustRevision` and cross-scope live updates.
+  - Support comma-separated bulk approve/revoke, `all`, and `--mesh` linking in both Pi and Antigravity, plus full broker pair carry-over (`1` approvals and `0` revocations) across `/new` and `/clear`.
+- **Durable Antigravity (`agy`) connectivity:**
+  - Opt in once globally (`agy-state/config.json` `autoConnect: true`) and stay connected across restarts, `/clear`, and new chats until explicit `/pi-comms:comms-disconnect` (which disconnects the current chat and stops new chats from auto-connecting without breaking other already-running windows).
+  - Fix POSIX run-dir `TMPDIR` drift across Orca sandbox runs, live IPC ping over stale `mcp-state.json`, typed LS auth/transport error recovery, and `A -> B -> A` chat switching without permanent `E_CONVERSATION_FENCED` lockout.
+- **Native `ask_question` flows in Antigravity & Pi bulk approval dialog:**
+  - Antigravity proactively uses native `ask_question` cards (host-verified by `hook.js` on `PostToolUse` + `PreInvocation` fallback with per-step deduplication) for first-time connect, single & 1-card bulk contact approval (+ local trust & automatic retained-draft dispatch), ambiguous peer/window picking, and plain-English revoke/trust/disconnect.
+  - Pi `comms_ask` opens one single bulk approval dialog (`Allow all N & remember`, `Allow all local sessions`, `Choose one by one`, or `Decline all`) when asking 2+ unapproved peers.
+- **Flat window management & zero bureaucratic rituals:**
+  - Silently auto-prune confirmed-dead launch debris on `list`, `wake`, and `stop`; add bulk `wake` (`targets[]`) with non-revoked auto-approval and `stop --orphans`; run `takeover`, `takeover_orphans`, and `prune_only` directly without nagging modals (keeping confirmation only when closing live orphaned OS windows).
+  - Burn core anti-sandbagging and zero-friction engineering principles into `AGENTS.md` and `docs/PRINCIPLES.md`.
+
 ## [0.6.1] - 2026-12-13
 
 - **Lineage-based window authority & multi-squad isolation:**

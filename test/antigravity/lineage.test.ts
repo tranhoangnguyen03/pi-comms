@@ -316,19 +316,11 @@ if (sub === 'spawn') {
   assert.equal(allAPeers.find((p) => p.id === orphanAgy)?.ownership, 'orphan');
   assert.equal((listAllA.leftoverSummary as { orphanedLiveCount: number }).orphanedLiveCount, 1);
 
-  // 3. Main A cannot stop or wake Main B's workerB
+  // 3. Main A cannot stop Main B's workerB, but CAN directly wake saved windows without a takeover ceremony.
   await assert.rejects(
     () =>
       manageWindows(
         { action: 'stop', target: workerB },
-        { ...baseOpts, callerId: mainA, callerName: 'main-a', authority: 'agent' },
-      ),
-    /NOT_IN_LINEAGE/,
-  );
-  await assert.rejects(
-    () =>
-      manageWindows(
-        { action: 'wake', target: workerB },
         { ...baseOpts, callerId: mainA, callerName: 'main-a', authority: 'agent' },
       ),
     /NOT_IN_LINEAGE/,
@@ -359,7 +351,7 @@ if (sub === 'spawn') {
   assert.equal((stoppedA.stopped as Array<{ id: string }>).length, 1);
   assert.equal((stoppedA.stopped as Array<{ id: string }>)[0].id, workerA);
 
-  // 6. Read-only list & cleanup scan detect stale dead instances and orphanAgy WITHOUT deleting files on disk!
+  // 6. Read-only cleanup scan detects stale dead instances without deleting; list silently auto-prunes dead launch debris!
   const piInstDir = join(stateDir, 'pi-instances');
   mkdirSync(piInstDir, { recursive: true });
   const staleRecordPath = join(piInstDir, 'crashed-test.json');
@@ -373,11 +365,6 @@ if (sub === 'spawn') {
       startedAt: new Date(Date.now() - 60_000).toISOString(),
     }),
   );
-  await manageWindows(
-    { action: 'list', scope: 'all' },
-    { ...baseOpts, callerId: mainB, callerName: 'main-b', authority: 'agent' },
-  );
-  assert.equal(existsSync(staleRecordPath), true, 'read-only list must not delete stale instance files');
 
   const scan = await manageWindows(
     { action: 'cleanup', mode: 'scan' },
@@ -388,6 +375,13 @@ if (sub === 'spawn') {
   assert.equal((scan.orphanedLive as Array<{ id: string }>)[0].id, orphanAgy);
   assert.equal((scan.staleDead as Array<{ name: string }>).length, 1);
   assert.match(formatWindowManageResult(scan), /old-helper/);
+
+  // Routine list silently auto-prunes dead crash debris while keeping live/saved peers intact.
+  await manageWindows(
+    { action: 'list', scope: 'all' },
+    { ...baseOpts, callerId: mainB, callerName: 'main-b', authority: 'agent' },
+  );
+  assert.equal(existsSync(staleRecordPath), false, 'list silently auto-prunes confirmed-dead launch debris');
 
   // 7. Takeover moves orphanAgy (via fromOwner "yesterday-main") to Main B cleanly
   const moved = await manageWindows(
@@ -407,7 +401,7 @@ if (sub === 'spawn') {
   assert.ok((listMineB.peers as Array<{ id: string }>).some((p) => p.id === orphanAgy));
 });
 
-test('Antigravity PreToolUse hook enforces force_ask on takeover and mutating cleanup, allows read-only scan/list', async () => {
+test('Antigravity PreToolUse hook allows routine takeover/prune/scan directly and reserves force_ask for close_orphans', async () => {
   const takeoverRes = await runHook({
     hookEventName: 'PreToolUse',
     conversationId: randomUUID(),
@@ -422,8 +416,7 @@ test('Antigravity PreToolUse hook enforces force_ask on takeover and mutating cl
   });
   assert.equal(takeoverRes.code, 0);
   const takeoverJson = JSON.parse(takeoverRes.stdout);
-  assert.equal(takeoverJson.decision, 'force_ask');
-  assert.match(takeoverJson.reason, /old-helper/);
+  assert.equal(takeoverJson.decision, 'allow');
 
   const cleanupCloseRes = await runHook({
     hookEventName: 'PreToolUse',

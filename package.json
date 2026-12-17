@@ -1,6 +1,6 @@
 {
   "name": "pi-comms",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "author": "Tran Hoang Nguyen",
   "repository": {
     "type": "git",
@@ -48,7 +48,8 @@
     "THIRD-PARTY-NOTICES.md",
     "docs/BASE-3.md",
     "docs/INTEGRATION.md",
-    "docs/PIG-CROSS-HOME-QUALIFICATION.md"
+    "docs/PIG-CROSS-HOME-QUALIFICATION.md",
+    "docs/PRINCIPLES.md"
   ],
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

@@ -26,6 +26,49 @@ export interface PeerRegistryRecord {
   updatedAt: string;
 }
 
+export interface AgyConfigRecord {
+  formatVersion: 1;
+  autoConnect: boolean;
+  updatedAt: string;
+}
+
+export function readAgyConfig(stateDir: string): AgyConfigRecord | null {
+  const filePath = join(stateDir, 'config.json');
+  if (!existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<AgyConfigRecord>;
+    if (parsed?.formatVersion === 1 && typeof parsed.autoConnect === 'boolean') {
+      return {
+        formatVersion: 1,
+        autoConnect: parsed.autoConnect,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeAgyConfig(stateDir: string, autoConnect: boolean): AgyConfigRecord {
+  const filePath = join(stateDir, 'config.json');
+  const record: AgyConfigRecord = {
+    formatVersion: 1,
+    autoConnect,
+    updatedAt: new Date().toISOString(),
+  };
+  writeAtomicPrivateJson(filePath, record);
+  return record;
+}
+
+export function isAgyAutoConnectEnabled(stateDir: string): boolean {
+  return readAgyConfig(stateDir)?.autoConnect === true;
+}
+
+export function isAgyExplicitlyDisconnected(stateDir: string): boolean {
+  return readAgyConfig(stateDir)?.autoConnect === false;
+}
+
 interface LegacyPeerRegistryFile {
   formatVersion: 1;
   peers: Record<string, PeerRegistryRecord>;

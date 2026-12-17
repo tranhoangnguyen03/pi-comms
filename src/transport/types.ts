@@ -2,10 +2,22 @@ export const EXTENSION_BUS_FEATURE = "extension-bus-v1";
 export const EXACT_SEND_FEATURE = "exact-send-v1";
 export const PAIR_APPROVAL_FEATURE = "pair-consent-v1";
 export const DURABLE_MAILBOX_FEATURE = "durable-mailbox-v1";
-/** Approved (this runtime or remembered) or not approved. There is no stored refusal. */
+export const PAIR_TABLE_V3_FEATURE = "pair-table-v3";
+/** Approved (`remembered` = 1) or not approved (`none`, with `revoked: true` = 0). `session` is accepted only for wire compatibility with older clients. */
 export type PairMode = "session" | "remembered" | "none";
-/** Why a pair_update reports `none`: an owner ended it, or a runtime left. */
-export interface PairStatus { peer: string; mode: PairMode; revision: number; context?: string; reason?: "ended" | "expired" }
+/** Pair status in the broker's durable lookup table. */
+export interface PairStatus {
+  peer: string;
+  mode: PairMode;
+  revision: number;
+  context?: string;
+  revoked?: boolean;
+  reason?: "ended" | "expired";
+}
+export interface PairTrustState {
+  defaultAllow: boolean;
+  revision: number;
+}
 /** Broker refused a register because another live process holds the session id. */
 export const SESSION_HELD_ERROR_CODE = "E_SESSION_HELD";
 
@@ -68,6 +80,8 @@ export interface SessionInfo {
   pairConsentV1?: boolean;
   /** F12 persistent-receipt support; older peers cannot accept durable mailbox offers. */
   durableMailboxV1?: boolean;
+  /** v0.7 durable lookup-table pair consent + trust updates support. */
+  pairTableV3?: boolean;
   /** Live context-window usage, pushed via presence from the source session's
    *  getContextUsage(). contextPct is 0..100 (rounded); contextTokens /
    *  contextWindow are raw token counts. All optional: unknown right after a
@@ -186,7 +200,10 @@ export type ClientMessage =
   | { type: "cancel_message"; messageId: string }
   | { type: "cancel_ask"; messageId: string }
   | { type: "pair_list"; requestId: string }
-  | { type: "pair_decide"; requestId: string; peerId: string; mode: PairMode; context: string }
+  | { type: "pair_decide"; requestId: string; peerId: string; mode: PairMode; context: string; explicit?: boolean }
+  | { type: "pair_decide_many"; requestId: string; peerIds: string[]; mode: PairMode; context?: string; explicit?: boolean; mesh?: boolean; meshAnchorId?: string }
+  | { type: "pair_carry_over"; requestId: string; fromSessionId: string; toSessionId: string }
+  | { type: "pair_trust_set"; requestId: string; defaultAllow: boolean }
   | { type: "presence"; name?: string; runtimeFallbackAlias?: boolean; status?: string; model?: string; contextPct?: number | null; contextTokens?: number | null; contextWindow?: number | null }
   | {
       type: "extension_publish";
@@ -206,9 +223,13 @@ export type ClientMessage =
 
 export type BrokerMessage =
   | ({ type: "registered"; sessionId: string; features?: string[] } & BrokerRuntimeInfo)
-  | { type: "pair_list_result"; requestId: string; items?: PairStatus[]; error?: string }
+  | { type: "pair_list_result"; requestId: string; items?: PairStatus[]; defaultAllow?: boolean; trustRevision?: number; error?: string }
   | { type: "mailbox_evidence_result"; requestId: string; items: BrokerMailEvidence[] }
   | { type: "pair_decision_result"; requestId: string; status?: PairStatus; error?: string }
+  | { type: "pair_batch_result"; requestId: string; statuses?: PairStatus[]; error?: string }
+  | { type: "pair_carry_over_result"; requestId: string; statuses?: PairStatus[]; copied?: number; error?: string }
+  | { type: "pair_trust_result"; requestId: string; defaultAllow?: boolean; revision?: number; error?: string }
+  | { type: "pair_trust_update"; defaultAllow: boolean; revision: number }
   | { type: "pair_update"; status: PairStatus }
   | { type: "sessions"; requestId: string; sessions: SessionInfo[] }
   | { type: "message"; from: SessionInfo; message: Message }

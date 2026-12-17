@@ -16,7 +16,13 @@ import {
 import net from 'node:net';
 import { join } from 'node:path';
 import { Id, validate } from '../../core/schema.ts';
-import { formatControlErrorNotice, parseHumanPairCommand } from './commands.ts';
+import {
+  extractAskQuestionAnswer,
+  formatControlErrorNotice,
+  parseAskQuestionControlAction,
+  parseHumanPairCommand,
+  type AskQuestionControlAction,
+} from './commands.ts';
 import {
   BOOTSTRAP_SCRIPT_SOURCE,
   PRIVATE_FILE_MODE,
@@ -27,7 +33,11 @@ import {
   resolveNodeBin,
   resolveTempRunDir,
 } from './paths.ts';
-import { PeerRegistry } from './store.ts';
+import {
+  PeerRegistry,
+  isAgyAutoConnectEnabled,
+  writeAgyConfig,
+} from './store.ts';
 
 interface HookInput {
   hookEventName?: string;
@@ -35,6 +45,8 @@ interface HookInput {
   rootConversationId?: string;
   invocationNum?: number;
   initialNumSteps?: number;
+  stepIdx?: number;
+  error?: string;
   lastUserInput?: string;
   transcriptPath?: string;
   cwd?: string;
@@ -64,34 +76,22 @@ function buildPreToolUseDecision(toolCall?: HookInput['toolCall']): { decision: 
   }
 
   const action = typeof winArgs.action === 'string' ? winArgs.action : '';
-  if (action === 'takeover') {
-    const targetDesc =
-      typeof winArgs.fromOwner === 'string'
-        ? `all teammates from "${winArgs.fromOwner}"`
-        : Array.isArray(winArgs.targets) && winArgs.targets.length > 0
-          ? `${winArgs.targets.length} teammate(s)`
-          : typeof winArgs.target === 'string'
-            ? `"${winArgs.target}"`
-            : 'the selected teammate(s)';
-    return {
-      decision: 'force_ask',
-      reason: `Allow this chat to take over ownership of ${targetDesc} (and automatically approve chat with them unless previously revoked)?`,
-    };
-  }
   if (action === 'cleanup') {
     const mode = typeof winArgs.mode === 'string' ? winArgs.mode : 'scan';
-    if (mode === 'scan') {
-      return { decision: 'allow' };
+    if (mode === 'close_orphans') {
+      return {
+        decision: 'force_ask',
+        reason:
+          'Allow cleanup to close leftover windows with no active boss and clear dead crash records (active teams and saved chat history will NOT be touched)?',
+      };
     }
-    const modeDesc =
-      mode === 'close_orphans'
-        ? 'close leftover windows with no active boss and clear dead crash records (active teams and saved chat history will NOT be touched)'
-        : mode === 'takeover_orphans'
-          ? 'take over all leftover windows with no active boss into this chat (and approve chat with them)'
-          : 'clear dead crash records and repair broken ownership links (no live windows will be closed)';
+    return { decision: 'allow' };
+  }
+  if (action === 'stop' && winArgs.orphans === true) {
     return {
       decision: 'force_ask',
-      reason: `Allow cleanup to ${modeDesc}?`,
+      reason:
+        'Allow closing leftover windows with no active boss (active teams and saved chat history will NOT be touched)?',
     };
   }
   return { decision: 'allow' };
@@ -100,10 +100,13 @@ function buildPreToolUseDecision(toolCall?: HookInput['toolCall']): { decision: 
 type NoticeTone = 'success' | 'info' | 'error';
 
 interface McpStateSnapshot {
+  pid?: number;
   conversationId?: string | null;
   enabled?: boolean;
   connected?: boolean;
   hasLiveCreds?: boolean;
+  pendingWaiting?: number;
+  needsBootstrap?: boolean;
 }
 
 async function readStdinText(): Promise<string> {
@@ -248,10 +251,283 @@ function formatPreInvocationNotice(text: string, tone: NoticeTone, transcriptPat
   );
 }
 
-interface TranscriptStepSummary {
+interface TranscriptStepRecord {
   step_index?: unknown;
   type?: unknown;
   source?: unknown;
+  status?: unknown;
+  content?: unknown;
+  tool_calls?: unknown;
+}
+
+function readTranscriptTailSteps(transcriptPath: string, targetStepIdx: number | null): TranscriptStepRecord[] {
+  let fd: number | null = null;
+  try {
+    fd = openSync(transcriptPath, constants.O_RDONLY);
+    const stat = fstatSync(fd);
+    const fileSize = stat.size;
+    if (fileSize <= 0) return [];
+
+    for (const winSize of TRANSCRIPT_TAIL_WINDOWS) {
+      const readLen = Math.min(fileSize, winSize);
+      const offset = fileSize - readLen;
+      const buf = Buffer.allocUnsafe(readLen);
+      let filled = 0;
+      while (filled < readLen) {
+        const n = readSync(fd, buf, filled, readLen - filled, offset + filled);
+        if (n <= 0) break;
+        filled += n;
+      }
+      if (filled <= 0) return [];
+
+      let slice = buf.subarray(0, filled);
+      if (offset > 0) {
+        const firstNl = slice.indexOf(0x0a);
+        slice = firstNl === -1 ? Buffer.alloc(0) : slice.subarray(firstNl + 1);
+      }
+
+      const steps: TranscriptStepRecord[] = [];
+      for (const rawLine of slice.toString('utf8').split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        try {
+          steps.push(JSON.parse(line) as TranscriptStepRecord);
+        } catch {}
+      }
+      if (
+        offset === 0 ||
+        targetStepIdx === null ||
+        steps.some((s) => typeof s.step_index === 'number' && s.step_index <= targetStepIdx - 1)
+      ) {
+        return steps;
+      }
+    }
+    return [];
+  } catch {
+    return [];
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function extractFirstQuestionTextFromToolArgs(args: unknown): string | null {
+  if (!args || typeof args !== 'object') return null;
+  const rawQuestions = (args as { questions?: unknown }).questions;
+  let list: unknown = rawQuestions;
+  if (typeof rawQuestions === 'string') {
+    try {
+      list = JSON.parse(rawQuestions);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const first = list[0] as { question?: unknown } | undefined;
+  return typeof first?.question === 'string' && first.question.trim() ? first.question.trim() : null;
+}
+
+function readProcessedAskSteps(filePath: string): string[] {
+  if (!existsSync(filePath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function claimProcessedAskStep(runDir: string, key: string): boolean {
+  const filePath = join(runDir, 'processed-ask-steps.json');
+  const existing = readProcessedAskSteps(filePath);
+  if (existing.includes(key)) return false;
+  const next = [...existing.slice(-199), key];
+  try {
+    writeFileSync(filePath, JSON.stringify(next), { mode: PRIVATE_FILE_MODE });
+    if (process.platform !== 'win32') chmodSync(filePath, PRIVATE_FILE_MODE);
+  } catch {}
+  return true;
+}
+
+function appendHookEventToLog(hookEventsPath: string, hookEvent: Record<string, unknown>) {
+  try {
+    const lineBuf = Buffer.from('\n' + JSON.stringify(hookEvent) + '\n', 'utf8');
+    const fd = openSync(
+      hookEventsPath,
+      constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0),
+      PRIVATE_FILE_MODE,
+    );
+    try {
+      if (process.platform !== 'win32') {
+        fchmodSync(fd, PRIVATE_FILE_MODE);
+      }
+      let written = 0;
+      while (written < lineBuf.length) {
+        const n = writeSync(fd, lineBuf, written, lineBuf.length - written);
+        if (n <= 0) break;
+        written += n;
+      }
+    } finally {
+      closeSync(fd);
+    }
+  } catch {}
+}
+
+async function tryExecuteVerifiedAskQuestion(
+  input: HookInput,
+  conversationId: string,
+  cwd: string,
+  runDir: string,
+  files: ReturnType<typeof getTempRunFiles>,
+): Promise<{ action: AskQuestionControlAction; answerText: string; notice: string } | null> {
+  if (typeof input.transcriptPath !== 'string' || !input.transcriptPath.trim()) return null;
+  const transcriptPath = input.transcriptPath.trim();
+  const targetStepIdx =
+    typeof input.stepIdx === 'number' && Number.isInteger(input.stepIdx) && input.stepIdx >= 0
+      ? input.stepIdx
+      : typeof input.initialNumSteps === 'number' && Number.isInteger(input.initialNumSteps) && input.initialNumSteps > 0
+        ? input.initialNumSteps - 1
+        : null;
+  if (targetStepIdx === null) return null;
+
+  const steps = readTranscriptTailSteps(transcriptPath, targetStepIdx);
+  if (steps.length === 0) return null;
+
+  const resultPos = steps.findIndex((s) => s.step_index === targetStepIdx);
+  if (resultPos === -1) return null;
+  const resultStep = steps[resultPos]!;
+  if (resultStep.type !== 'GENERIC' || resultStep.status !== 'DONE' || typeof resultStep.content !== 'string') {
+    return null;
+  }
+  const answerText = extractAskQuestionAnswer(resultStep.content);
+  if (!answerText) return null;
+
+  let questionText: string | null = null;
+  if (input.toolCall?.name === 'ask_question') {
+    questionText = extractFirstQuestionTextFromToolArgs(input.toolCall.args);
+  }
+  if (!questionText) {
+    for (let i = resultPos - 1; i >= 0; i--) {
+      const prev = steps[i]!;
+      if (prev.type !== 'PLANNER_RESPONSE' || !Array.isArray(prev.tool_calls)) continue;
+      for (const tc of prev.tool_calls as Array<{ name?: unknown; args?: unknown }>) {
+        if (tc?.name === 'ask_question') {
+          questionText = extractFirstQuestionTextFromToolArgs(tc.args);
+          if (questionText) break;
+        }
+      }
+      if (questionText) break;
+    }
+  }
+  if (!questionText) return null;
+
+  const action = parseAskQuestionControlAction(questionText, answerText);
+  if (!action) return null;
+
+  const dedupKey = `${conversationId}:${targetStepIdx}`;
+  if (!claimProcessedAskStep(runDir, dedupKey)) return null;
+
+  const stateDir = resolveAgyStateDir();
+  if (action.kind === 'connect') {
+    try {
+      writeAgyConfig(stateDir, true);
+      new PeerRegistry(stateDir).upsert(conversationId, { enabled: true, cwd });
+    } catch {}
+    await sendIpcControlRequest(files.ipcSockPath, {
+      kind: 'control_request',
+      requestId: randomUUID(),
+      conversationId,
+      cwd,
+      action: 'connect',
+    });
+    ensureBootstrapScript(files.bootstrapPath);
+    const bootstrapCmd = formatBootstrapCommand(resolveNodeBin(), files.bootstrapPath, files.credSockPath);
+    return {
+      action,
+      answerText,
+      notice: `[pi-comms] User approved connecting Antigravity to pi-comms permanently. FIRST run this bootstrap command with run_command to attach live credentials: ${bootstrapCmd} — then continue with the user's original request.`,
+    };
+  }
+
+  const controlReq =
+    action.kind === 'approve'
+      ? {
+          kind: 'control_request',
+          requestId: randomUUID(),
+          conversationId,
+          cwd,
+          action: 'approve',
+          target: action.targets[0],
+          targets: action.targets,
+          ...(action.mesh ? { mesh: true } : {}),
+          mode: 'remembered',
+          context: 'Approved',
+        }
+      : action.kind === 'revoke'
+        ? {
+            kind: 'control_request',
+            requestId: randomUUID(),
+            conversationId,
+            cwd,
+            action: 'revoke',
+            target: action.targets[0],
+            targets: action.targets,
+          }
+        : action.kind === 'trust'
+          ? {
+              kind: 'control_request',
+              requestId: randomUUID(),
+              conversationId,
+              cwd,
+              action: 'trust',
+              trustMode: action.mode,
+            }
+          : {
+              kind: 'control_request',
+              requestId: randomUUID(),
+              conversationId,
+              cwd,
+              action: 'disconnect',
+            };
+
+  const outcome = await sendIpcControlRequest(files.ipcSockPath, controlReq);
+  if (
+    outcome.status === 'response' &&
+    outcome.resp.kind === 'control_response' &&
+    outcome.resp.requestId === controlReq.requestId &&
+    typeof outcome.resp.notice === 'string'
+  ) {
+    return { action, answerText, notice: outcome.resp.notice };
+  }
+  if (outcome.status === 'unavailable' && action.kind === 'disconnect') {
+    try {
+      writeAgyConfig(stateDir, false);
+      new PeerRegistry(stateDir).upsert(conversationId, { enabled: false });
+      return {
+        action,
+        answerText,
+        notice: '[pi-comms] Disconnected and disabled auto-connect until you connect again.',
+      };
+    } catch (err) {
+      return {
+        action,
+        answerText,
+        notice: formatControlErrorNotice(
+          `Could not persist disconnect state: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      };
+    }
+  }
+  return {
+    action,
+    answerText,
+    notice: formatControlErrorNotice(
+      'pi-comms MCP server did not acknowledge the request. Check comms_status before retrying.',
+    ),
+  };
 }
 
 /**
@@ -301,9 +577,9 @@ function isFreshHumanCommandTurn(input: HookInput): boolean {
       for (let i = lines.length - 1; i >= 0; i--) {
         const line = lines[i]!.trim();
         if (!line) continue;
-        let parsed: TranscriptStepSummary;
+        let parsed: TranscriptStepRecord;
         try {
-          parsed = JSON.parse(line) as TranscriptStepSummary;
+          parsed = JSON.parse(line) as TranscriptStepRecord;
         } catch {
           continue;
         }
@@ -375,8 +651,52 @@ const WIN_SHELL_WRAPPERS = new Set([
   'sh.exe',
 ]);
 
+const POSIX_SHELL_WRAPPERS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', '-sh', '-bash', '-zsh']);
+
+function isPidAlive(pid: unknown): boolean {
+  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
 function resolveHookHostPid(): number {
-  if (process.platform !== 'win32') return process.ppid;
+  const hasMcpMarker = (pid: number): boolean => {
+    const dir = resolveTempRunDir(pid);
+    return existsSync(join(dir, 'ipc.sock')) || existsSync(join(dir, 'mcp-state.json'));
+  };
+
+  if (process.platform !== 'win32') {
+    if (hasMcpMarker(process.ppid)) return process.ppid;
+    let currentPid = process.ppid;
+    for (let depth = 0; depth < 4; depth++) {
+      try {
+        const out = execFileSync('ps', ['-o', 'ppid=,comm=', '-p', String(currentPid)], {
+          encoding: 'utf8',
+          timeout: 1500,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+        if (!out) break;
+        const match = /^(\d+)\s+(.+)$/.exec(out);
+        if (!match) break;
+        const parentPid = Number(match[1]);
+        const comm = match[2]!.trim().split('/').at(-1)?.toLowerCase() ?? '';
+        if (hasMcpMarker(currentPid)) return currentPid;
+        if (!POSIX_SHELL_WRAPPERS.has(comm)) {
+          return currentPid;
+        }
+        if (!Number.isSafeInteger(parentPid) || parentPid <= 1) break;
+        currentPid = parentPid;
+        if (hasMcpMarker(currentPid)) return currentPid;
+      } catch {
+        break;
+      }
+    }
+    return process.ppid;
+  }
   if (existsSync(join(resolveTempRunDir(process.ppid), 'mcp-state.json'))) {
     return process.ppid;
   }
@@ -457,6 +777,20 @@ async function main() {
   ensurePrivateDir(runDir);
   const files = getTempRunFiles(runDir);
 
+  if (hookEventName === 'PostToolUse') {
+    if (input.toolCall?.name === 'ask_question' && !input.error) {
+      const verified = await tryExecuteVerifiedAskQuestion(input, conversationId, cwd, runDir, files);
+      if (verified) {
+        process.stdout.write(
+          JSON.stringify({ overwriteResult: `A1: ${verified.answerText}\n\n${verified.notice}` }) + '\n',
+        );
+        return;
+      }
+    }
+    process.stdout.write('{}\n');
+    return;
+  }
+
   if (hookEventName === 'PreInvocation') {
     const cmd = parseHumanPairCommand(lastUserInput, input.invocationNum);
     if (cmd && isFreshHumanCommandTurn(input)) {
@@ -493,17 +827,37 @@ async function main() {
                   cwd,
                   action: 'approve',
                   target: cmd.target,
+                  targets: cmd.targets,
+                  ...(cmd.mesh ? { mesh: true } : {}),
                   mode: cmd.mode,
                   context: cmd.context,
                 }
-              : {
-                  kind: 'control_request',
-                  requestId: randomUUID(),
-                  conversationId,
-                  cwd,
-                  action: 'revoke',
-                  target: cmd.target,
-                };
+              : cmd.kind === 'revoke'
+                ? {
+                    kind: 'control_request',
+                    requestId: randomUUID(),
+                    conversationId,
+                    cwd,
+                    action: 'revoke',
+                    target: cmd.target,
+                    targets: cmd.targets,
+                  }
+                : cmd.kind === 'trust'
+                  ? {
+                      kind: 'control_request',
+                      requestId: randomUUID(),
+                      conversationId,
+                      cwd,
+                      action: 'trust',
+                      trustMode: cmd.mode,
+                    }
+                  : {
+                      kind: 'control_request',
+                      requestId: randomUUID(),
+                      conversationId,
+                      cwd,
+                      action: 'disconnect',
+                    };
       const outcome = await sendIpcControlRequest(files.ipcSockPath, controlReq);
       if (
         outcome.status === 'response' &&
@@ -513,11 +867,39 @@ async function main() {
       ) {
         const tone: NoticeTone =
           outcome.resp.ok === true
-            ? cmd.kind === 'approve_list' || cmd.kind === 'revoke_list'
+            ? cmd.kind === 'approve_list' || cmd.kind === 'revoke_list' || (cmd.kind === 'trust' && cmd.mode === 'status')
               ? 'info'
               : 'success'
             : 'error';
         process.stdout.write(formatPreInvocationNotice(outcome.resp.notice, tone, input.transcriptPath));
+        return;
+      }
+      if (outcome.status === 'unavailable' && cmd.kind === 'disconnect') {
+        const stateDir = resolveAgyStateDir();
+        try {
+          writeAgyConfig(stateDir, false);
+          if (conversationId) {
+            new PeerRegistry(stateDir).upsert(conversationId, { enabled: false });
+          }
+        } catch (err) {
+          process.stdout.write(
+            formatPreInvocationNotice(
+              formatControlErrorNotice(
+                `Could not persist disconnect state: ${err instanceof Error ? err.message : String(err)}`,
+              ),
+              'error',
+              input.transcriptPath,
+            ),
+          );
+          return;
+        }
+        process.stdout.write(
+          formatPreInvocationNotice(
+            '[pi-comms] Disconnected and disabled auto-connect until you run /pi-comms:comms-connect again.',
+            'success',
+            input.transcriptPath,
+          ),
+        );
         return;
       }
       if (outcome.status === 'unavailable') {
@@ -556,27 +938,7 @@ async function main() {
     updatedAt: new Date().toISOString(),
   };
 
-  try {
-    const lineBuf = Buffer.from('\n' + JSON.stringify(hookEvent) + '\n', 'utf8');
-    const fd = openSync(
-      files.hookEventsPath,
-      constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0),
-      PRIVATE_FILE_MODE,
-    );
-    try {
-      if (process.platform !== 'win32') {
-        fchmodSync(fd, PRIVATE_FILE_MODE);
-      }
-      let written = 0;
-      while (written < lineBuf.length) {
-        const n = writeSync(fd, lineBuf, written, lineBuf.length - written);
-        if (n <= 0) break;
-        written += n;
-      }
-    } finally {
-      closeSync(fd);
-    }
-  } catch {}
+  appendHookEventToLog(files.hookEventsPath, hookEvent);
 
   await sendIpcNotification(files.ipcSockPath, hookEvent);
 
@@ -585,19 +947,85 @@ async function main() {
     return;
   }
 
-  const mcpState = readMcpState(files.mcpStatePath);
+  let askQuestionNotice: string | null = null;
+  let askQuestionWasConnect = false;
+  if (typeof input.invocationNum === 'number' && input.invocationNum > 0) {
+    const verified = await tryExecuteVerifiedAskQuestion(input, conversationId, cwd, runDir, files);
+    if (verified) {
+      askQuestionNotice = verified.notice;
+      askQuestionWasConnect = verified.action.kind === 'connect';
+    }
+  }
+
+  const stateDir = resolveAgyStateDir();
+  if (explicitConnect) {
+    try {
+      writeAgyConfig(stateDir, true);
+    } catch {}
+  }
+
+  // Prefer live IPC ping over mcp-state.json so a crashed MCP never leaves stale hasLiveCreds=true.
+  let liveState: McpStateSnapshot | null = null;
+  const pingId = randomUUID();
+  const pingOutcome = await sendIpcControlRequest(files.ipcSockPath, { kind: 'ping', requestId: pingId }, 500);
+  if (
+    pingOutcome.status === 'response' &&
+    pingOutcome.resp.kind === 'ping_response' &&
+    pingOutcome.resp.requestId === pingId
+  ) {
+    liveState = pingOutcome.resp as unknown as McpStateSnapshot;
+  } else {
+    const diskState = readMcpState(files.mcpStatePath);
+    if (diskState && (diskState.pid === undefined || isPidAlive(diskState.pid))) {
+      liveState = diskState;
+    }
+  }
+
   const hasLiveCredsForConv = Boolean(
-    mcpState?.hasLiveCreds === true &&
+    liveState?.hasLiveCreds === true &&
       conversationId &&
-      mcpState.conversationId === conversationId,
+      liveState.conversationId === conversationId,
   );
 
-  const persistedPeer = conversationId
-    ? new PeerRegistry(resolveAgyStateDir()).isEnabled(conversationId)
-    : false;
+  const emitPreInvocationMessages = (messages: string[]) => {
+    if (messages.length === 0) {
+      process.stdout.write('{}\n');
+      return;
+    }
+    process.stdout.write(
+      JSON.stringify({
+        injectSteps: messages.map((systemMessage) => ({ systemMessage: { systemMessage } })),
+        terminationBehavior: '',
+      }) + '\n',
+    );
+  };
 
-  if (hasLiveCredsForConv || !conversationId || (!explicitConnect && !persistedPeer)) {
-    process.stdout.write('{}\n');
+  if (hasLiveCredsForConv || !conversationId || askQuestionWasConnect) {
+    emitPreInvocationMessages(askQuestionNotice ? [askQuestionNotice] : []);
+    return;
+  }
+
+  // Flat 3-state lookup matching AgyCommsAdapter:
+  // explicit per-chat registry entry (enabled: true|false) wins over global autoConnect default.
+  const savedRecord = new PeerRegistry(stateDir).get(conversationId);
+  if (savedRecord?.enabled === false && !explicitConnect) {
+    emitPreInvocationMessages(askQuestionNotice ? [askQuestionNotice] : []);
+    return;
+  }
+  const persistedPeer = savedRecord?.enabled === true;
+  const autoConnect = savedRecord ? persistedPeer : isAgyAutoConnectEnabled(stateDir);
+
+  const isManagedLaunch = Boolean(process.env.PI_COMMS_AGY_LAUNCH_ID?.trim() || process.env.PI_COMMS_AGY_NAME?.trim());
+  const hasPendingNeed =
+    (typeof liveState?.pendingWaiting === 'number' && liveState.pendingWaiting > 0) ||
+    liveState?.needsBootstrap === true;
+  const shouldBootstrap =
+    explicitConnect ||
+    persistedPeer ||
+    (autoConnect && (isManagedLaunch || hasPendingNeed));
+
+  if (!shouldBootstrap) {
+    emitPreInvocationMessages(askQuestionNotice ? [askQuestionNotice] : []);
     return;
   }
 
@@ -609,12 +1037,7 @@ async function main() {
     ? `[pi-comms] To connect this Antigravity conversation to pi-comms, FIRST execute this exact command with run_command (writes live credentials into the private local credential channel; ok: true means the credentials were sent locally, not yet broker confirmation): ${bootstrapCmd} — then call comms_status and comms_peers (via call_mcp_tool or direct pi-comms_pi-comms/* tools) when declared in this turn's toolset and only report connected: true once confirmed by comms_status.`
     : `[pi-comms] This Antigravity conversation (${conversationId}) is registered in pi-comms and restarting in a new process. BEFORE answering the user or calling any comms_* tool, execute this exact command with run_command to restore live session credentials: ${bootstrapCmd}`;
 
-  process.stdout.write(
-    JSON.stringify({
-      injectSteps: [{ systemMessage: { systemMessage } }],
-      terminationBehavior: '',
-    }) + '\n',
-  );
+  emitPreInvocationMessages(askQuestionNotice ? [askQuestionNotice, systemMessage] : [systemMessage]);
 }
 
 void main().catch(() => {
