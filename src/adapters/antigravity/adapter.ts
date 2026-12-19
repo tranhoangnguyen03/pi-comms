@@ -137,6 +137,7 @@ export interface AdapterStatus {
   connected: boolean;
   hasLiveCreds: boolean;
   needsBootstrap: boolean;
+  hasRejectedCreds?: boolean;
   busy: boolean;
   paused: boolean;
   holdReason: string | null;
@@ -244,6 +245,8 @@ export class AgyCommsAdapter {
   private fencedHandles = new Map<string, string>();
   private liveCreds: LiveCreds | null = null;
   private needsBootstrap = false;
+  private rejectedCredsByConv = new Map<string, Set<string>>();
+  private credRevision = 0;
   private currentName: string | null = null;
   private lastSeenLsTitle: string | null = null;
   private busy = false;
@@ -298,6 +301,25 @@ export class AgyCommsAdapter {
     return isAgyAutoConnectEnabled(this.stateDir);
   }
 
+  private credFingerprint(creds: LiveCreds): string {
+    return `${creds.lsAddress}\0${creds.csrfToken}\0${creds.agentapiExe ?? ''}`;
+  }
+
+  private recordRejectedCreds(convId: string, creds: LiveCreds): void {
+    let set = this.rejectedCredsByConv.get(convId);
+    if (!set) {
+      set = new Set<string>();
+      this.rejectedCredsByConv.set(convId, set);
+    }
+    set.add(this.credFingerprint(creds));
+    this.credRevision += 1;
+  }
+
+  private hasRejectedCredsFor(convId: string): boolean {
+    const set = this.rejectedCredsByConv.get(convId);
+    return Boolean(set && set.size > 0);
+  }
+
   private ensureAutoEnabledInRegistry(convId: string): boolean {
     const existing = this.registry.get(convId);
     if (existing) return existing.enabled === true;
@@ -327,6 +349,7 @@ export class AgyCommsAdapter {
       connected: Boolean(this.client?.isConnected() && convId && this.client.sessionId === convId),
       hasLiveCreds,
       needsBootstrap: !hasLiveCreds && this.needsBootstrap,
+      hasRejectedCreds: Boolean(!hasLiveCreds && convId && this.hasRejectedCredsFor(convId)),
       busy: this.busy,
       paused: Boolean(this.runtime?.paused),
       holdReason: this.runtime?.holdReason() ?? null,
@@ -423,6 +446,21 @@ export class AgyCommsAdapter {
       this.busy = true;
       this.startBusyReconcileTimer();
       this.publishActivity(true);
+      const hasPendingLaunchClaim =
+        Boolean(process.env.PI_COMMS_AGY_LAUNCH_ID?.trim()) && !this.registry.get(convId);
+      const needsReconnect = !(
+        this.client?.isConnected() &&
+        this.client.sessionId === convId &&
+        this.claimedConvIds.has(convId)
+      );
+      if (!hasPendingLaunchClaim && needsReconnect && this.isConversationEnabled(convId)) {
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        this.reconnectDelayMs = 1000;
+        void this.ensureConnection().catch(() => undefined);
+      }
     } else if (name === 'Stop') {
       this.busy = false;
       this.stopBusyReconcileTimer();
@@ -437,7 +475,10 @@ export class AgyCommsAdapter {
     return true;
   }
 
-  async receiveLiveCredentials(creds: LiveCreds): Promise<{ ok: boolean; conversationId: string }> {
+  async receiveLiveCredentials(
+    creds: LiveCreds,
+    options?: { rejectStale?: boolean },
+  ): Promise<{ ok: boolean; conversationId: string }> {
     if (this.stopped) {
       throw new Error('CONTEXT_LOST: adapter shut down');
     }
@@ -459,14 +500,53 @@ export class AgyCommsAdapter {
     }
 
     const boundCreds: LiveCreds = { ...creds, conversationId: convId };
-    this.liveCreds = boundCreds;
-    this.needsBootstrap = false;
-    this.idleRetryCount = 0;
-    this.idleBackoffUntil = 0;
-    this.flushWakeEpoch += 1;
-    const meta = await this.getConvMeta(boundCreds).catch(() => null);
-    if (this.stopped || this.boundConvId !== convId || this.liveCreds !== boundCreds) {
-      throw new Error('CONTEXT_LOST: conversation changed while refreshing credentials');
+    const credFp = this.credFingerprint(boundCreds);
+    const rejectedSet = this.rejectedCredsByConv.get(convId);
+    const wasRejectedSameFp = Boolean(rejectedSet?.has(credFp));
+    if (options?.rejectStale && wasRejectedSameFp) {
+      return { ok: false, conversationId: convId };
+    }
+    let meta: ConversationMetadata | null;
+    if (wasRejectedSameFp) {
+      // Deliberate revalidation of a previously rejected tuple must prove the LS accepts it before marking live.
+      const startGen = this.generation;
+      const startCredRev = this.credRevision;
+      meta = await this.getConvMeta(boundCreds).catch(() => null);
+      if (
+        this.stopped ||
+        this.boundConvId !== convId ||
+        this.generation !== startGen ||
+        this.credRevision !== startCredRev ||
+        (!this.authorizedConvIds.has(convId) && !this.isConversationEnabled(convId))
+      ) {
+        throw new Error('CONTEXT_LOST: conversation changed while refreshing credentials');
+      }
+      if (meta === null) {
+        return { ok: false, conversationId: convId };
+      }
+      rejectedSet?.delete(credFp);
+      if (rejectedSet && rejectedSet.size === 0) {
+        this.rejectedCredsByConv.delete(convId);
+      }
+      this.credRevision += 1;
+      this.liveCreds = boundCreds;
+      this.needsBootstrap = false;
+      this.idleRetryCount = 0;
+      this.idleBackoffUntil = 0;
+      this.flushWakeEpoch += 1;
+      this.emitState();
+    } else {
+      this.credRevision += 1;
+      this.liveCreds = boundCreds;
+      this.needsBootstrap = false;
+      this.idleRetryCount = 0;
+      this.idleBackoffUntil = 0;
+      this.flushWakeEpoch += 1;
+      this.emitState();
+      meta = await this.getConvMeta(boundCreds).catch(() => null);
+      if (this.stopped || this.boundConvId !== convId || this.liveCreds !== boundCreds) {
+        throw new Error('CONTEXT_LOST: conversation changed while refreshing credentials');
+      }
     }
     const lsTitle = meta?.title?.trim() || null;
     const saved = this.registry.get(convId);
@@ -1248,6 +1328,7 @@ export class AgyCommsAdapter {
           const idleOutcome = await waitUntilConversationIdleResult(creds, abortIdle, 3500);
           if (idleOutcome === 'auth_or_transport_error') {
             if (this.liveCreds === creds) {
+              this.recordRejectedCreds(convId, creds);
               this.liveCreds = null;
               this.needsBootstrap = true;
               this.idleRetryCount = 0;
@@ -1391,6 +1472,7 @@ export class AgyCommsAdapter {
           const msg = error instanceof Error ? error.message : String(error);
           process.stderr.write(`pi-comms host injection failed: ${msg}\n`);
           if (/ECONNREFUSED|401|403|unauthorized|csrf|connection refused/i.test(msg) && this.liveCreds === creds) {
+            this.recordRejectedCreds(convId, creds);
             this.liveCreds = null;
             this.needsBootstrap = true;
           }

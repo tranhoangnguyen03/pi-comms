@@ -1326,3 +1326,617 @@ test('v0.7.2 hook-owned menus E2E: Card 1 -> Card 2 exact multi-select, duplicat
   assert.match(trustPost.overwriteResult, /Local trust enabled/);
   assert.equal((await callTool('comms_status')).structuredContent.data.defaultAllow, true);
 });
+
+test('auto-connect Turn-1 bootstrap fallback fires for fresh chat when hook env omits ANTIGRAVITY_LS_ADDRESS, and respects explicit disconnect', async (t) => {
+  const brokerDir = join(root, `b-ac-fb-${randomUUID().slice(0, 8)}`);
+  const runDir = join('/tmp', `pc-ac-fb-${randomUUID().slice(0, 8)}`);
+  mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
+  mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  t.after(() => {
+    rmSync(runDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+  });
+
+  const hookJs = join(repoRoot, 'plugins/antigravity/dist/hook.js');
+  const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete cleanEnv.ANTIGRAVITY_LS_ADDRESS;
+  delete cleanEnv.ANTIGRAVITY_CSRF_TOKEN;
+  delete cleanEnv.ANTIGRAVITY_CONVERSATION_ID;
+  delete cleanEnv.PI_COMMS_AGY_LAUNCH_ID;
+  delete cleanEnv.PI_COMMS_AGY_NAME;
+  cleanEnv.PI_COMMS_BROKER_DIR = brokerDir;
+  cleanEnv.PI_COMMS_AGY_RUN_DIR = runDir;
+  cleanEnv.PI_COMMS_AGY_PARENT_PID = '49901';
+
+  const freshConvId = randomUUID();
+  // Fire PreInvocation directly (no prior SessionStart, no persistedPeer, no LS env) — must inject bootstrap.mjs.
+  const out = JSON.parse(
+    execFileSync(process.execPath, [hookJs], {
+      cwd: repoRoot,
+      input: JSON.stringify({
+        hookEventName: 'PreInvocation',
+        conversationId: freshConvId,
+        invocationNum: 0,
+        lastUserInput: 'hello',
+        cwd: repoRoot,
+      }),
+      env: cleanEnv,
+      encoding: 'utf8',
+    }).trim() || '{}',
+  );
+  assert.equal(Array.isArray(out.injectSteps), true, 'fresh autoConnect chat must inject bootstrap fallback');
+  assert.match(out.injectSteps[0].systemMessage.systemMessage, /bootstrap\.mjs/);
+  assert.match(out.injectSteps[0].systemMessage.systemMessage, /Auto-connecting/);
+
+  // Mid-turn follow-up invocations (invocationNum > 0) must NOT repeat automatic bootstrap injection.
+  for (const invocationNum of [1, 2]) {
+    const midTurn = JSON.parse(
+      execFileSync(process.execPath, [hookJs], {
+        cwd: repoRoot,
+        input: JSON.stringify({
+          hookEventName: 'PreInvocation',
+          conversationId: freshConvId,
+          invocationNum,
+          lastUserInput: 'hello',
+          cwd: repoRoot,
+        }),
+        env: cleanEnv,
+        encoding: 'utf8',
+      }).trim() || '{}',
+    );
+    assert.equal(midTurn.injectSteps, undefined, `invocationNum ${invocationNum} must not repeat automatic bootstrap`);
+  }
+
+  // Explicit disconnect disables autoConnect -> fresh chat must NOT inject bootstrap.mjs.
+  writeAgyConfig(join(brokerDir, 'agy-state'), false);
+  const disconnectedConvId = randomUUID();
+  const outDisc = JSON.parse(
+    execFileSync(process.execPath, [hookJs], {
+      cwd: repoRoot,
+      input: JSON.stringify({
+        hookEventName: 'PreInvocation',
+        conversationId: disconnectedConvId,
+        invocationNum: 0,
+        lastUserInput: 'hello',
+        cwd: repoRoot,
+      }),
+      env: cleanEnv,
+      encoding: 'utf8',
+    }).trim() || '{}',
+  );
+  assert.equal(outDisc.injectSteps, undefined, 'explicitly disconnected config must not inject bootstrap fallback');
+});
+
+test('PreInvocation immediately reconnects a dropped broker connection without waiting out backoff', async (t) => {
+  const brokerDir = join(root, `b-reconn-${randomUUID().slice(0, 8)}`);
+  const stateDir = join(brokerDir, 'agy-state');
+  mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
+  const prevBroker = process.env.PI_COMMS_BROKER_DIR;
+  process.env.PI_COMMS_BROKER_DIR = brokerDir;
+
+  const convId = randomUUID();
+  const adapter = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'ReconnectLead', runState: 'RUN_STATE_IDLE' }),
+  });
+  t.after(async () => {
+    await adapter.stop().catch(() => {});
+    if (prevBroker === undefined) delete process.env.PI_COMMS_BROKER_DIR;
+    else process.env.PI_COMMS_BROKER_DIR = prevBroker;
+  });
+
+  await adapter.handleHookEvent({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot });
+  const waitConnected = async () => {
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (adapter.getStatus().connected) return true;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    return false;
+  };
+  assert.equal(await waitConnected(), true, 'initial connection should succeed');
+
+  // Simulate dropped broker socket + long backoff timer.
+  const internal = adapter as any;
+  internal.reconnectDelayMs = 30_000;
+  await internal.client?.disconnect().catch(() => undefined);
+  assert.equal(adapter.getStatus().connected, false, 'should be disconnected after simulated drop');
+
+  // PreInvocation should immediately trigger reconnect instead of waiting 30s.
+  await adapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: convId, cwd: repoRoot });
+  assert.equal(await waitConnected(), true, 'PreInvocation should immediately restore broker connection');
+});
+
+test('mcp.js ingests live LS credentials from its own env (non-blocking, verified token, respects opt-out, never revives rejected creds)', async (t) => {
+  const brokerDir = join(root, `b-mcpenv-${randomUUID().slice(0, 8)}`);
+  const runDir = join('/tmp', `pc-mcpenv-${randomUUID().slice(0, 8)}`);
+  mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
+  mkdirSync(runDir, { recursive: true, mode: 0o700 });
+
+  let rejectAuth = false;
+  let slowFirstMeta = true;
+  let lsOkCount = 0;
+  const seenTokens: string[] = [];
+  const seenConvIds: string[] = [];
+  const lsServer = http.createServer((req, res) => {
+    const token = String(req.headers['x-antigravity-csrf-token'] ?? '');
+    seenTokens.push(token);
+    let body = '';
+    req.on('data', (c) => { body += c.toString('utf8'); });
+    req.on('end', () => {
+      try {
+        const parsed = JSON.parse(body || '{}');
+        if (typeof parsed.conversationId === 'string') seenConvIds.push(parsed.conversationId);
+      } catch {}
+      const respond = () => {
+        if (rejectAuth || token !== 'tok-mcp-env') {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        lsOkCount += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ annotations: { title: 'McpEnvChat' }, state: { runState: 'RUN_STATE_IDLE' } }));
+      };
+      if (slowFirstMeta) {
+        slowFirstMeta = false;
+        setTimeout(respond, 650);
+      } else {
+        respond();
+      }
+    });
+  });
+  await new Promise<void>((r) => lsServer.listen(0, '127.0.0.1', r));
+  const lsAddr = `127.0.0.1:${(lsServer.address() as { port: number }).port}`;
+
+  const mcpJs = join(repoRoot, 'plugins/antigravity/dist/mcp.js');
+  const hookJs = join(repoRoot, 'plugins/antigravity/dist/hook.js');
+  const cleanBase: NodeJS.ProcessEnv = { ...process.env };
+  delete cleanBase.ANTIGRAVITY_LS_ADDRESS;
+  delete cleanBase.ANTIGRAVITY_CSRF_TOKEN;
+  delete cleanBase.ANTIGRAVITY_CONVERSATION_ID;
+  cleanBase.PI_COMMS_BROKER_DIR = brokerDir;
+  cleanBase.PI_COMMS_AGY_RUN_DIR = runDir;
+  cleanBase.PI_COMMS_AGY_PARENT_PID = '49902';
+
+  const mcpProc = spawn(process.execPath, [mcpJs], {
+    cwd: repoRoot,
+    env: {
+      ...cleanBase,
+      ANTIGRAVITY_LS_ADDRESS: lsAddr,
+      ANTIGRAVITY_CSRF_TOKEN: 'tok-mcp-env',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let rpcId = 0;
+  let buf = '';
+  const pending = new Map<number, (v: any) => void>();
+  mcpProc.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (typeof msg.id === 'number' && pending.has(msg.id)) {
+          const fn = pending.get(msg.id)!;
+          pending.delete(msg.id);
+          fn(msg);
+        }
+      } catch {}
+    }
+  });
+  const rpc = (method: string, params: Record<string, unknown> = {}) =>
+    new Promise<any>((res, rej) => {
+      const id = ++rpcId;
+      const timer = setTimeout(() => rej(new Error(`RPC timeout: ${method}`)), 10000);
+      pending.set(id, (msg) => { clearTimeout(timer); res(msg); });
+      mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  const callTool = async (name: string, args: Record<string, unknown> = {}) =>
+    (await rpc('tools/call', { name, arguments: args })).result;
+
+  const peerClient = new IntercomClient();
+  const prevBroker = process.env.PI_COMMS_BROKER_DIR;
+  process.env.PI_COMMS_BROKER_DIR = brokerDir;
+
+  t.after(async () => {
+    if (prevBroker === undefined) delete process.env.PI_COMMS_BROKER_DIR;
+    else process.env.PI_COMMS_BROKER_DIR = prevBroker;
+    await peerClient.disconnect().catch(() => undefined);
+    if (mcpProc.exitCode === null) {
+      const exited = new Promise<void>((r) => mcpProc.once('exit', () => r()));
+      mcpProc.kill('SIGTERM');
+      await Promise.race([exited, new Promise<void>((r) => setTimeout(r, 2000))]);
+    }
+    await new Promise<void>((r) => lsServer.close(() => r()));
+    rmSync(runDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 50 });
+  });
+
+  await rpc('initialize', { protocolVersion: '2025-11-25', clientInfo: { name: 'test', version: '1' } });
+  const convId = randomUUID();
+
+  // Hook has NO ANTIGRAVITY_LS_ADDRESS, but mcp.js does.
+  // Fire PreInvocation IMMEDIATELY after SessionStart (while 650ms LS metadata is still in flight)
+  // to prove non-blocking ingest keeps ping responsive and avoids redundant bootstrap.mjs.
+  execFileSync(process.execPath, [hookJs], {
+    cwd: repoRoot,
+    input: JSON.stringify({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot }),
+    env: cleanBase,
+    encoding: 'utf8',
+  });
+  const preImmediate = JSON.parse(
+    execFileSync(process.execPath, [hookJs], {
+      cwd: repoRoot,
+      input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: convId, invocationNum: 0, lastUserInput: 'hi', cwd: repoRoot }),
+      env: cleanBase,
+      encoding: 'utf8',
+    }).trim() || '{}',
+  );
+  assert.equal(preImmediate.injectSteps, undefined, 'immediate PreInvocation during slow LS metadata must not inject bootstrap.mjs');
+
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const st = (await callTool('comms_status')).structuredContent.data;
+    if (st.connected && st.hasLiveCreds && st.name === 'McpEnvChat') break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const st = (await callTool('comms_status')).structuredContent.data;
+  assert.equal(st.enabled, true);
+  assert.equal(st.connected, true);
+  assert.equal(st.hasLiveCreds, true, 'mcp.js should ingest live creds from its own env');
+  assert.equal(st.name, 'McpEnvChat', 'LS metadata title should be fetched using mcp.js env creds');
+  assert.ok(seenTokens.includes('tok-mcp-env'), 'LS request must carry the CSRF token from mcp.js env');
+  assert.ok(seenConvIds.includes(convId), 'LS request must target the bound conversationId');
+
+  // A -> B -> A chat switch must re-ingest valid mcp.js env creds when returning to A (not treated as rejected).
+  const convB = randomUUID();
+  execFileSync(process.execPath, [hookJs], {
+    cwd: repoRoot,
+    input: JSON.stringify({ hookEventName: 'SessionStart', conversationId: convB, cwd: repoRoot }),
+    env: cleanBase,
+    encoding: 'utf8',
+  });
+  execFileSync(process.execPath, [hookJs], {
+    cwd: repoRoot,
+    input: JSON.stringify({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot }),
+    env: cleanBase,
+    encoding: 'utf8',
+  });
+  const switchDeadline = Date.now() + 5000;
+  while (Date.now() < switchDeadline) {
+    const cur = (await callTool('comms_status')).structuredContent.data;
+    if (cur.conversationId === convId && cur.hasLiveCreds && cur.connected) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const afterReturnA = (await callTool('comms_status')).structuredContent.data;
+  assert.equal(afterReturnA.conversationId, convId);
+  assert.equal(afterReturnA.hasLiveCreds, true, 'valid mcp.js env creds must re-ingest after A -> B -> A switch');
+
+  // Now simulate token rotation (LS starts returning 401) and send an approved message so flush clears liveCreds.
+  const peerId = randomUUID();
+  await connect(
+    peerId,
+    {
+      name: 'env-tester',
+      runtime: 'pi',
+      cwd: repoRoot,
+      model: 'test',
+      pid: process.pid,
+      startedAt: Date.now(),
+      lastActivity: Date.now(),
+      runtimeId: randomUUID(),
+      pairConsentV1: true,
+      durableMailboxV1: true,
+      pairTableV3: true,
+    },
+    peerClient,
+    brokerUrl,
+  );
+  await peerClient.decidePair(convId, 'remembered', 'test');
+  const sessions = await peerClient.listSessions();
+  const targetSession = sessions.find((s) => s.id === convId);
+  assert.ok(targetSession, 'mcp.js session must appear in broker listSessions');
+  rejectAuth = true;
+  const authMsgId = randomUUID();
+  const sendRes = await peerClient.sendExact(convId, targetSession.runtimeId, {
+    messageId: authMsgId,
+    text: JSON.stringify({
+      id: authMsgId,
+      exchange: randomUUID(),
+      subject: 'auth-rot',
+      text: 'trigger idle auth failure',
+      refs: [],
+      replyTo: null,
+      corrects: null,
+      createdAt: new Date().toISOString(),
+    }),
+  }, 'async');
+  assert.equal(sendRes.delivered, true, `sendExact must deliver to mcp.js: ${JSON.stringify(sendRes)}`);
+  // Fire Stop so adapter attempts flush against 401 LS and clears liveCreds + sets needsBootstrap=true.
+  execFileSync(process.execPath, [hookJs], {
+    cwd: repoRoot,
+    input: JSON.stringify({ hookEventName: 'Stop', conversationId: convId, terminationReason: 'NO_TOOL_CALL', cwd: repoRoot }),
+    env: cleanBase,
+    encoding: 'utf8',
+  });
+  const authDeadline = Date.now() + 5000;
+  while (Date.now() < authDeadline) {
+    const cur = (await callTool('comms_status')).structuredContent.data;
+    if (!cur.hasLiveCreds && cur.needsBootstrap) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const afterAuthFail = (await callTool('comms_status')).structuredContent.data;
+  assert.equal(afterAuthFail.hasLiveCreds, false, '401 must clear stale liveCreds');
+  assert.equal(afterAuthFail.needsBootstrap, true, '401 must set needsBootstrap=true');
+
+  // Next PreInvocation (even if hook inherits the same stale LS env) must NOT reinstall the rejected tuple — it must prompt for bootstrap recovery.
+  const preAfterAuthFail = JSON.parse(
+    execFileSync(process.execPath, [hookJs], {
+      cwd: repoRoot,
+      input: JSON.stringify({ hookEventName: 'PreInvocation', conversationId: convId, invocationNum: 0, lastUserInput: 'next', cwd: repoRoot }),
+      env: {
+        ...cleanBase,
+        ANTIGRAVITY_LS_ADDRESS: lsAddr,
+        ANTIGRAVITY_CSRF_TOKEN: 'tok-mcp-env',
+      },
+      encoding: 'utf8',
+    }).trim() || '{}',
+  );
+  assert.equal(Array.isArray(preAfterAuthFail.injectSteps), true, 'rejected env creds must not suppress bootstrap recovery');
+  assert.match(preAfterAuthFail.injectSteps[0].systemMessage.systemMessage, /bootstrap\.mjs/);
+  const statusStillCleared = (await callTool('comms_status')).structuredContent.data;
+  assert.equal(statusStillCleared.hasLiveCreds, false, 'rejected env tuple must not be reinstalled on next PreInvocation');
+  assert.equal(statusStillCleared.hasRejectedCreds, true, 'adapter status must report hasRejectedCreds=true after 401');
+
+  // Explicit /pi-comms:comms-connect after rejection must also fall through to bootstrap.mjs instead of silently pushing stale hook env.
+  const explicitAfterAuthFail = JSON.parse(
+    execFileSync(process.execPath, [hookJs], {
+      cwd: repoRoot,
+      input: JSON.stringify({
+        hookEventName: 'PreInvocation',
+        conversationId: convId,
+        invocationNum: 0,
+        lastUserInput: '/pi-comms:comms-connect',
+        cwd: repoRoot,
+      }),
+      env: {
+        ...cleanBase,
+        ANTIGRAVITY_LS_ADDRESS: lsAddr,
+        ANTIGRAVITY_CSRF_TOKEN: 'tok-mcp-env',
+      },
+      encoding: 'utf8',
+    }).trim() || '{}',
+  );
+  assert.equal(Array.isArray(explicitAfterAuthFail.injectSteps), true, 'explicit /comms-connect after rejection must prompt bootstrap.mjs');
+  assert.match(explicitAfterAuthFail.injectSteps[0].systemMessage.systemMessage, /bootstrap\.mjs/);
+
+  // SessionStart with stale hook env must also be refused by credServer (source: 'hook_env').
+  execFileSync(process.execPath, [hookJs], {
+    cwd: repoRoot,
+    input: JSON.stringify({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot }),
+    env: {
+      ...cleanBase,
+      ANTIGRAVITY_LS_ADDRESS: lsAddr,
+      ANTIGRAVITY_CSRF_TOKEN: 'tok-mcp-env',
+    },
+    encoding: 'utf8',
+  });
+  const afterStaleSessionStart = (await callTool('comms_status')).structuredContent.data;
+  assert.equal(afterStaleSessionStart.hasLiveCreds, false, 'SessionStart with stale hook env must not reinstall rejected creds');
+  assert.equal(afterStaleSessionStart.hasRejectedCreds, true);
+
+  // Deliberate bootstrap.mjs while LS is STILL returning 401 must keep credentials non-live and needsBootstrap=true.
+  const actualRunDir = resolveTempRunDir(process.pid, cleanBase);
+  execFileSync(process.execPath, [join(actualRunDir, 'bootstrap.mjs'), join(actualRunDir, 'cred.sock')], {
+    cwd: repoRoot,
+    env: {
+      ...cleanBase,
+      ANTIGRAVITY_CONVERSATION_ID: convId,
+      ANTIGRAVITY_LS_ADDRESS: lsAddr,
+      ANTIGRAVITY_CSRF_TOKEN: 'tok-mcp-env',
+    },
+    encoding: 'utf8',
+  });
+  await new Promise((r) => setTimeout(r, 150));
+  const afterFailedReval = (await callTool('comms_status')).structuredContent.data;
+  assert.equal(afterFailedReval.hasLiveCreds, false, 'failed deliberate revalidation must not mark rejected creds live');
+  assert.equal(afterFailedReval.needsBootstrap, true, 'failed deliberate revalidation must keep needsBootstrap=true');
+  assert.equal(afterFailedReval.hasRejectedCreds, true, 'failed deliberate revalidation must keep hasRejectedCreds=true');
+
+  // Deliberate bootstrap.mjs recovery after transient LS recovery must revalidate even when credentials are unchanged.
+  const okBeforeRecover = lsOkCount;
+  rejectAuth = false;
+  execFileSync(process.execPath, [join(actualRunDir, 'bootstrap.mjs'), join(actualRunDir, 'cred.sock')], {
+    cwd: repoRoot,
+    env: {
+      ...cleanBase,
+      ANTIGRAVITY_CONVERSATION_ID: convId,
+      ANTIGRAVITY_LS_ADDRESS: lsAddr,
+      ANTIGRAVITY_CSRF_TOKEN: 'tok-mcp-env',
+    },
+    encoding: 'utf8',
+  });
+  const recoverDeadline = Date.now() + 5000;
+  while (Date.now() < recoverDeadline) {
+    const cur = (await callTool('comms_status')).structuredContent.data;
+    if (cur.hasLiveCreds && !cur.hasRejectedCreds && lsOkCount > okBeforeRecover) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const afterRecover = (await callTool('comms_status')).structuredContent.data;
+  assert.equal(afterRecover.hasLiveCreds, true, 'bootstrap.mjs must revalidate unchanged credentials after transient failure');
+  assert.equal(afterRecover.hasRejectedCreds, false, 'successful bootstrap recovery must clear hasRejectedCreds');
+  assert.ok(lsOkCount > okBeforeRecover, 'bootstrap recovery must actually succeed against the LS server');
+
+  // Opt-out check: when autoConnect is false, switching to a fresh disabled chat must NOT ingest env creds.
+  writeAgyConfig(join(brokerDir, 'agy-state'), false);
+  const disabledConvId = randomUUID();
+  execFileSync(process.execPath, [hookJs], {
+    cwd: repoRoot,
+    input: JSON.stringify({ hookEventName: 'SessionStart', conversationId: disabledConvId, cwd: repoRoot }),
+    env: cleanBase,
+    encoding: 'utf8',
+  });
+  const disabledStatus = (await callTool('comms_status')).structuredContent.data;
+  assert.equal(disabledStatus.conversationId, disabledConvId);
+  assert.equal(disabledStatus.enabled, false);
+  assert.equal(disabledStatus.hasLiveCreds, false, 'disabled chat must not ingest env creds');
+});
+
+test('injection-time 401 records rejected creds and blocks stale replay until fresh or deliberate revalidation', async (t) => {
+  const brokerDir = join(root, `b-inj401-${randomUUID().slice(0, 8)}`);
+  const stateDir = join(brokerDir, 'agy-state');
+  mkdirSync(brokerDir, { recursive: true, mode: 0o700 });
+  const prevBroker = process.env.PI_COMMS_BROKER_DIR;
+  process.env.PI_COMMS_BROKER_DIR = brokerDir;
+
+  const convId = randomUUID();
+  const peerId = randomUUID();
+  const peerClient = new IntercomClient();
+  const adapter = new AgyCommsAdapter({
+    stateDir,
+    brokerUrl,
+    cwd: repoRoot,
+    getConvMeta: async () => ({ title: 'Inj401Lead', runState: 'RUN_STATE_IDLE' }),
+    waitUntilIdle: async () => true,
+    injectMessage: async () => {
+      throw new Error('HTTP 401 unauthorized');
+    },
+  });
+  t.after(async () => {
+    await peerClient.disconnect().catch(() => undefined);
+    await adapter.stop().catch(() => {});
+    if (prevBroker === undefined) delete process.env.PI_COMMS_BROKER_DIR;
+    else process.env.PI_COMMS_BROKER_DIR = prevBroker;
+  });
+
+  await adapter.handleHookEvent({ hookEventName: 'SessionStart', conversationId: convId, cwd: repoRoot });
+  const creds = { conversationId: convId, lsAddress: '127.0.0.1:19999', csrfToken: 'tok-inj-401' };
+  await adapter.receiveLiveCredentials(creds);
+  await connect(
+    peerId,
+    {
+      name: 'inj-peer',
+      runtime: 'pi',
+      cwd: repoRoot,
+      model: 'test',
+      pid: process.pid,
+      startedAt: Date.now(),
+      lastActivity: Date.now(),
+      runtimeId: randomUUID(),
+      pairConsentV1: true,
+      durableMailboxV1: true,
+      pairTableV3: true,
+    },
+    peerClient,
+    brokerUrl,
+  );
+  await peerClient.decidePair(convId, 'remembered', 'test');
+  const sessions = await peerClient.listSessions();
+  const target = sessions.find((s) => s.id === convId);
+  assert.ok(target);
+  const msgId = randomUUID();
+  await peerClient.sendExact(
+    convId,
+    target.runtimeId,
+    {
+      messageId: msgId,
+      text: JSON.stringify({
+        id: msgId,
+        exchange: randomUUID(),
+        subject: 'inj-401',
+        text: 'trigger injection 401',
+        refs: [],
+        replyTo: null,
+        corrects: null,
+        createdAt: new Date().toISOString(),
+      }),
+    },
+    'async',
+  );
+  await adapter.handleHookEvent({ hookEventName: 'Stop', conversationId: convId, cwd: repoRoot });
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const st = adapter.getStatus();
+    if (!st.hasLiveCreds && st.needsBootstrap && st.hasRejectedCreds) break;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  const afterInj401 = adapter.getStatus();
+  assert.equal(afterInj401.hasLiveCreds, false);
+  assert.equal(afterInj401.needsBootstrap, true);
+  assert.equal(afterInj401.hasRejectedCreds, true);
+
+  const staleReplay = await adapter.receiveLiveCredentials(creds, { rejectStale: true });
+  assert.equal(staleReplay.ok, false, 'stale replay after injection 401 must be refused');
+  assert.equal(adapter.getStatus().hasLiveCreds, false);
+  assert.equal(adapter.getStatus().needsBootstrap, true);
+
+  // Installing fresh credentials B must retain A's rejection record so stale replay of A is still refused,
+  // even if B is also subsequently rejected.
+  const freshCreds = { conversationId: convId, lsAddress: '127.0.0.1:19999', csrfToken: 'tok-fresh-b' };
+  await adapter.receiveLiveCredentials(freshCreds);
+  assert.equal(adapter.getStatus().hasLiveCreds, true);
+  assert.equal(adapter.getStatus().hasRejectedCreds, false);
+  const lateStaleA = await adapter.receiveLiveCredentials(creds, { rejectStale: true });
+  assert.equal(lateStaleA.ok, false, 'stale replay of rejected A must remain refused even after fresh B is installed');
+
+  // Trigger a second injection 401 on B -> both A and B must remain rejected.
+  const msgId2 = randomUUID();
+  await peerClient.sendExact(
+    convId,
+    target.runtimeId,
+    {
+      messageId: msgId2,
+      text: JSON.stringify({
+        id: msgId2,
+        exchange: randomUUID(),
+        subject: 'inj-401-b',
+        text: 'trigger second injection 401 on B',
+        refs: [],
+        replyTo: null,
+        corrects: null,
+        createdAt: new Date().toISOString(),
+      }),
+    },
+    'async',
+  );
+  await adapter.handleHookEvent({ hookEventName: 'Stop', conversationId: convId, cwd: repoRoot });
+  const deadlineB = Date.now() + 5000;
+  while (Date.now() < deadlineB) {
+    const st = adapter.getStatus();
+    if (!st.hasLiveCreds && st.needsBootstrap && st.hasRejectedCreds) break;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  assert.equal(adapter.getStatus().hasLiveCreds, false);
+  const replayAAfterBRejected = await adapter.receiveLiveCredentials(creds, { rejectStale: true });
+  assert.equal(replayAAfterBRejected.ok, false, 'rejecting B must not erase rejection of A');
+  const replayBAfterBRejected = await adapter.receiveLiveCredentials(freshCreds, { rejectStale: true });
+  assert.equal(replayBAfterBRejected.ok, false, 'rejected B must also be refused on stale replay');
+
+  // Disconnect during in-flight deliberate revalidation must abort with CONTEXT_LOST and stay disconnected.
+  let releaseReval!: () => void;
+  const revalStarted = new Promise<void>((resolve) => {
+    (adapter as any).getConvMeta = async () => {
+      resolve();
+      await new Promise<void>((r) => {
+        releaseReval = r;
+      });
+      return { title: 'ShouldNotCommit', runState: 'RUN_STATE_IDLE' };
+    };
+  });
+  const revalPromise = adapter.receiveLiveCredentials(creds);
+  await revalStarted;
+  await adapter.handleHumanControl({
+    kind: 'control_request',
+    requestId: randomUUID(),
+    conversationId: convId,
+    action: 'disconnect',
+  });
+  releaseReval();
+  await assert.rejects(() => revalPromise, /CONTEXT_LOST/);
+  assert.equal(adapter.getStatus().enabled, false, 'in-flight revalidation must not undo explicit disconnect');
+  assert.equal(adapter.getStatus().hasLiveCreds, false);
+});

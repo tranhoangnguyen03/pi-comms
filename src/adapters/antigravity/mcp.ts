@@ -105,6 +105,10 @@ async function applyHookEventOnce(ev: HookEventRecord): Promise<void> {
     }
   }
 
+  if (ev.hookEventName === 'SessionStart' || ev.hookEventName === 'PreInvocation') {
+    void maybeIngestEnvLiveCreds();
+  }
+
   if (ev.hookEventName === 'SessionStart' && convId) {
     const queued = deferredByConv.get(convId);
     if (queued) {
@@ -274,16 +278,19 @@ function setupCredServer(): Promise<void> {
         buf = buf.slice(nl + 1);
         if (!line) continue;
         try {
-          const msg = JSON.parse(line) as Partial<LiveCreds> & { type?: string };
+          const msg = JSON.parse(line) as Partial<LiveCreds> & { type?: string; source?: string };
           if (msg.type === 'credentials' && msg.conversationId && msg.lsAddress && typeof msg.csrfToken === 'string') {
             void enqueueHookTask(() => reconcileHookStateFromDisk())
               .then(() =>
-                adapter.receiveLiveCredentials({
-                  conversationId: msg.conversationId!,
-                  lsAddress: msg.lsAddress!,
-                  csrfToken: msg.csrfToken!,
-                  ...(msg.agentapiExe ? { agentapiExe: msg.agentapiExe } : {}),
-                }),
+                adapter.receiveLiveCredentials(
+                  {
+                    conversationId: msg.conversationId!,
+                    lsAddress: msg.lsAddress!,
+                    csrfToken: msg.csrfToken!,
+                    ...(msg.agentapiExe ? { agentapiExe: msg.agentapiExe } : {}),
+                  },
+                  { rejectStale: msg.source === 'hook_env' },
+                ),
               )
               .catch((err) => {
                 process.stderr.write(
@@ -444,8 +451,33 @@ while (queuedIpcItems.length > 0) {
     });
   }
 }
+function maybeIngestEnvLiveCreds(): Promise<void> {
+  const lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS?.trim() || '';
+  if (!lsAddress) return Promise.resolve();
+  const status = adapter.getStatus();
+  const convId = status.conversationId;
+  if (!convId || !status.enabled || status.hasLiveCreds) {
+    return Promise.resolve();
+  }
+  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN ?? '';
+  const agentapiExe = process.env.ANTIGRAVITY_AGENTAPI_EXE?.trim() || '';
+  return adapter
+    .receiveLiveCredentials(
+      {
+        conversationId: convId,
+        lsAddress,
+        csrfToken,
+        ...(agentapiExe ? { agentapiExe } : {}),
+      },
+      { rejectStale: true },
+    )
+    .then(() => undefined)
+    .catch(() => undefined);
+}
+
 startupReady = true;
 await setupCredServer();
+void maybeIngestEnvLiveCreds();
 writeMcpState(adapter.getStatus());
 
 function sendRpc(obj: unknown) {
