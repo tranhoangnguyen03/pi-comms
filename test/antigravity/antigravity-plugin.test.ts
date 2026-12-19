@@ -197,6 +197,7 @@ test('opt-in gating: unregistered sessions stay offline even on toolPeers and ho
   const unregisteredId = randomUUID();
   // Explicitly disconnect global autoConnect to verify opt-out gating.
   writeAgyConfig(adapter.stateDir, false);
+  writeAgyConfig(join(hookBrokerDir, 'agy-state'), false);
   await adapter.handleHookEvent({ hookEventName: 'SessionStart', conversationId: unregisteredId, cwd: repoRoot });
   await adapter.handleHookEvent({ hookEventName: 'PreInvocation', conversationId: unregisteredId, cwd: repoRoot });
   const peerAttempt = await adapter.toolPeers({});
@@ -278,12 +279,18 @@ test('opt-in gating: unregistered sessions stay offline even on toolPeers and ho
   const regConvId = randomUUID();
   new PeerRegistry(join(hookBrokerDir, 'agy-state')).upsert(regConvId, { enabled: true, name: 'peer-x' });
   const resumeMissingCreds = await runHook(
-    { hookEventName: 'PreInvocation', conversationId: regConvId, invocationNum: 3, lastUserInput: 'resume check', cwd: repoRoot },
+    { hookEventName: 'PreInvocation', conversationId: regConvId, invocationNum: 0, lastUserInput: 'resume check', cwd: repoRoot },
     hookEnv,
   );
   const resumeJson = JSON.parse(resumeMissingCreds.stdout);
   assert.equal(resumeJson.injectSteps.length, 1);
   assert.match(resumeJson.injectSteps[0].systemMessage.systemMessage, /restore live session credentials/);
+
+  const resumeMidTurn = await runHook(
+    { hookEventName: 'PreInvocation', conversationId: regConvId, invocationNum: 3, lastUserInput: 'resume check', cwd: repoRoot },
+    hookEnv,
+  );
+  assert.deepEqual(JSON.parse(resumeMidTurn.stdout), {});
 
   writeAtomicPrivateJson(files.mcpStatePath, {
     conversationId: regConvId,

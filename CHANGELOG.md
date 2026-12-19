@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.3] - 2026-12-19
+
+- **Reliable Antigravity (`agy`) auto-connect & fast reconnect:**
+  - Always fall back to Turn-1 `bootstrap.mjs` once per turn (`invocationNum === 0`) when `autoConnect` is enabled and hook env omits `ANTIGRAVITY_LS_ADDRESS` (eliminating `SessionStart` vs. `PreInvocation` races while never repeating mid-turn and still honoring explicit `/pi-comms:comms-disconnect`).
+  - Immediately clear backoff and reconnect a dropped broker connection on `PreInvocation` instead of waiting up to 30s.
+  - Non-blocking `mcp.js` env-credential ingestion (`ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN`) with immediate `mcp-state.json` emission once a conversation is bound and enabled.
+  - Authoritative per-conversation rejected-credential tracking (`Set<string>` + `credRevision` guard) in `AgyCommsAdapter`: prevents stale MCP-env or `hook_env` (`SessionStart` / `PreInvocation` / `ask_question`) replays from suppressing recovery after idle-check or injection-time 401/transport failures, while allowing deliberate `bootstrap.mjs` revalidation once the LS recovers.
+
 ## [0.7.2] - 2026-12-17
 
 - **Hook-owned interactive `ask_question` pickers for `/pi-comms:comms-approve` & `/pi-comms:comms-revoke`:**

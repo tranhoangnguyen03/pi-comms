@@ -117,6 +117,7 @@ interface McpStateSnapshot {
   hasLiveCreds?: boolean;
   pendingWaiting?: number;
   needsBootstrap?: boolean;
+  hasRejectedCreds?: boolean;
 }
 
 async function readStdinText(): Promise<string> {
@@ -162,6 +163,7 @@ async function pushLiveCredentialsFromHookEnv(credSockPath: string, conversation
   const payload =
     JSON.stringify({
       type: 'credentials',
+      source: 'hook_env',
       ts: new Date().toISOString(),
       conversationId,
       lsAddress,
@@ -711,7 +713,18 @@ async function tryExecuteVerifiedAskQuestion(
       cwd,
       action: 'connect',
     });
-    const pushedDirect = await pushLiveCredentialsFromHookEnv(files.credSockPath, conversationId);
+    const pingId = randomUUID();
+    const pingRes = await sendIpcControlRequest(files.ipcSockPath, { kind: 'ping', requestId: pingId }, 500);
+    const pingState =
+      pingRes.status === 'response' && pingRes.resp.kind === 'ping_response' && pingRes.resp.requestId === pingId
+        ? (pingRes.resp as unknown as McpStateSnapshot)
+        : readMcpState(files.mcpStatePath);
+    const hasRejectedForConv = Boolean(
+      pingState?.hasRejectedCreds === true && pingState.conversationId === conversationId,
+    );
+    const pushedDirect = hasRejectedForConv
+      ? false
+      : await pushLiveCredentialsFromHookEnv(files.credSockPath, conversationId);
     if (pushedDirect) {
       return {
         isConnect: true,
@@ -1343,7 +1356,11 @@ async function main() {
 
   // Silent direct credential push: agy passes ANTIGRAVITY_LS_ADDRESS/CSRF_TOKEN directly to hooks,
   // eliminating bootstrap.mjs run_command prompts whenever available.
-  if (explicitConnect || persistedPeer || autoConnect) {
+  // Skip automatic hook-env re-push after an actual 401/transport rejection so stale hook env does not suppress recovery.
+  const hasRejectedCredsForConv = Boolean(
+    liveState?.hasRejectedCreds === true && liveState.conversationId === conversationId,
+  );
+  if ((explicitConnect || persistedPeer || autoConnect) && !hasRejectedCredsForConv) {
     const pushedDirect = await pushLiveCredentialsFromHookEnv(files.credSockPath, conversationId);
     if (pushedDirect) {
       const messages: string[] = [];
@@ -1358,14 +1375,10 @@ async function main() {
     }
   }
 
-  const isManagedLaunch = Boolean(process.env.PI_COMMS_AGY_LAUNCH_ID?.trim() || process.env.PI_COMMS_AGY_NAME?.trim());
-  const hasPendingNeed =
-    (typeof liveState?.pendingWaiting === 'number' && liveState.pendingWaiting > 0) ||
-    liveState?.needsBootstrap === true;
-  const shouldBootstrap =
-    explicitConnect ||
-    persistedPeer ||
-    (autoConnect && (isManagedLaunch || hasPendingNeed));
+  // Automatic bootstrap fallback fires at most once per turn (invocationNum 0) so an unavailable
+  // MCP server or failed/declined bootstrap never traps the agent in a mid-turn command loop.
+  const isFirstInvocationOfTurn = typeof input.invocationNum !== 'number' || input.invocationNum === 0;
+  const shouldBootstrap = explicitConnect || (isFirstInvocationOfTurn && (persistedPeer || autoConnect));
 
   if (!shouldBootstrap) {
     emitPreInvocationMessages(askQuestionNotice ? [askQuestionNotice] : []);
@@ -1378,7 +1391,9 @@ async function main() {
 
   const systemMessage = explicitConnect
     ? `[pi-comms] To connect this Antigravity conversation to pi-comms, FIRST execute this exact command with run_command (writes live credentials into the private local credential channel; ok: true means the credentials were sent locally, not yet broker confirmation): ${bootstrapCmd} — then call comms_status and comms_peers (via call_mcp_tool or direct pi-comms_pi-comms/* tools) when declared in this turn's toolset and only report connected: true once confirmed by comms_status.`
-    : `[pi-comms] This Antigravity conversation (${conversationId}) is registered in pi-comms and restarting in a new process. BEFORE answering the user or calling any comms_* tool, execute this exact command with run_command to restore live session credentials: ${bootstrapCmd}`;
+    : persistedPeer
+      ? `[pi-comms] This Antigravity conversation (${conversationId}) is registered in pi-comms and restarting in a new process. BEFORE answering the user or calling any comms_* tool, execute this exact command with run_command to restore live session credentials: ${bootstrapCmd}`
+      : `[pi-comms] Auto-connecting this Antigravity conversation (${conversationId}) to pi-comms. BEFORE answering the user or calling any comms_* tool, execute this exact command with run_command to attach live session credentials: ${bootstrapCmd}`;
 
   emitPreInvocationMessages(askQuestionNotice ? [askQuestionNotice, systemMessage] : [systemMessage]);
 }
