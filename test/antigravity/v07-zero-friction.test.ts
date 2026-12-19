@@ -21,7 +21,7 @@ import {
 } from '../../src/adapters/antigravity/commands.ts';
 import { readLineageStore, recordSpawnLineage } from '../../src/adapters/antigravity/lineage.ts';
 import { waitUntilConversationIdleResult } from '../../src/adapters/antigravity/ls.ts';
-import { resolveTempRunDir } from '../../src/adapters/antigravity/paths.ts';
+import { getTempRunFiles, resolveTempRunDir } from '../../src/adapters/antigravity/paths.ts';
 import { isAgyAutoConnectEnabled, isAgyExplicitlyDisconnected, writeAgyConfig } from '../../src/adapters/antigravity/store.ts';
 import { buildWindowCliArgs, validateWindowManageInput } from '../../src/adapters/pi/agy-bridge.ts';
 import { IntercomClient } from '../../src/transport/broker/client.ts';
@@ -1730,8 +1730,8 @@ test('mcp.js ingests live LS credentials from its own env (non-blocking, verifie
   assert.equal(afterStaleSessionStart.hasRejectedCreds, true);
 
   // Deliberate bootstrap.mjs while LS is STILL returning 401 must keep credentials non-live and needsBootstrap=true.
-  const actualRunDir = resolveTempRunDir(process.pid, cleanBase);
-  execFileSync(process.execPath, [join(actualRunDir, 'bootstrap.mjs'), join(actualRunDir, 'cred.sock')], {
+  const actualRunFiles = getTempRunFiles(resolveTempRunDir(process.pid, cleanBase));
+  execFileSync(process.execPath, [actualRunFiles.bootstrapPath, actualRunFiles.credSockPath], {
     cwd: repoRoot,
     env: {
       ...cleanBase,
@@ -1750,7 +1750,7 @@ test('mcp.js ingests live LS credentials from its own env (non-blocking, verifie
   // Deliberate bootstrap.mjs recovery after transient LS recovery must revalidate even when credentials are unchanged.
   const okBeforeRecover = lsOkCount;
   rejectAuth = false;
-  execFileSync(process.execPath, [join(actualRunDir, 'bootstrap.mjs'), join(actualRunDir, 'cred.sock')], {
+  execFileSync(process.execPath, [actualRunFiles.bootstrapPath, actualRunFiles.credSockPath], {
     cwd: repoRoot,
     env: {
       ...cleanBase,
