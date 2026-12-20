@@ -22,7 +22,7 @@ export const WindowManageInput = Type.Object(
       ],
       {
         description:
-          'Window lifecycle action: spawn opens a new visible window owned by this chat (auto-approved with siblings), list shows windows (defaults to your own descendants; pass scope:"all" to inspect all windows and owners read-only), wake reopens saved offline window(s) (pass target or targets[]), stop closes live managed window(s) (target, all:true, or orphans:true), takeover moves ownership of an orphaned or another chat\'s teammate/subtree to this chat directly, cleanup scans (default mode:"scan") or sweeps orphaned windows and stale/broken records (only close_orphans asks human confirmation).',
+          'Window lifecycle action: spawn opens a visible CLI window owned by this chat (reuses a matching online descendant unless fresh:true; auto-approved with siblings), list shows windows (defaults to your own descendants; pass scope:"all" to inspect all windows and owners read-only), wake resumes existing sleeping Orca chat(s) in-place inside Orca or saved offline CLI window(s) in Terminal (never spawns a new session; pass target or targets[]), stop closes live managed window(s) (target, all:true, or orphans:true), takeover moves ownership of an orphaned or another chat\'s teammate/subtree to this chat directly, cleanup scans (default mode:"scan") or sweeps orphaned windows and stale/broken records (only close_orphans asks human confirmation).',
       },
     ),
     runtime: Type.Optional(
@@ -517,6 +517,8 @@ export function formatWindowManageResult(
       cwd?: string;
       status: string;
       managed: boolean;
+      host?: 'orca' | 'cli' | 'pi';
+      wakeable?: boolean;
       ownership?: string;
       ownerId?: string | null;
       ownerName?: string | null;
@@ -541,12 +543,17 @@ export function formatWindowManageResult(
     const rt = peer.runtime ?? obj.runtime;
     const rtName = runtimeDisplayLabel(rt);
     const label = peer.name ? `${peer.name} (${peer.id ?? ''})` : peer.id ?? `${rtName} window`;
+    const isOrca = (obj as { host?: string }).host === 'orca' || (peer as { host?: string }).host === 'orca';
     const verb =
       obj.action === 'spawned'
         ? `Opened visible ${rtName} window`
         : obj.action === 'woken'
-          ? `Woke visible ${rtName} window`
-          : `${rtName} window is already online`;
+          ? isOrca
+            ? `Woke ${rtName} Orca chat in-place`
+            : `Woke visible ${rtName} window`
+          : isOrca
+            ? `${rtName} Orca chat is already online`
+            : `${rtName} window is already online`;
     const pluginNote =
       rt === 'agy' && obj.pluginState === 'installed'
         ? ' Installed Antigravity pi-comms plugin automatically.'
@@ -707,11 +714,25 @@ export function formatWindowManageResult(
     }
     const lines = obj.peers.map((p) => {
       const rt = p.runtime ?? obj.runtime;
-      const badge = rt ? `[${runtimeDisplayLabel(rt)}] ` : '';
+      const badge = rt
+        ? `[${runtimeDisplayLabel(rt)}${p.host === 'orca' ? ' · Orca' : ''}] `
+        : '';
       const label = p.name ? `${p.name} (${p.id})` : p.id;
-      const scope = p.managed ? 'managed' : p.status === 'online' ? 'external window' : 'saved offline';
+      const statusText = p.status === 'offline' && p.host === 'orca' ? 'sleeping' : p.status;
+      const scope =
+        p.host === 'orca'
+          ? p.status === 'offline'
+            ? 'Orca chat · wakeable in Orca'
+            : 'Orca chat'
+          : p.managed
+            ? 'managed'
+            : p.status === 'online'
+              ? 'external window'
+              : p.wakeable === false
+                ? 'offline (not wakeable)'
+                : 'saved offline';
       const ownerTag = formatOwnerPhrase(p);
-      return `- ${badge}${label} · ${p.status} · ${scope}${ownerTag ? ` · ${ownerTag}` : ''}${p.cwd ? ` · ${p.cwd}` : ''}`;
+      return `- ${badge}${label} · ${statusText} · ${scope}${ownerTag ? ` · ${ownerTag}` : ''}${p.cwd ? ` · ${p.cwd}` : ''}`;
     });
     const leftoverCount =
       (obj.leftoverSummary?.orphanedLiveCount ?? 0) +
@@ -722,9 +743,9 @@ export function formatWindowManageResult(
         `Leftovers detected: ${obj.leftoverSummary?.orphanedLiveCount ?? 0} open without a boss, ${obj.leftoverSummary?.staleDeadCount ?? 0} dead record(s), ${obj.leftoverSummary?.brokenLinkCount ?? 0} broken link(s).`,
       );
     }
-    const hasOffline = obj.peers.some((p) => p.status === 'offline');
-    if (hasOffline) {
-      lines.push('Tip: use comms_windows({ action: "wake", target: "<name|uuid>" }) to wake a saved offline window before asking for a live reply.');
+    const hasWakeableOffline = obj.peers.some((p) => p.status === 'offline' && p.wakeable !== false);
+    if (hasWakeableOffline) {
+      lines.push('Tip: use comms_windows({ action: "wake", target: "<name|uuid>" }) to wake a sleeping Orca chat in-place or reopen a saved offline CLI window (never spawn a duplicate).');
     }
     return `${scopeTitle} (${obj.peers.length}):\n${lines.join('\n')}`;
   }

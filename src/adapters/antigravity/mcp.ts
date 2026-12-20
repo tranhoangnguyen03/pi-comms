@@ -26,13 +26,17 @@ import {
   ensurePrivateDir,
   formatBootstrapCommand,
   getTempRunFiles,
+  inspectAgyHostProcess,
+  isExplicitHeadlessOptIn,
+  resolveAgyHostPid,
   resolveNodeBin,
   resolveTempRunDir,
 } from './paths.ts';
 import { WindowManageInput } from './windows.ts';
 import { writeAtomicPrivateJson } from './store.ts';
 
-const runDir = resolveTempRunDir(process.ppid);
+const agyHostPid = resolveAgyHostPid(process.ppid);
+const runDir = resolveTempRunDir(agyHostPid);
 ensurePrivateDir(runDir);
 const files = getTempRunFiles(runDir);
 const nodeBin = resolveNodeBin();
@@ -255,10 +259,15 @@ function writeMcpState(state: unknown) {
   } catch {}
 }
 
+const hostMode = inspectAgyHostProcess(agyHostPid, process.env, process.platform, runDir);
+const headlessPrintHost = !isExplicitHeadlessOptIn(process.env) && hostMode.headless;
+
 const adapter = new AgyCommsAdapter({
   bootstrapCommandProvider: () => bootstrapCommand,
   beforeFlush: () => enqueueHookTask(() => reconcileHookStateFromDisk()),
   onStateChange: (status) => writeMcpState(status),
+  headlessPrintHost,
+  standaloneCliHost: hostMode.standaloneCli,
 });
 
 function setupCredServer(): Promise<void> {
@@ -640,6 +649,7 @@ async function shutdown() {
     files.bootstrapPath,
     files.hookEventsPath,
     files.mcpStatePath,
+    files.hostModePath,
     ...(process.platform !== 'win32' ? [files.credSockPath, files.ipcSockPath] : []),
   ];
   for (const ownedPath of ownedPaths) {

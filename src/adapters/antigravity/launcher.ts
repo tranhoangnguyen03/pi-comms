@@ -18,9 +18,15 @@ import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { IntercomClient } from '../../transport/broker/client.ts';
 import { getAgentDirPath, getBrokerConnectTarget, getIntercomDirPath } from '../../transport/broker/paths.ts';
+import {
+  inspectCliAgyBrain,
+  isMeaningfulOrcaTabTitle,
+  readPeerHostInfo,
+  wakeOrcaPeerById,
+} from '../../transport/orca.ts';
 import { connect } from '../../transport/start.ts';
 import type { SessionInfo } from '../../transport/types.ts';
-import { deleteEnvKeys, getEnvValue } from './ls.ts';
+import { cleanSubprocessEnv, deleteEnvKeys, getEnvValue } from './ls.ts';
 import {
   ensurePrivateDir,
   getEnvPath,
@@ -71,6 +77,9 @@ export interface AgyPeerStatusItem {
   cwd?: string;
   status: 'online' | 'offline';
   managed: boolean;
+  host?: 'orca' | 'cli';
+  wakeable?: boolean;
+  orcaSessionId?: string;
   launchId?: string;
   agyPid?: number;
   updatedAt?: string;
@@ -1566,7 +1575,10 @@ async function launchInVisibleTerminal(opts: LaunchTerminalOptions): Promise<{
     startedAt: new Date().toISOString(),
   };
 
-  const terminalEnv: NodeJS.ProcessEnv = { ...opts.env };
+  // Strip parent Orca / Antigravity host vars (cleanSubprocessEnv) as well as PI_COMMS_AGY_* launch
+  // vars so standalone CLI windows spawned from an Orca chat NEVER inherit parent Orca identity on
+  // Windows, Linux, or macOS custom-terminal paths.
+  const terminalEnv: NodeJS.ProcessEnv = cleanSubprocessEnv(opts.env);
   deleteEnvKeys(terminalEnv, [
     'PI_COMMS_AGY_LAUNCH_ID',
     'PI_COMMS_AGY_NAME',
@@ -1834,20 +1846,78 @@ function parseStatusArgs(argv: string[]) {
   return { json };
 }
 
+function classifyAgyPeerHost(
+  stateDir: string,
+  id: string,
+  managed: ManagedInstanceRecord | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): { host: 'orca' | 'cli'; wakeable: boolean; orcaSessionId?: string } {
+  const info = readPeerHostInfo(stateDir, id, env);
+  if (info.host === 'orca') {
+    return {
+      host: 'orca',
+      wakeable: info.wakeable,
+      ...(info.orcaSessionId ? { orcaSessionId: info.orcaSessionId } : {}),
+    };
+  }
+  return {
+    host: 'cli',
+    wakeable: Boolean(managed || info.wakeable),
+  };
+}
+
 function toPeerItem(
+  stateDir: string,
   session: SessionInfo,
   managed: ManagedInstanceRecord | undefined,
   registryRec: PeerRegistryRecord | undefined,
+  env: NodeJS.ProcessEnv = process.env,
 ): AgyPeerStatusItem {
+  const hostInfo = classifyAgyPeerHost(stateDir, session.id, managed, env);
   return {
     id: session.id,
     name: session.name || registryRec?.name || managed?.name,
     cwd: session.cwd || registryRec?.cwd || managed?.cwd,
     status: 'online',
     managed: Boolean(managed),
+    host: hostInfo.host,
+    wakeable: hostInfo.wakeable,
+    ...(hostInfo.orcaSessionId ? { orcaSessionId: hostInfo.orcaSessionId } : {}),
     ...(managed ? { launchId: managed.launchId, ...(managed.agyPid ? { agyPid: managed.agyPid } : {}) } : {}),
     updatedAt: registryRec?.updatedAt ?? new Date(session.lastActivity).toISOString(),
   };
+}
+
+async function waitForOrcaPeerOnline(opts: {
+  brokerEntryUrl: URL;
+  env: NodeJS.ProcessEnv;
+  targetId: string;
+  targetName?: string;
+  timeoutMs: number;
+}): Promise<{ session: SessionInfo; allOnline: SessionInfo[] }> {
+  const probeId = randomUUID();
+  const client = new IntercomClient();
+  const label = opts.targetName || opts.targetId;
+  await connect(probeId, buildProbeRegistration(process.cwd()), client, opts.brokerEntryUrl, opts.env);
+  try {
+    const deadline = Date.now() + opts.timeoutMs;
+    while (Date.now() < deadline) {
+      const sessions = (await client.listSessions()).filter(
+        (s) => s.id !== probeId && !isControlProbeSession(s),
+      );
+      const match = sessions.find((s) => s.id === opts.targetId);
+      if (match) {
+        return { session: match, allOnline: sessions };
+      }
+      await sleep(500);
+    }
+    const timeoutSec = Math.round(opts.timeoutMs / 1000);
+    throw new Error(
+      `ORCA_WAKE_TIMEOUT: Timed out after ${timeoutSec}s waiting for Orca chat "${label}" (${opts.targetId}) to reconnect to pi-comms after waking in Orca. Check the Orca tab; do not spawn a duplicate Terminal window.`,
+    );
+  } finally {
+    await client.disconnect().catch(() => {});
+  }
 }
 
 function validateWorkspaceCwd(cwd: string): string {
@@ -1864,11 +1934,10 @@ async function launchAndAwaitWake(opts: {
   stateDir: string;
   intercomDir: string;
   brokerEntryUrl: URL;
-  agyBin: string;
-  pluginState: 'installed' | 'present';
   targetId: string;
   name?: string;
-  cwd: string;
+  requestedCwd?: string;
+  savedCwd?: string;
   model?: string;
   extraArgs: string[];
   wait: boolean;
@@ -1883,8 +1952,79 @@ async function launchAndAwaitWake(opts: {
     return {
       ok: true,
       action: 'already_online' as const,
-      pluginState: opts.pluginState,
-      peer: toPeerItem(existingOnline, managed, opts.savedPeer),
+      peer: toPeerItem(opts.stateDir, existingOnline, managed, opts.savedPeer, opts.env),
+    };
+  }
+
+  // Orca-hosted Antigravity chats live under Orca's per-chat --app-data-dir and MUST be woken
+  // inside Orca via `orca agent send`, never via standalone Terminal `agy --resume`.
+  // This path does NOT require standalone `agy` on PATH or a locally existing `saved.cwd`.
+  const hostInfo = readPeerHostInfo(opts.stateDir, opts.targetId, opts.env);
+  if (hostInfo.host === 'orca') {
+    const wakeRes = await wakeOrcaPeerById(opts.stateDir, opts.targetId, {
+      env: opts.env,
+      bypassCooldown: true,
+      allowDisconnected: true,
+    });
+    if (!wakeRes.ok) {
+      const errCode = wakeRes.error?.includes('No active Orca chat tab found')
+        ? 'ORCA_PEER_NOT_FOUND'
+        : 'ORCA_WAKE_FAILED';
+      throw new Error(
+        `${errCode}: Could not wake Orca chat "${opts.name || opts.targetId}"${wakeRes.orcaSessionId ? ` (${wakeRes.orcaSessionId})` : ''}: ${wakeRes.error ?? 'unknown error'}. Check the tab in Orca; do not spawn a Terminal window.`,
+      );
+    }
+
+    const orcaSessionId = wakeRes.orcaSessionId ?? hostInfo.orcaSessionId;
+    const orcaTitle = isMeaningfulOrcaTabTitle(wakeRes.title) ? wakeRes.title!.trim() : undefined;
+    const resolvedName = opts.savedPeer?.manualName
+      ? opts.name
+      : orcaTitle ?? opts.name;
+
+    let updatedSaved = opts.savedPeer;
+    try {
+      updatedSaved = new PeerRegistry(opts.stateDir).upsert(opts.targetId, {
+        enabled: true,
+        host: 'orca',
+        ...(orcaSessionId ? { orcaSessionId } : {}),
+        ...(hostInfo.orcaAppDataHash ? { orcaAppDataHash: hostInfo.orcaAppDataHash } : {}),
+        ...(orcaTitle ? { orcaTitle } : {}),
+        ...(orcaTitle && !opts.savedPeer?.manualName ? { name: orcaTitle } : {}),
+      });
+    } catch {}
+
+    if (!opts.wait) {
+      return {
+        ok: true,
+        action: 'launching' as const,
+        host: 'orca' as const,
+        ...(orcaSessionId ? { orcaSessionId } : {}),
+        peer: {
+          id: opts.targetId,
+          ...(resolvedName ? { name: resolvedName } : {}),
+          ...(opts.savedCwd ? { cwd: opts.savedCwd } : {}),
+          status: 'offline' as const,
+          managed: false,
+          host: 'orca' as const,
+          wakeable: true,
+          ...(orcaSessionId ? { orcaSessionId } : {}),
+        },
+      };
+    }
+
+    const { session } = await waitForOrcaPeerOnline({
+      brokerEntryUrl: opts.brokerEntryUrl,
+      env: opts.env,
+      targetId: opts.targetId,
+      targetName: resolvedName,
+      timeoutMs: opts.timeoutMs,
+    });
+    return {
+      ok: true,
+      action: 'woken' as const,
+      host: 'orca' as const,
+      ...(orcaSessionId ? { orcaSessionId } : {}),
+      peer: toPeerItem(opts.stateDir, session, undefined, updatedSaved, opts.env),
     };
   }
 
@@ -1898,7 +2038,6 @@ async function launchAndAwaitWake(opts: {
       return {
         ok: true,
         action: 'launching' as const,
-        pluginState: opts.pluginState,
         permissionMode: pendingPermissionMode,
         launchId: pending.launchId,
         peer: {
@@ -1924,18 +2063,33 @@ async function launchAndAwaitWake(opts: {
     return {
       ok: true,
       action: 'woken' as const,
-      pluginState: opts.pluginState,
       permissionMode: latest.permissionMode ?? pendingPermissionMode,
-      peer: toPeerItem(session, latest, opts.savedPeer),
+      peer: toPeerItem(opts.stateDir, session, latest, opts.savedPeer, opts.env),
     };
   }
+
+  // Fail-closed safety invariant for standalone CLI wake: never invoke `agy --resume <id>` unless
+  // `~/.gemini/antigravity-cli/brain/<id>` actually exists on disk, because standalone `agy --resume`
+  // would silently create a brand-new blank ghost session with a random UUID.
+  const cliBrain = inspectCliAgyBrain(opts.targetId, opts.env);
+  if (!cliBrain.sessionExists) {
+    throw new Error(
+      `CLI_SESSION_NOT_FOUND: No Antigravity CLI session "${opts.targetId}" exists in ${cliBrain.brainDir}. Refusing to run "agy --resume" because standalone agy would create a blank ghost session.`,
+    );
+  }
+
+  const agyBin = verifyAgyBinary(opts.env);
+  const pluginState = opts.deps.ensurePluginInstalled(opts.env);
+  const wakeCwd = opts.savedCwd
+    ? validateWorkspaceCwd(opts.savedCwd)
+    : validateWorkspaceCwd(opts.requestedCwd ?? process.cwd());
 
   const launched = await launchInVisibleTerminal({
     stateDir: opts.stateDir,
     intercomDir: opts.intercomDir,
     cliPath: opts.deps.cliPath,
-    agyBin: opts.agyBin,
-    cwd: opts.cwd,
+    agyBin,
+    cwd: wakeCwd,
     name: opts.name,
     resumeId: opts.targetId,
     model: opts.model,
@@ -1948,7 +2102,7 @@ async function launchAndAwaitWake(opts: {
     return {
       ok: true,
       action: 'launching' as const,
-      pluginState: opts.pluginState,
+      pluginState,
       permissionMode: launchedPermissionMode,
       launchId: launched.launchId,
       peer: {
@@ -1975,9 +2129,9 @@ async function launchAndAwaitWake(opts: {
   return {
     ok: true,
     action: 'woken' as const,
-    pluginState: opts.pluginState,
+    pluginState,
     permissionMode: latest.permissionMode ?? launchedPermissionMode,
-    peer: toPeerItem(session, latest, opts.savedPeer),
+    peer: toPeerItem(opts.stateDir, session, latest, opts.savedPeer, opts.env),
   };
 }
 
@@ -2030,7 +2184,7 @@ export async function runAgySpawn(
           ok: true,
           action: 'already_online' as const,
           pluginState,
-          peer: toPeerItem(existingOnline, managed, saved),
+          peer: toPeerItem(stateDir, existingOnline, managed, saved, env),
         };
       }
 
@@ -2075,7 +2229,7 @@ export async function runAgySpawn(
           action: 'already_online' as const,
           pluginState,
           permissionMode: latest.permissionMode ?? permissionMode,
-          peer: toPeerItem(session, latest, saved),
+          peer: toPeerItem(stateDir, session, latest, saved, env),
         };
       }
     }
@@ -2117,7 +2271,7 @@ export async function runAgySpawn(
     });
     const latest = readJsonSafe<ManagedInstanceRecord>(launched.instanceFile) ?? launched.record;
     const saved = registry.get(session.id);
-    const peerItem = toPeerItem(session, latest, saved);
+    const peerItem = toPeerItem(stateDir, session, latest, saved, env);
     const duplicateOnlineName = Boolean(
       peerItem.name && allOnline.some((s) => s.id !== session.id && s.name === peerItem.name),
     );
@@ -2147,8 +2301,6 @@ export async function runAgyWake(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ payload: Record<string, unknown>; json: boolean }> {
   const opts = parseWakeArgs(argv);
-  const agyBin = verifyAgyBinary(env);
-  const pluginState = deps.ensurePluginInstalled(env);
   const intercomDir = getIntercomDirPath(getAgentDirPath(env), env);
   const stateDir = resolveAgyStateDir(env);
   const brokerEntryUrl = resolveBrokerEntryUrl(import.meta.url);
@@ -2220,14 +2372,6 @@ export async function runAgyWake(
         );
       }
     }
-    let wakeCwd: string;
-    if (chosen.status === 'online') {
-      wakeCwd = chosen.cwd || saved?.cwd || process.cwd();
-    } else if (saved?.cwd) {
-      wakeCwd = validateWorkspaceCwd(saved.cwd);
-    } else {
-      wakeCwd = validateWorkspaceCwd(opts.cwd ?? process.cwd());
-    }
 
     return launchAndAwaitWake({
       deps,
@@ -2235,11 +2379,10 @@ export async function runAgyWake(
       stateDir,
       intercomDir,
       brokerEntryUrl,
-      agyBin,
-      pluginState,
       targetId,
       name: wakeName,
-      cwd: wakeCwd,
+      requestedCwd: opts.cwd,
+      savedCwd: saved?.cwd,
       model: opts.model,
       extraArgs: opts.extraArgs,
       wait: opts.wait,
@@ -2295,7 +2438,7 @@ export async function runAgyStatus(
     const managed = managedByConvId.get(s.id);
     if (managed) matchedLaunchIds.add(managed.launchId);
     seenIds.add(s.id);
-    items.push(toPeerItem(s, managed, saved));
+    items.push(toPeerItem(stateDir, s, managed, saved, env));
   }
 
   for (const peer of savedPeers) {
@@ -2303,12 +2446,16 @@ export async function runAgyStatus(
     const managed = managedByConvId.get(peer.conversationId);
     if (managed) matchedLaunchIds.add(managed.launchId);
     seenIds.add(peer.conversationId);
+    const hostInfo = classifyAgyPeerHost(stateDir, peer.conversationId, managed, env);
     items.push({
       id: peer.conversationId,
       ...(peer.name ? { name: peer.name } : managed?.name ? { name: managed.name } : {}),
       ...(peer.cwd ? { cwd: peer.cwd } : managed?.cwd ? { cwd: managed.cwd } : {}),
       status: 'offline',
       managed: Boolean(managed),
+      host: hostInfo.host,
+      wakeable: hostInfo.wakeable,
+      ...(hostInfo.orcaSessionId ? { orcaSessionId: hostInfo.orcaSessionId } : {}),
       ...(managed ? { launchId: managed.launchId } : {}),
       ...(managed?.agyPid ? { agyPid: managed.agyPid } : {}),
       updatedAt: managed?.updatedAt ?? peer.updatedAt,

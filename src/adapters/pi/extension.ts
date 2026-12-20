@@ -11,7 +11,9 @@ import { connect } from '../../transport/start.ts';
 import { IntercomClient } from '../../transport/broker/client.ts';
 import { randomUUID } from 'node:crypto';
 import { closeSync, openSync, readSync } from 'node:fs';
+import { join } from 'node:path';
 import { PAIR_APPROVAL_FEATURE, PAIR_TABLE_V3_FEATURE, DURABLE_MAILBOX_FEATURE, type BrokerRuntimeInfo, type SessionInfo, type PairStatus, type PairTrustState, type Message as WireMessage } from '../../transport/types.ts';
+import { readPeerHostInfo, wakeOrcaPeerById } from '../../transport/orca.ts';
 import { registerInlineCards, type CardMessage } from './inline-card.ts';
 import {
   WindowManageInput,
@@ -103,7 +105,11 @@ const recovery: Record<string, string> = {
   CONTEXT_LOST: 'Linkage/evidence is unavailable in this exact saved session. Inspect available records; never invent a return handle or silently replace the colleague.',
   IDENTITY_CONFLICT: 'Close the other live process claiming this saved session, then reload.',
   OUTCOME_UNKNOWN: 'Inspect the prior message/outbox. Do not blindly resend; verify through the approved colleague if needed.',
-  TARGET_UNAVAILABLE: 'The exact session is unavailable. If it is a saved offline window, call comms_windows({ action: "list" }) and wake it with comms_windows({ action: "wake", target }) first, then try again; do not substitute a similar name.',
+  TARGET_UNAVAILABLE: 'The exact session is unavailable. Call comms_windows({ action: "list", scope: "all" }) to check whether it is a wakeable window or sleeping Orca chat before calling comms_windows({ action: "wake", target }); do not substitute a similar name or spawn a duplicate.',
+  ORCA_PEER_NOT_FOUND: 'That Antigravity peer is hosted in Orca, but no matching Orca chat tab was found. Ask the user to reopen the chat in Orca; do not spawn a Terminal window.',
+  ORCA_WAKE_FAILED: 'Could not wake the Orca chat tab via Orca CLI. Check the chat in Orca; queued broker mail will deliver once it reconnects. Do not spawn a Terminal window.',
+  ORCA_WAKE_TIMEOUT: 'The Orca chat was nudged to wake but did not reconnect to pi-comms before timing out. Check the Orca tab; do not spawn a duplicate Terminal window.',
+  CLI_SESSION_NOT_FOUND: 'No standalone Antigravity CLI session exists on disk for that UUID. Refusing to open a blank Terminal ghost window; verify the peer ID via comms_windows({ action: "list", scope: "all" }).',
   PERSISTENCE_FAILED: 'The native session save failed. Inspect the outbox before any retry. Repair the session storage and reload; a live Pause or revoke may not yet be saved.',
   RECOVERY_BLOCKED: 'Communication is held because saved state is incomplete. Verified history remains inspectable. Preserve and repair the native session file, then reload; do not resend uncertain work.',
   INVALID_INPUT: 'Follow the specific validation message above. Supply only fields needed for this operation; never fabricate IDs to fill optional fields. If the tool interface still forces optional fields, stop retrying and report the provider schema issue.',
@@ -692,10 +698,32 @@ export default function comms(pi: ExtensionAPI) {
     live.forEach(peer => peerNames.set(peer.id, peer.name ?? peer.id));
     const known = owner.known();
     const all = [...new Set([...known.map(p => p.id), ...(view === 'all' ? live.map(p => p.id) : [])])];
+    const agyStateDir = join(getIntercomDirPath(getAgentDirPath()), 'agy-state');
     const ranked = all.map(id => {
       const explicitApproval = known.find(p => p.id === id); const isApproved = owner.isApproved(id); const session = live.find(p => p.id === id);
-      const runtimeTag = session?.runtime ?? (session?.model === 'antigravity' ? 'agy' : undefined);
-      return { id, name: session?.name ?? peerNames.get(id) ?? explicitApproval?.name ?? id, ...(runtimeTag ? { runtime: runtimeTag } : {}), approved: isApproved, context: explicitApproval?.context ?? (isApproved ? 'Local trust' : null), peerLabels: owner.peerLabels(id), presence: session ? 'online' : 'offline', ...peerActivity(session), reason: isApproved ? (explicitApproval ? 'approved exact-session contact' : 'allowed via local trust') : owner.isRevoked(id) ? 'revoked permanently' : 'approval required', cwd: session?.cwd, lastActivity: session?.lastActivity };
+      const hostInfo = readPeerHostInfo(agyStateDir, id);
+      const runtimeTag =
+        session?.runtime ??
+        (session?.model === 'antigravity' || hostInfo.host === 'orca' || hostInfo.host === 'cli'
+          ? 'agy'
+          : hostInfo.host === 'pi'
+            ? 'pi'
+            : undefined);
+      return {
+        id,
+        name: session?.name ?? peerNames.get(id) ?? explicitApproval?.name ?? hostInfo.name ?? id,
+        ...(runtimeTag ? { runtime: runtimeTag } : {}),
+        ...(hostInfo.host !== 'external' ? { host: hostInfo.host } : {}),
+        wakeable: hostInfo.wakeable,
+        approved: isApproved,
+        context: explicitApproval?.context ?? (isApproved ? 'Local trust' : null),
+        peerLabels: owner.peerLabels(id),
+        presence: session ? 'online' : 'offline',
+        ...peerActivity(session),
+        reason: isApproved ? (explicitApproval ? 'approved exact-session contact' : 'allowed via local trust') : owner.isRevoked(id) ? 'revoked permanently' : 'approval required',
+        cwd: session?.cwd,
+        lastActivity: session?.lastActivity,
+      };
     });
     ranked.sort((a, b) => (a.presence === 'offline' ? 2 : a.approved ? 0 : 1) - (b.presence === 'offline' ? 2 : b.approved ? 0 : 1));
     const start = cursor ? ranked.findIndex(p => p.id === cursor) + 1 : 0;
@@ -1236,11 +1264,12 @@ export default function comms(pi: ExtensionAPI) {
       guard?.(); if (!runtime) throw new Error('TARGET_UNAVAILABLE');
       const data = await work(); const output = result(data);
       if (compact) {
-        const sent = data as ReturnType<Runtime['view']>;
-        const offlineAgyHint = sent.delivery === 'queued'
-          ? ' (If this is a saved offline window and you need a live reply now, wake it with comms_windows({ action: "wake", target }).)'
-          : '';
-        output.content = [{ type: 'text', text: `${sent.delivery === 'queued' ? 'Queued at broker for exact offline peer' : sent.delivery === 'receiver_recorded' ? 'Receiver recorded' : 'Sent'} to ${name(sent.message.to)} · ${sent.message.subject}.${sent.message.workRef ? ` Work: ${sent.message.workRef}.` : ''}${sent.message.recipientLabel ? ` Recipient label (sender-supplied, not authority): ${sent.message.recipientLabel}.` : ''}${sent.message.handoverFrom ? ` Handover from exchange ${sent.message.handoverFrom} (link only, no authority transferred).` : ''}${sent.message.report ? ` Peer reports ${sent.message.report.state} on request ${sent.message.report.request} (not acceptance).` : ''} Replies may arrive later; sending does not prove reading or completion.${offlineAgyHint}\nMessage: ${sent.message.id} · Exchange: ${sent.message.exchange}${sent.record.state === 'partial' ? `\n${sent.record.warning}` : sent.record.state === 'volatile' ? '\nCommunication record is live-only until Pi saves this session.' : ''}` }];
+        const sent = data as ReturnType<Runtime['view']> & {
+          orcaAutoWake?: { ok: boolean; orcaSessionId?: string; error?: string };
+          offlineHint?: string;
+        };
+        const offlineHint = sent.offlineHint ?? '';
+        output.content = [{ type: 'text', text: `${sent.delivery === 'queued' ? 'Queued at broker for exact offline peer' : sent.delivery === 'receiver_recorded' ? 'Receiver recorded' : 'Sent'} to ${name(sent.message.to)} · ${sent.message.subject}.${sent.message.workRef ? ` Work: ${sent.message.workRef}.` : ''}${sent.message.recipientLabel ? ` Recipient label (sender-supplied, not authority): ${sent.message.recipientLabel}.` : ''}${sent.message.handoverFrom ? ` Handover from exchange ${sent.message.handoverFrom} (link only, no authority transferred).` : ''}${sent.message.report ? ` Peer reports ${sent.message.report.state} on request ${sent.message.report.request} (not acceptance).` : ''} Replies may arrive later; sending does not prove reading or completion.${offlineHint}\nMessage: ${sent.message.id} · Exchange: ${sent.message.exchange}${sent.record.state === 'partial' ? `\n${sent.record.warning}` : sent.record.state === 'volatile' ? '\nCommunication record is live-only until Pi saves this session.' : ''}` }];
       }
       return output;
     } catch (error) {
@@ -1284,10 +1313,48 @@ export default function comms(pi: ExtensionAPI) {
     if (signal?.aborted || runtime !== current) throw new Error('CONTACT_CANCELLED');
     return resolved;
   }
+  async function maybeAutoWakeOrcaForAsk(targetId: string, current: Runtime, maxWaitMs: number, abort: AbortSignal) {
+    if (abort.aborted || stopped || runtime !== current || !current.isApproved(targetId) || !client?.isConnected()) return;
+    const live = await client.listSessions().catch(() => [] as SessionInfo[]);
+    if (live.some(s => s.id === targetId)) return;
+    const stateDir = join(getIntercomDirPath(getAgentDirPath()), 'agy-state');
+    const hostInfo = readPeerHostInfo(stateDir, targetId);
+    if (hostInfo.host !== 'orca' || !hostInfo.wakeable) return;
+    const wakeRes = await wakeOrcaPeerById(stateDir, targetId).catch(() => ({ ok: false }));
+    if (!wakeRes.ok) return;
+    const deadline = Date.now() + Math.max(2000, Math.min(15_000, maxWaitMs));
+    while (Date.now() < deadline && !abort.aborted && !stopped && runtime === current && client?.isConnected()) {
+      const sessions = await client.listSessions().catch(() => [] as SessionInfo[]);
+      if (sessions.some(s => s.id === targetId)) return;
+      await new Promise(r => setTimeout(r, 500));
+    }
+  }
   async function sendApproved(input: MessageInput, signal?: AbortSignal) {
     const current = runtime!;
     const sent = await current.send(await prepareSend(input, signal));
     if (sent.state !== 'accepted') throw new Error(`${sent.code ?? (sent.state === 'unknown' ? 'OUTCOME_UNKNOWN' : 'TARGET_UNAVAILABLE')}: message ${sent.message.id}; inspect outbox for evidence`);
+    if (sent.delivery === 'queued') {
+      const stateDir = join(getIntercomDirPath(getAgentDirPath()), 'agy-state');
+      const hostInfo = readPeerHostInfo(stateDir, sent.message.to);
+      if (hostInfo.host === 'orca' && hostInfo.wakeable) {
+        const wakeRes = await wakeOrcaPeerById(stateDir, sent.message.to).catch(err => ({
+          ok: false,
+          status: 'failed' as const,
+          error: err instanceof Error ? err.message : String(err),
+        }));
+        const offlineHint = wakeRes.ok
+          ? ' (Orca wake requested for offline Orca chat — if the tab reconnects, queued mail delivers automatically; do not call wake or spawn a duplicate.)'
+          : ` (Peer is an Orca chat currently offline: ${wakeRes.error ?? 'Orca wake unavailable'}. Queued at broker; do not spawn a Terminal window.)`;
+        return { ...sent, orcaAutoWake: wakeRes, offlineHint };
+      }
+      const offlineHint =
+        hostInfo.host === 'orca'
+          ? ' (Peer is a disconnected Orca chat; queued at broker and skipped auto-wake. Do not spawn a Terminal window.)'
+          : hostInfo.wakeable
+            ? ` (Saved offline CLI window — call comms_windows({ action: "wake", target: "${sent.message.to}" }) if you need a live reply now.)`
+            : ' (Peer is currently offline; queued at broker and will deliver when it reconnects.)';
+      return { ...sent, offlineHint };
+    }
     return sent;
   }
   const guidance = 'Send only necessary requests, questions, findings, corrections or material updates. Skip acknowledgement-only exchanges; stop when the request is satisfied.';
@@ -1369,6 +1436,12 @@ export default function comms(pi: ExtensionAPI) {
             const resolved = await prepareSend(input, abort, item);
             if (pending.ended(call)) { item.outcome = pending.ended(call); return; }
             if (current.paused) { item.outcome = 'paused'; return; }
+            const wakeTargetId = item.peer ?? ('to' in resolved ? resolved.to : undefined);
+            if (wakeTargetId && UUID_RE.test(wakeTargetId)) {
+              await maybeAutoWakeOrcaForAsk(wakeTargetId, current, Math.round((seconds * 1000) / 2), abort);
+              if (runtime !== current || abort.aborted) throw new Error('CONTACT_CANCELLED');
+              if (pending.ended(call)) { item.outcome = pending.ended(call); return; }
+            }
             let waiting: Promise<void> | undefined;
             const sending = current.send(resolved, entry => { waiting = pending.register(call, item, entry, seconds); }, 'live_only');
             const dispatched = sending.then(sent => { pending.sent(sent.message.id, sent.state, sent.code); if (runtime === current) admitAsks(); });

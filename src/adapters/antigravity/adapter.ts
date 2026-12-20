@@ -21,6 +21,14 @@ import {
 import { IntercomClient } from '../../transport/broker/client.ts';
 import { getAgentDirPath, getIntercomDirPath } from '../../transport/broker/paths.ts';
 import { INTERCOM_PACKAGE_VERSION, readBrokerArtifactVersion } from '../../transport/broker/runtime-claim.ts';
+import {
+  detectOrcaHostEnv,
+  isMeaningfulOrcaTabTitle,
+  lookupOrcaAgent,
+  readPeerHostInfo,
+  wakeOrcaPeerById,
+  type OrcaWakeOutcome,
+} from '../../transport/orca.ts';
 import { sendExactSession } from '../../transport/send.ts';
 import { connect } from '../../transport/start.ts';
 import {
@@ -126,6 +134,8 @@ export interface AdapterOptions {
   beforeFlush?: () => Promise<void>;
   busyReconcileIntervalMs?: number;
   onStateChange?: (status: AdapterStatus) => void;
+  headlessPrintHost?: boolean;
+  standaloneCliHost?: boolean;
 }
 
 export interface AdapterStatus {
@@ -235,6 +245,8 @@ export class AgyCommsAdapter {
   private readonly beforeFlush?: () => Promise<void>;
   private readonly busyReconcileIntervalMs: number;
   private readonly onStateChange?: (status: AdapterStatus) => void;
+  private readonly headlessPrintHost: boolean;
+  private readonly standaloneCliHost: boolean;
 
   private boundConvId: string | null = null;
   private firstBoundConvId: string | null = null;
@@ -249,6 +261,8 @@ export class AgyCommsAdapter {
   private credRevision = 0;
   private currentName: string | null = null;
   private lastSeenLsTitle: string | null = null;
+  private lastSeenOrcaTitle: string | null = null;
+  private lastOrcaTitleCheckAt = 0;
   private busy = false;
   private stopped = false;
 
@@ -292,9 +306,12 @@ export class AgyCommsAdapter {
     this.beforeFlush = options.beforeFlush;
     this.busyReconcileIntervalMs = options.busyReconcileIntervalMs ?? 2000;
     this.onStateChange = options.onStateChange;
+    this.headlessPrintHost = Boolean(options.headlessPrintHost);
+    this.standaloneCliHost = Boolean(options.standaloneCliHost);
   }
 
   private isConversationEnabled(convId: string): boolean {
+    if (this.headlessPrintHost) return false;
     if (this.authorizedConvIds.has(convId)) return true;
     const saved = this.registry.get(convId);
     if (saved) return saved.enabled === true;
@@ -320,12 +337,41 @@ export class AgyCommsAdapter {
     return Boolean(set && set.size > 0);
   }
 
+  private buildOrcaHostPatch(convId: string): {
+    host?: 'orca' | 'cli';
+    orcaSessionId?: string;
+    orcaAppDataHash?: string;
+  } {
+    if (this.standaloneCliHost) return {};
+    const info = detectOrcaHostEnv(process.env, convId);
+    if (info.host !== 'orca') return {};
+    return {
+      host: 'orca',
+      ...(info.orcaSessionId ? { orcaSessionId: info.orcaSessionId } : {}),
+      ...(info.orcaAppDataHash ? { orcaAppDataHash: info.orcaAppDataHash } : {}),
+    };
+  }
+
   private ensureAutoEnabledInRegistry(convId: string): boolean {
+    if (this.headlessPrintHost) return false;
+    const orcaPatch = this.buildOrcaHostPatch(convId);
     const existing = this.registry.get(convId);
-    if (existing) return existing.enabled === true;
+    if (existing) {
+      if (
+        existing.enabled === true &&
+        orcaPatch.host === 'orca' &&
+        (existing.host !== 'orca' ||
+          (orcaPatch.orcaSessionId && existing.orcaSessionId !== orcaPatch.orcaSessionId))
+      ) {
+        try {
+          this.registry.upsert(convId, orcaPatch);
+        } catch {}
+      }
+      return existing.enabled === true;
+    }
     if (!isAgyAutoConnectEnabled(this.stateDir)) return false;
     try {
-      this.registry.upsert(convId, { enabled: true, cwd: this.defaultCwd });
+      this.registry.upsert(convId, { enabled: true, cwd: this.defaultCwd, ...orcaPatch });
       this.autoCreatedConvIds.add(convId);
       return true;
     } catch {
@@ -589,11 +635,15 @@ export class AgyCommsAdapter {
         writeAgyConfig(this.stateDir, true);
       } catch {}
     }
+    const orcaPatch = this.buildOrcaHostPatch(convId);
+    const isExplicitEnvName = Boolean(envName && !saved?.name);
     this.registry.upsert(convId, {
       enabled: true,
       ...(title ? { name: title } : {}),
       ...(lsTitle ? { lsTitle } : {}),
+      ...(isExplicitEnvName || lsTitleChanged ? { manualName: true } : {}),
       cwd: this.defaultCwd,
+      ...orcaPatch,
     });
 
     await this.ensureConnection();
@@ -603,6 +653,9 @@ export class AgyCommsAdapter {
     if (this.client?.isConnected() && title) {
       this.client.updatePresence({ name: title, status: this.busy ? 'working' : 'idle' });
       this.lastPresenceAt = Date.now();
+    }
+    if (orcaPatch.host === 'orca' || saved?.host === 'orca') {
+      void this.syncTitleFromOrca(convId, true);
     }
     this.startMaintenanceTimer();
 
@@ -1142,6 +1195,67 @@ export class AgyCommsAdapter {
     this.lastPresenceAt = now;
   }
 
+  private async syncTitleFromOrca(convId: string, force = false): Promise<void> {
+    try {
+      if (this.stopped || this.boundConvId !== convId) return;
+      const now = Date.now();
+      if (!force && now - this.lastOrcaTitleCheckAt < 60_000) return;
+      const saved = this.registry.get(convId);
+      const envInfo = detectOrcaHostEnv(process.env, convId);
+      const isOrca = envInfo.host === 'orca' || saved?.host === 'orca';
+      if (!isOrca) return;
+      const orcaSessionId = envInfo.orcaSessionId ?? saved?.orcaSessionId;
+      const orcaAppDataHash = envInfo.orcaAppDataHash ?? saved?.orcaAppDataHash;
+      if (!orcaSessionId && !orcaAppDataHash) return;
+      this.lastOrcaTitleCheckAt = now;
+
+      const found = await lookupOrcaAgent({
+        conversationId: convId,
+        orcaSessionId,
+        orcaAppDataHash,
+      });
+      if (!found || this.stopped || this.boundConvId !== convId) return;
+      const orcaTitle = found.agent.title?.trim();
+      if (!isMeaningfulOrcaTabTitle(orcaTitle)) return;
+
+      // Single precedence rule: explicit manual name (/rename or PI_COMMS_AGY_NAME) > Orca tab title > LS summary.
+      const currentSaved = this.registry.get(convId);
+      const curName = this.currentName ?? currentSaved?.name ?? null;
+      this.lastSeenOrcaTitle = orcaTitle!;
+      const hasManualOverride = currentSaved?.manualName === true;
+      const canAdopt =
+        !hasManualOverride &&
+        (!curName ||
+          curName === convId ||
+          curName === currentSaved?.lsTitle ||
+          curName === this.lastSeenLsTitle ||
+          curName === currentSaved?.orcaTitle ||
+          curName === this.lastSeenOrcaTitle);
+      if (!canAdopt || curName === orcaTitle) {
+        if (currentSaved?.orcaSessionId !== found.agent.orcaSessionId || currentSaved?.orcaTitle !== orcaTitle) {
+          this.registry.upsert(convId, {
+            host: 'orca',
+            orcaSessionId: found.agent.orcaSessionId,
+            orcaTitle: orcaTitle!,
+          });
+        }
+        return;
+      }
+      this.currentName = orcaTitle!;
+      this.registry.upsert(convId, {
+        name: orcaTitle!,
+        orcaTitle: orcaTitle!,
+        host: 'orca',
+        orcaSessionId: found.agent.orcaSessionId,
+      });
+      if (this.client?.isConnected() && this.client.sessionId === convId) {
+        this.client.updatePresence({ name: orcaTitle! });
+        this.lastPresenceAt = Date.now();
+      }
+      this.emitState();
+    } catch {}
+  }
+
   async syncTitleFromLs(): Promise<void> {
     try {
       const creds = this.liveCreds;
@@ -1150,33 +1264,40 @@ export class AgyCommsAdapter {
       const meta = await this.getConvMeta(creds);
       if (this.stopped || this.boundConvId !== convId || this.liveCreds !== creds) return;
       const nextTitle = meta?.title?.trim();
-      if (!nextTitle) return;
-      if (this.lastSeenLsTitle === null) {
-        this.lastSeenLsTitle = nextTitle;
-        if (this.currentName) {
-          if (this.registry.get(convId)?.lsTitle !== nextTitle) {
+      const isAutoSummary = meta?.titleSource === 'summary';
+      if (nextTitle) {
+        const saved = this.registry.get(convId);
+        const isFirstLsObservation = this.lastSeenLsTitle === null;
+        if (isFirstLsObservation || isAutoSummary) {
+          this.lastSeenLsTitle = nextTitle;
+          if (saved?.lsTitle !== nextTitle) {
             this.registry.upsert(convId, { lsTitle: nextTitle });
           }
-          return;
+          // Only adopt an LS auto-summary when there is no explicit manualName, currentName, or Orca tab title.
+          // Never mark an LS auto-summary update as `manualName: true` or overwrite a real Orca tab title.
+          if (!saved?.manualName && !this.currentName && !saved?.orcaTitle && !this.lastSeenOrcaTitle) {
+            this.currentName = nextTitle;
+            this.registry.upsert(convId, { name: nextTitle, lsTitle: nextTitle });
+            if (this.client?.isConnected() && this.client.sessionId === convId) {
+              this.client.updatePresence({ name: nextTitle });
+              this.lastPresenceAt = Date.now();
+            }
+            this.emitState();
+          }
+        } else if (nextTitle !== this.lastSeenLsTitle) {
+          // A mid-session change to an explicit annotation title reflects a user `/rename` — mark
+          // `manualName: true` so subsequent Orca tab title refreshes never overwrite `/rename`.
+          this.lastSeenLsTitle = nextTitle;
+          this.currentName = nextTitle;
+          this.registry.upsert(convId, { name: nextTitle, lsTitle: nextTitle, manualName: true });
+          if (this.client?.isConnected() && this.client.sessionId === convId) {
+            this.client.updatePresence({ name: nextTitle });
+            this.lastPresenceAt = Date.now();
+          }
+          this.emitState();
         }
-      } else if (nextTitle === this.lastSeenLsTitle) {
-        return;
-      } else {
-        this.lastSeenLsTitle = nextTitle;
       }
-      if (nextTitle === this.currentName) {
-        if (this.registry.get(convId)?.lsTitle !== nextTitle) {
-          this.registry.upsert(convId, { lsTitle: nextTitle });
-        }
-        return;
-      }
-      this.currentName = nextTitle;
-      this.registry.upsert(convId, { name: nextTitle, lsTitle: nextTitle });
-      if (this.client?.isConnected() && this.client.sessionId === convId) {
-        this.client.updatePresence({ name: nextTitle });
-        this.lastPresenceAt = Date.now();
-      }
-      this.emitState();
+      await this.syncTitleFromOrca(convId);
     } catch (err) {
       process.stderr.write(
         `pi-comms syncTitleFromLs error: ${err instanceof Error ? err.message : String(err)}\n`,
@@ -1684,10 +1805,13 @@ export class AgyCommsAdapter {
             : existsSync(join(this.stateDir, 'pi-peers', `${id}.json`))
               ? 'pi'
               : undefined);
+        const hostInfo = readPeerHostInfo(this.stateDir, id);
         return {
           id,
           name: session?.name ?? this.peerNames.get(id) ?? explicitApproval?.name ?? id,
           ...(runtimeTag ? { runtime: runtimeTag } : {}),
+          ...(hostInfo.host !== 'external' ? { host: hostInfo.host } : {}),
+          wakeable: hostInfo.wakeable,
           approved: isApproved,
           context: explicitApproval?.context ?? (isApproved ? 'Local trust' : null),
           peerLabels: owner.peerLabels(id),
@@ -1757,8 +1881,58 @@ export class AgyCommsAdapter {
         this.needsBootstrap = true;
       }
       this.emitState();
+      if (sent.delivery === 'queued') {
+        const hostInfo = readPeerHostInfo(this.stateDir, sent.message.to);
+        if (hostInfo.host === 'orca' && hostInfo.wakeable) {
+          const wakeRes: OrcaWakeOutcome = await wakeOrcaPeerById(this.stateDir, sent.message.to).catch((err) => ({
+            ok: false,
+            status: 'failed' as const,
+            error: err instanceof Error ? err.message : String(err),
+          }));
+          const baseText = modelView(sent, (id) => this.displayName(id));
+          const wakeNote = wakeRes.ok
+            ? `\nOrca wake requested for offline Orca chat (${wakeRes.orcaSessionId ?? sent.message.to}); if the tab reconnects, queued mail delivers automatically — do not call wake or spawn a duplicate.`
+            : `\nPeer is an Orca chat currently offline (${wakeRes.error ?? 'Orca wake unavailable'}); queued at broker — do not spawn a Terminal window.`;
+          return {
+            ...sent,
+            orcaAutoWake: wakeRes,
+            __overrideText: `${baseText}${wakeNote}`,
+          };
+        }
+        const baseText = modelView(sent, (id) => this.displayName(id));
+        const hint =
+          hostInfo.host === 'orca'
+            ? '\n(Peer is a disconnected Orca chat; queued at broker and skipped auto-wake. Do not spawn a Terminal window.)'
+            : hostInfo.wakeable
+              ? `\n(Peer is a saved offline CLI window — call comms_windows({ action: "wake", target: "${sent.message.to}" }) if you need a live reply now.)`
+              : '\n(Peer is currently offline; queued at broker and will deliver when it reconnects.)';
+        return {
+          ...sent,
+          __overrideText: `${baseText}${hint}`,
+        };
+      }
       return sent;
     });
+  }
+
+  private async maybeAutoWakeOrcaForAsk(
+    targetId: string,
+    owner: Runtime,
+    maxWaitMs: number,
+  ): Promise<void> {
+    if (!owner.isApproved(targetId) || !this.client?.isConnected()) return;
+    const live = await this.client.listSessions().catch(() => [] as SessionInfo[]);
+    if (live.some((s) => s.id === targetId)) return;
+    const hostInfo = readPeerHostInfo(this.stateDir, targetId);
+    if (hostInfo.host !== 'orca' || !hostInfo.wakeable) return;
+    const wakeRes = await wakeOrcaPeerById(this.stateDir, targetId).catch(() => ({ ok: false }));
+    if (!wakeRes.ok) return;
+    const deadline = Date.now() + Math.max(2000, Math.min(15_000, maxWaitMs));
+    while (Date.now() < deadline && !this.stopped && this.runtime === owner && this.client?.isConnected()) {
+      const sessions = await this.client.listSessions().catch(() => [] as SessionInfo[]);
+      if (sessions.some((s) => s.id === targetId)) return;
+      await new Promise((r) => setTimeout(r, 500));
+    }
   }
 
   async toolAsk(rawInput: Record<string, unknown>): Promise<ToolResultEnvelope> {
@@ -1802,6 +1976,17 @@ export class AgyCommsAdapter {
             if (owner.paused) {
               item.outcome = 'paused';
               return;
+            }
+            const wakeTargetId = item.peer ?? ('to' in resolved ? resolved.to : undefined);
+            if (wakeTargetId && isValidUuid(wakeTargetId)) {
+              await this.maybeAutoWakeOrcaForAsk(wakeTargetId, owner, Math.round((seconds * 1000) / 2));
+              if (this.runtime !== owner || this.asks !== pending) {
+                throw new Error('CONTEXT_LOST');
+              }
+              if (pending.ended(callId)) {
+                item.outcome = pending.ended(callId);
+                return;
+              }
             }
             let waiting: Promise<void> | undefined;
             const sending = owner.send(

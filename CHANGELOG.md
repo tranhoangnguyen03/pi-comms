@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.7.4] - 2026-12-20
+
+- **Headless Antigravity (`agy`) inference fix (resolves `v0.7.3` print-mode regression):**
+  - Automatically detect unmanaged headless `agy` print and stream-json invocations (`--print`, `-p`, `--prompt`, `--input-format stream-json`, `--output-format`, including Go single-dash forms, Windows quoted paths, and unquoted paths with spaces) across both `hook.js` and `mcp.js`, cached per host PID in `runDir/host-mode.json`.
+  - Keep unmanaged headless inference calls completely silent (`{}` from hooks, `isConversationEnabled` false in MCP, zero `bootstrap.mjs` injection, zero peer files) — even when `autoConnect: true` or parent launch env vars are inherited — without breaking interactive TUI, `-i`/`--prompt-interactive`, Orca `agy acp`, or explicitly opted-in headless peers (`PI_COMMS_AGY_HEADLESS_CONNECT=1`).
+- **Native Orca-hosted Antigravity wake, auto-wake, tab titles & CLI ghost guard:**
+  - Detect Orca-hosted Antigravity tabs (`host: 'orca'`, `orcaSessionId`, `orcaAppDataHash`, plus legacy `agy-sessions/` discovery) and wake them in-place inside Orca via `orca agent send` (never launching standalone Terminal `agy --resume` windows or requiring standalone `agy` on `PATH`).
+  - Automatically wake sleeping, approved, enabled Orca chats in-place on both `comms_message` (queued mail) and `comms_ask` (fresh and reply-form live asks), with shared cross-process cooldown (`agy-state/orca-wake/<id>.json`), in-flight coalescing, 1-shot stale `orcaSessionId` recovery via `orcaAppDataHash`, and strict respect for deliberate disconnects (`enabled: false`).
+  - Enforce a fail-closed CLI brain guard (`CLI_SESSION_NOT_FOUND`) before running standalone `agy --resume` so waking an unresumable or missing CLI session can never spawn a blank ghost session with a random UUID.
+  - Sync real Orca tab titles over generic LS auto-summaries (e.g. `"Comms Trust"`), while preserving explicit `/rename` and `PI_COMMS_AGY_NAME` names (`manualName: true`) across refreshes, and show distinct `[Antigravity · Orca]` / `offline (Orca chat)` status wording in `comms_peers` and `comms_windows`.
+
 ## [0.7.3] - 2026-12-19
 
 - **Reliable Antigravity (`agy`) auto-connect & fast reconnect:**

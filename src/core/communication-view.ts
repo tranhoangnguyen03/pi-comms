@@ -33,8 +33,16 @@ export function peerActivity(session?: { status?: string; statusReportedAt?: num
   return { activity: reported, activityFreshness: 'recent', activityObservedAt: time, lastReportedActivity: reported };
 }
 
-export function peerSummary(row: { presence: string; activity?: string; activityFreshness?: string; activityObservedAt?: string | null; lastReportedActivity?: string | null }): string {
-  if (row.presence !== 'online') return 'offline · activity unavailable';
+export function peerSummary(row: { presence: string; host?: string; wakeable?: boolean; approved?: boolean; activity?: string; activityFreshness?: string; activityObservedAt?: string | null; lastReportedActivity?: string | null }): string {
+  if (row.presence !== 'online') {
+    if (row.host === 'orca') {
+      return row.approved && row.wakeable
+        ? 'offline (Orca chat · auto-wakes on message/ask)'
+        : 'offline (Orca chat)';
+    }
+    if (row.wakeable) return 'offline (saved window · wakeable)';
+    return 'offline · activity unavailable';
+  }
   if (row.activityFreshness === 'stale') return `online · activity unknown (last ${row.lastReportedActivity ?? 'status'}: ${row.activityObservedAt}; stale)`;
   if (row.activityFreshness === 'recent') return `online · ${row.activity} (observed ${row.activityObservedAt})`;
   return 'online · activity unknown';

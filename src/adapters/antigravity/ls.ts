@@ -14,6 +14,7 @@ export interface LiveCreds {
 export interface ConversationMetadata {
   title?: string;
   summary?: string;
+  titleSource?: 'annotation' | 'summary';
   runState?: string;
 }
 
@@ -92,7 +93,7 @@ export async function getConversationMetadataResult(creds: LiveCreds): Promise<C
       return {
         status: 'ok',
         meta: {
-          ...(title ? { title } : {}),
+          ...(title ? { title, titleSource: 'annotation' as const } : {}),
           ...(summary ? { summary } : {}),
           ...(runState ? { runState } : {}),
         },
@@ -138,14 +139,21 @@ export async function getConversationMetadataResult(creds: LiveCreds): Promise<C
     };
     const item = data.trajectorySummaries?.[creds.conversationId];
     if (!item) return { status: 'not_found' };
+    const annotationTitle = item.annotations?.title?.trim();
     const summary = item.summary?.trim();
-    const title = item.annotations?.title?.trim() || summary;
+    const title = annotationTitle || summary;
+    const titleSource: 'annotation' | 'summary' | undefined = annotationTitle
+      ? 'annotation'
+      : summary
+        ? 'summary'
+        : undefined;
     const runState = item.status?.trim();
     return {
       status: 'ok',
       meta: {
         ...(title ? { title } : {}),
         ...(summary ? { summary } : {}),
+        ...(titleSource ? { titleSource } : {}),
         ...(runState ? { runState } : {}),
       },
     };

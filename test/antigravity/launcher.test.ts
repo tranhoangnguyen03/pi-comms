@@ -567,8 +567,9 @@ test('spawn, already_online, status, stop, wake, stop --all, and error cases', a
 
   writeFileSync(
     fakeAgyNode,
-    `import { appendFileSync } from 'node:fs';
+    `import { appendFileSync, mkdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { IntercomClient } from ${JSON.stringify(pathToFileURL(join(repoRoot, 'src/transport/broker/client.ts')).href)};
@@ -604,6 +605,8 @@ async function main() {
     await new Promise((r) => setTimeout(r, delayMs));
   }
   const stateDir = resolveAgyStateDir();
+  const fakeHome = process.env.HOME || process.env.USERPROFILE || homedir();
+  mkdirSync(join(fakeHome, '.gemini', 'antigravity-cli', 'brain', convId), { recursive: true });
   new PeerRegistry(stateDir).upsert(convId, {
     enabled: true,
     ...(peerName ? { name: peerName } : {}),
@@ -1236,6 +1239,7 @@ nohup bash "$1" >/dev/null 2>&1 &
     }
 
     const unnamedWakeId = randomUUID();
+    mkdirSync(join(homeDir, '.gemini', 'antigravity-cli', 'brain', unnamedWakeId), { recursive: true });
     new PeerRegistry(join(brokerDir, 'agy-state')).upsert(unnamedWakeId, {
       enabled: true,
       cwd: wsDir,

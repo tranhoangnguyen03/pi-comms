@@ -32,7 +32,7 @@ The opportunity is shared communication across independent agent systems. Preser
 | Model execution, native tool permissions and native session behavior | Host harness |
 | Findings, questions, progress and completion reports | Participating agents, attributed to their authors |
 
-Carry useful roles, work references and reports supplied by those owners. Keep organization choices outside the transport. Standalone use should remain useful without a team manager or another package. Optional host-side peer window helpers (such as Pi's `comms_agy` launcher for visible Antigravity windows and Antigravity's `comms_pi` launcher for visible Pi windows) act strictly as an explicit user-triggered convenience to open, wake, or close a peer terminal while keeping credentials, transcripts, permissions, and work ownership independent.
+Carry useful roles, work references and reports supplied by those owners. Keep organization choices outside the transport. Standalone use should remain useful without a team manager or another package. Optional host-side peer window helpers (such as `comms_windows` for visible Pi and Antigravity windows) act as an explicit user-triggered convenience to open, wake, or close a peer terminal while keeping credentials, transcripts, permissions, and work ownership independent. For already-approved, enabled Orca-hosted Antigravity chats that Orca has idled to sleep, `comms_message` and `comms_ask` may wake the existing Orca tab in-place so queued messages and live asks deliver without manual tab-poking or duplicate Terminal windows.
 
 ## 2. Grow one coherent product
 

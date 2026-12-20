@@ -22,7 +22,12 @@ export interface PeerRegistryRecord {
   enabled: boolean;
   name?: string;
   lsTitle?: string;
+  orcaTitle?: string;
+  manualName?: boolean;
   cwd?: string;
+  host?: 'orca' | 'cli';
+  orcaSessionId?: string;
+  orcaAppDataHash?: string;
   updatedAt: string;
 }
 
@@ -94,7 +99,12 @@ function isValidPeerRecord(value: unknown, expectedId: string): value is PeerReg
     typeof rec.updatedAt === 'string' &&
     (rec.name === undefined || typeof rec.name === 'string') &&
     (rec.lsTitle === undefined || typeof rec.lsTitle === 'string') &&
-    (rec.cwd === undefined || typeof rec.cwd === 'string')
+    (rec.orcaTitle === undefined || typeof rec.orcaTitle === 'string') &&
+    (rec.manualName === undefined || typeof rec.manualName === 'boolean') &&
+    (rec.cwd === undefined || typeof rec.cwd === 'string') &&
+    (rec.host === undefined || rec.host === 'orca' || rec.host === 'cli') &&
+    (rec.orcaSessionId === undefined || typeof rec.orcaSessionId === 'string') &&
+    (rec.orcaAppDataHash === undefined || typeof rec.orcaAppDataHash === 'string')
   );
 }
 
@@ -209,7 +219,17 @@ export class PeerRegistry {
 
   upsert(
     conversationId: string,
-    patch: { enabled?: boolean; name?: string; lsTitle?: string; cwd?: string },
+    patch: {
+      enabled?: boolean;
+      name?: string;
+      lsTitle?: string;
+      orcaTitle?: string;
+      manualName?: boolean;
+      cwd?: string;
+      host?: 'orca' | 'cli';
+      orcaSessionId?: string;
+      orcaAppDataHash?: string;
+    },
   ): PeerRegistryRecord {
     assertConversationId(conversationId);
     const current = this.readPeerFile(conversationId);
@@ -227,7 +247,28 @@ export class PeerRegistry {
         : existing?.lsTitle
           ? { lsTitle: existing.lsTitle }
           : {}),
+      ...(patch.orcaTitle !== undefined
+        ? { orcaTitle: patch.orcaTitle }
+        : existing?.orcaTitle
+          ? { orcaTitle: existing.orcaTitle }
+          : {}),
+      ...(patch.manualName !== undefined
+        ? { manualName: patch.manualName }
+        : existing?.manualName !== undefined
+          ? { manualName: existing.manualName }
+          : {}),
       ...(patch.cwd !== undefined ? { cwd: patch.cwd } : existing?.cwd ? { cwd: existing.cwd } : {}),
+      ...(patch.host !== undefined ? { host: patch.host } : existing?.host ? { host: existing.host } : {}),
+      ...(patch.orcaSessionId !== undefined
+        ? { orcaSessionId: patch.orcaSessionId }
+        : existing?.orcaSessionId
+          ? { orcaSessionId: existing.orcaSessionId }
+          : {}),
+      ...(patch.orcaAppDataHash !== undefined
+        ? { orcaAppDataHash: patch.orcaAppDataHash }
+        : existing?.orcaAppDataHash
+          ? { orcaAppDataHash: existing.orcaAppDataHash }
+          : {}),
       updatedAt: new Date().toISOString(),
     };
     this.writePeerFile(next);

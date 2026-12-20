@@ -20,6 +20,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { INTERCOM_PACKAGE_VERSION } from '../../transport/broker/runtime-claim.ts';
+import { inspectCliAgyBrain, readPeerHostInfo, wakeOrcaPeerById } from '../../transport/orca.ts';
 import { cleanSubprocessEnv, deleteEnvKeys } from './ls.ts';
 import {
   cmdSpawn,
@@ -1298,6 +1299,29 @@ export async function runCli(argv: string[] = process.argv.slice(2), opts: { uni
 
     if (parsed.resumeRequested) {
       const targetId = await resolveResumeTarget(parsed.resumeQuery, agyBin);
+      const stateDir = resolveAgyStateDir();
+      const hostInfo = readPeerHostInfo(stateDir, targetId);
+      if (hostInfo.host === 'orca') {
+        const wakeRes = await wakeOrcaPeerById(stateDir, targetId, {
+          bypassCooldown: true,
+          allowDisconnected: true,
+        });
+        if (!wakeRes.ok) {
+          throw new Error(
+            `ORCA_WAKE_FAILED: "${targetId}" is an Orca chat and could not be woken in Orca (${wakeRes.error ?? 'unknown error'}). Reopen it in Orca; refusing to run standalone "agy --resume".`,
+          );
+        }
+        console.log(
+          `Woke Orca chat "${hostInfo.name || targetId}" (${wakeRes.orcaSessionId ?? targetId}) in-place inside Orca.`,
+        );
+        return;
+      }
+      const cliBrain = inspectCliAgyBrain(targetId);
+      if (!cliBrain.sessionExists) {
+        throw new Error(
+          `CLI_SESSION_NOT_FOUND: No Antigravity CLI session "${targetId}" exists in ${cliBrain.brainDir}. Refusing to run "agy --resume" because standalone agy would create a blank ghost session.`,
+        );
+      }
       agyArgs.push('--resume', targetId);
     }
 

@@ -19,6 +19,7 @@ import {
 import net from 'node:net';
 import { join } from 'node:path';
 import { Id, validate } from '../../core/schema.ts';
+import { detectOrcaHostEnv } from '../../transport/orca.ts';
 import {
   buildApprovePeerPickerMenu,
   buildApproveRootMenu,
@@ -39,6 +40,8 @@ import {
   ensurePrivateDir,
   formatBootstrapCommand,
   getTempRunFiles,
+  inspectAgyHostProcess,
+  isExplicitHeadlessOptIn,
   resolveAgyStateDir,
   resolveNodeBin,
   resolveTempRunDir,
@@ -1063,9 +1066,21 @@ async function main() {
   const terminationReason = input.terminationReason?.trim()?.slice(0, 256) || null;
   const lastUserInput = typeof input.lastUserInput === 'string' ? input.lastUserInput : '';
 
-  const runDir = resolveTempRunDir(resolveHookHostPid());
+  const hostPid = resolveHookHostPid();
+  const runDir = resolveTempRunDir(hostPid);
+  const hostMode = inspectAgyHostProcess(hostPid, process.env, process.platform, runDir);
+
+  // Ordinary headless print/stream-json inference invocations must return `{}` immediately
+  // before interpreting prompt text as slash commands or establishing pi-comms sessions.
+  // Only explicit `PI_COMMS_AGY_HEADLESS_CONNECT=1` opts a headless print invocation into pi-comms.
+  if (!isExplicitHeadlessOptIn(process.env) && hostMode.headless) {
+    process.stdout.write('{}\n');
+    return;
+  }
+
   ensurePrivateDir(runDir);
   const files = getTempRunFiles(runDir);
+  const explicitConnect = hookEventName === 'PreInvocation' && isExplicitConnectInput(lastUserInput);
 
   if (hookEventName === 'PostToolUse') {
     if (input.toolCall?.name === 'ask_question' && !input.error) {
@@ -1256,7 +1271,6 @@ async function main() {
     }
   }
 
-  const explicitConnect = hookEventName === 'PreInvocation' && isExplicitConnectInput(lastUserInput);
   const hookEvent = {
     eventId: randomUUID(),
     hookEventName,
@@ -1272,9 +1286,24 @@ async function main() {
   await sendIpcNotification(files.ipcSockPath, hookEvent);
 
   const stateDir = resolveAgyStateDir();
+  // Never attribute Orca host identity to a standalone CLI `agy` process (e.g. one spawned from
+  // an Orca shell or terminal) even if parent ORCA_* env vars were inherited.
+  const orcaEnv = hostMode.standaloneCli ? { host: 'cli' as const } : detectOrcaHostEnv(process.env, conversationId);
   if (hookEventName === 'SessionStart') {
-    const savedOnStart = new PeerRegistry(stateDir).get(conversationId);
+    const registry = new PeerRegistry(stateDir);
+    const savedOnStart = registry.get(conversationId);
     const enabledOnStart = savedOnStart ? savedOnStart.enabled === true : isAgyAutoConnectEnabled(stateDir);
+    if (enabledOnStart && orcaEnv.host === 'orca') {
+      try {
+        registry.upsert(conversationId, {
+          enabled: true,
+          cwd,
+          host: 'orca',
+          ...(orcaEnv.orcaSessionId ? { orcaSessionId: orcaEnv.orcaSessionId } : {}),
+          ...(orcaEnv.orcaAppDataHash ? { orcaAppDataHash: orcaEnv.orcaAppDataHash } : {}),
+        });
+      } catch {}
+    }
     if (enabledOnStart) {
       await pushLiveCredentialsFromHookEnv(files.credSockPath, conversationId);
     }
